@@ -1,0 +1,14 @@
+dependencyResolutionManagement {
+    repositories {
+        maven {
+            url = uri("https://artifact.bytedance.com/repository/Volcengine")
+            content { includeGroupByRegex "com[.]pico[.].*" }
+        }
+        google {
+            content { includeGroupByRegex "androidx[.].*|com[.]android.*|com[.]google.*" }
+        }
+        mavenCentral()
+    }
+}
+rootProject.name = 'BiliSpace'
+include ':app'

@@ -1,0 +1,190 @@
+package dev.lethewind.bilispace.state
+
+import dev.lethewind.bilispace.api.BiliApiClient
+import dev.lethewind.bilispace.model.*
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+
+/** Reads and writes of the same list commit in order, even across player changes. */
+internal class LibraryActions(
+    private val scope: CoroutineScope,
+    private val api: BiliApiClient,
+    private val state: MutableStateFlow<MainBrowseUiState>,
+    private val notify: (String) -> Unit,
+) {
+    private val watchLater = Mutex()
+    private val history = Mutex()
+    private val following = Mutex()
+    private val pending = mutableMapOf<String, Job>()
+
+    // Only a write that finished after a read started may override that response.
+    private class FollowWrite(val following: Boolean)
+    private val lastFollowWrite = mutableMapOf<Long, FollowWrite>()
+
+    fun trackFollowWrites(mid: Long): () -> Boolean? {
+        val before = lastFollowWrite[mid]
+        return { lastFollowWrite[mid]?.takeUnless { it === before }?.following }
+    }
+
+    fun reset() {
+        pending.values.toList().forEach { it.cancel() }
+        pending.clear()
+        lastFollowWrite.clear()
+    }
+
+    suspend fun loadHistory(max: Long, viewAt: Long) = history.withLock {
+        api.fetchHistory(max, viewAt)
+    }
+
+    suspend fun loadWatchLater() = watchLater.withLock { refreshWatchLater() }
+
+    private suspend fun refreshWatchLater(message: String? = null) {
+        val items = api.fetchWatchLater()
+        message?.let(notify)
+        state.update { it.withWatchLater(items) }
+    }
+
+    private fun write(key: String, lock: Mutex, banner: Boolean = false, action: suspend () -> Unit) {
+        fun failure(message: String) {
+            if (banner) state.update { it.copy(errorBanner = message) } else notify(message)
+        }
+        if (state.value.user == null || state.value.qrLogin.visible) return failure("请先登录")
+        if (key in pending) return
+        if (banner) state.update { it.copy(errorBanner = null) }
+        val job = scope.launch(start = CoroutineStart.LAZY) {
+            try {
+                lock.withLock { action() }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                failure(e.uiMessage())
+            } finally {
+                pending.remove(key, coroutineContext.job)
+            }
+        }
+        pending[key] = job
+        job.start()
+    }
+
+    suspend fun loadFollowings(mid: Long, page: Int, append: Boolean) = following.withLock {
+        val items = api.fetchFollowings(mid, page)
+        val previous = if (append) state.value.followingUploaders else emptyList()
+        val merged = (previous + items).distinctBy { it.mid }
+        state.update { it.copy(followingUploaders = merged) }
+        items.isEmpty() || append && merged.size == previous.size
+    }
+
+    fun toggleFollowUpSpace() {
+        val current = state.value
+        if (current.user == null || current.qrLogin.visible) {
+            state.update { it.copy(errorBanner = "请先登录后再关注 UP 主") }
+            return
+        }
+        val profile = current.upSpaceProfile ?: return
+        val uploader = FollowedUploader(profile.mid, profile.name, profile.faceUrl, profile.sign)
+        changeFollowing(uploader, !profile.isFollowing, fromSpace = true)
+    }
+
+    fun changeFollowing(uploader: FollowedUploader, follow: Boolean, fromSpace: Boolean = false) =
+        write("follow:${uploader.mid}", following, banner = fromSpace) {
+            api.followUp(uploader.mid, follow)
+            lastFollowWrite[uploader.mid] = FollowWrite(follow)
+            state.update { it.withFollowing(uploader, follow) }
+            if (!fromSpace) notify(if (follow) "已关注" else "已取消关注")
+        }
+
+    private fun MainBrowseUiState.withFollowing(up: FollowedUploader, follow: Boolean): MainBrowseUiState {
+        val others = followingUploaders.filterNot { it.mid == up.mid }
+        val detail = player.detail
+        return copy(
+            followingUploaders = if (follow) listOf(up) + others else others,
+            upSpaceProfile = if (upSpaceProfile?.mid == up.mid) upSpaceProfile.withFollowing(follow) else upSpaceProfile,
+            player = if (detail?.authorMid == up.mid) player.copy(detail = detail.copy(isFollowing = follow)) else player,
+        )
+    }
+
+    fun addOrToggle(toggle: Boolean) {
+        val video = state.value.player.detail ?: return
+        write("later:${video.bvid}", watchLater) {
+            val player = state.value.player
+            if (player.detail?.bvid != video.bvid) return@write
+            if (player.isInWatchLater) {
+                if (toggle) removeVideo(video.aid, video.bvid)
+                return@write
+            }
+            val card = VideoCard(video.bvid, video.aid, title = video.title, coverUrl = video.coverUrl,
+                authorName = video.authorName, authorFaceUrl = video.authorFaceUrl, authorMid = video.authorMid,
+                durationSec = video.parts.sumOf { it.durationSec }, playCount = video.viewCount,
+                danmakuCount = video.danmakuCount, pubDateSec = video.pubDateSec)
+            addVideo(card)
+        }
+    }
+
+    fun toggleCardWatchLater(card: VideoCard) = write("later:${card.bvid}", watchLater, banner = true) {
+        val existing = state.value.watchLaterItems.firstOrNull { it.bvid == card.bvid }
+        if (existing == null) return@write addVideo(card)
+        // Some feeds supply only a BVID. The delete endpoint requires the numeric aid.
+        val aid = existing.aid.takeIf { it > 0 } ?: card.aid.takeIf { it > 0 }
+            ?: state.value.player.detail?.takeIf { it.bvid == card.bvid && it.aid > 0 }?.aid
+            ?: api.fetchVideoDetail(card.bvid).takeIf { it.bvid == card.bvid }?.aid
+        removeVideo(aid ?: 0L, card.bvid)
+    }
+
+    private suspend fun addVideo(card: VideoCard) {
+        api.addToWatchLater(card.bvid)
+        state.update { it.withWatchLater(listOf(card) + it.watchLaterItems) }
+        notify("已加入稍后再看")
+    }
+
+    fun removeFromWatchLater(aid: Long, bvid: String) {
+        val id = bvid.ifBlank { state.value.watchLaterItems.firstOrNull { it.aid == aid }?.bvid ?: aid.toString() }
+        write("later:$id", watchLater) { removeVideo(aid, bvid) }
+    }
+
+    private suspend fun removeVideo(aid: Long, bvid: String) {
+        if (aid <= 0) return notify("视频信息不完整")
+        api.removeFromWatchLater(aid)
+        // Publish the list last so a cancelled countdown can give the more specific toast.
+        notify("已移出稍后再看")
+        state.update { it.withWatchLater(it.watchLaterItems.without(aid, bvid)) }
+    }
+
+    fun clearWatchedFromWatchLater() = write("clear", watchLater) {
+        api.clearWatchedFromWatchLater()
+        // A completed item can have progress -1, normalized to 0 in a browse card.
+        try {
+            refreshWatchLater("已清除看完的视频")
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            diagnostic("watch later refresh", e)
+            notify("已清除看完的视频，请刷新列表")
+            state.update { s ->
+                s.withWatchLater(s.watchLaterItems.filterNot {
+                    it.progressSec < 0 || it.durationSec > 0 && it.progressSec >= it.durationSec
+                })
+            }
+        }
+    }
+
+    fun removeHistoryItem(aid: Long, bvid: String) = write("history:$aid", history) {
+        if (aid <= 0) return@write notify("视频信息不完整")
+        api.removeHistoryItem(aid)
+        state.update { it.copy(historyItems = it.historyItems.without(aid, bvid)) }
+        notify("已删除该条历史记录")
+    }
+
+    private fun List<VideoCard>.without(aid: Long, bvid: String) =
+        filterNot { it.aid == aid || bvid.isNotBlank() && it.bvid == bvid }
+}
+
+internal fun UpSpaceProfile.withFollowing(follow: Boolean?): UpSpaceProfile {
+    if (follow == null || isFollowing == follow) return this
+    return copy(
+        isFollowing = follow,
+        followerCount = if (follow) followerCount + 1 else (followerCount - 1).coerceAtLeast(0),
+    )
+}

@@ -1,0 +1,526 @@
+@file:androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+
+package dev.lethewind.bilispace.player
+
+import android.app.ActivityManager
+import android.content.Context
+import android.os.SystemClock
+import android.view.Surface
+import androidx.media3.common.*
+import androidx.media3.exoplayer.ExoPlayer
+import dev.lethewind.bilispace.api.BiliCookieStore
+import dev.lethewind.bilispace.api.DashStreamSelector
+import dev.lethewind.bilispace.model.PlayStreamInfo
+import dev.lethewind.bilispace.model.VideoAspectMode
+import dev.lethewind.bilispace.state.diagnostic
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.*
+import kotlin.math.abs
+
+/** Owned by one cinema window. All operations, including release, run on the main thread. */
+class BiliMediaPlayerController internal constructor(
+    cookies: BiliCookieStore,
+    private val createPlayer: () -> ExoPlayer,
+    private val allowWarmSwitch: Boolean,
+    private val x86Emulator: Boolean,
+    private val onEnded: () -> Unit,
+) {
+    internal constructor(
+        cookies: BiliCookieStore, createPlayer: () -> ExoPlayer, allowWarmSwitch: Boolean, onEnded: () -> Unit,
+    ) : this(cookies, createPlayer, allowWarmSwitch, isX86EmulatorHost, onEnded)
+
+    constructor(context: Context, cookies: BiliCookieStore, onEnded: () -> Unit) : this(
+        cookies, playerFactory(context.applicationContext),
+        context.getSystemService(ActivityManager::class.java)?.isLowRamDevice != true, onEnded,
+    )
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val sourceBuilder = StreamSourceBuilder(cookies)
+    private val recovery = PlayerRecoveryCoordinator()
+    private val statsCollector = PlaybackStatsCollector()
+    private val mutablePlayback = MutableStateFlow(Playback())
+    val playback = mutablePlayback.asStateFlow()
+    internal var avcFallbacks = AvcFallbacks()
+    internal var streamRefresher: (suspend (StreamRefreshRequest) -> PlayStreamInfo?)? = null
+    private var muted = false
+    private var released = false
+    private val output = VideoOutput()
+    private val mutableSize = MutableStateFlow(VideoSize.UNKNOWN)
+    val videoSize = mutableSize.asStateFlow()
+    private var player = createPlayer()
+    private var activeListener: Player.Listener? = null
+    private var refreshJob: Job? = null
+
+    init {
+        attachListener(player)
+        scope.launch {
+            while (isActive) {
+                publish(tick = true)
+                delay(if (player.isPlaying) 60L else 250L)
+            }
+        }
+    }
+
+    internal fun setInteracting(pressed: Boolean) {
+        if (!released) recovery.setInteracting(pressed)
+    }
+
+    private fun attachListener(target: ExoPlayer): Player.Listener {
+        val bound = createListener(target)
+        activeListener = bound
+        target.addListener(bound)
+        return bound
+    }
+
+    private fun detachListener(target: ExoPlayer) {
+        activeListener?.let(target::removeListener)
+        activeListener = null
+    }
+
+    private fun cancelRefreshJob() {
+        refreshJob?.cancel()
+        refreshJob = null
+    }
+
+    // Main.immediate would re-enter the ExoPlayer callback. Drop stale work after
+    // a stop, a retry, a quality switch or a new part.
+    private fun postForSource(action: (sourceId: Long) -> Unit) {
+        val id = recovery.currentSourceId
+        scope.launch(Dispatchers.Main) {
+            if (!released && recovery.isSourceCurrent(id)) action(id)
+        }
+    }
+
+    // Media3 can continue with video only when no audio renderer accepts the track.
+    private fun checkAudioSelection() {
+        val fallbackIndex = recovery.aacFallbackTarget(player.playbackState) ?: return
+        if (!player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) postForSource {
+            if (!player.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) retryWith(fallbackIndex)
+        }
+    }
+
+    private fun retryWith(next: Int) {
+        recovery.selectSource(next)
+        prepare(player.currentPosition, player.playWhenReady)
+    }
+
+    private fun createListener(boundPlayer: ExoPlayer): Player.Listener = object : Player.Listener {
+        private fun isActiveOwner() = !released && boundPlayer === player
+
+        override fun onPlayWhenReadyChanged(playWhenReady: Boolean, reason: Int) {
+            if (isActiveOwner()) recovery.clearStallTimer()
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            if (isActiveOwner()) checkAudioSelection()
+        }
+
+        override fun onEvents(player: Player, events: Player.Events) {
+            if (isActiveOwner()) publish()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (!isActiveOwner()) return
+            if (playbackState == Player.STATE_ENDED || playbackState == Player.STATE_IDLE) recovery.clearStallTimer()
+            if (playbackState == Player.STATE_READY) checkAudioSelection()
+            if (playbackState == Player.STATE_ENDED) postForSource {
+                if (player.playbackState == Player.STATE_ENDED) onEnded()
+            }
+        }
+
+        override fun onRenderedFirstFrame() {
+            if (!isActiveOwner()) return
+            diagnostic("first frame")
+            recovery.onRenderedFirstFrame(SystemClock.elapsedRealtime())
+        }
+
+        override fun onVideoSizeChanged(videoSize: VideoSize) {
+            if (!isActiveOwner()) return
+            mutableSize.value = videoSize
+            output.updateSize(videoSize)
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            if (!isActiveOwner() || recovery.sources.isEmpty()) return
+            diagnostic("playback", error)
+            recovery.clearStallTimer()
+            val loadGen = recovery.currentLoadId
+            postForSource { sourceGen -> handlePlayerError(error, sourceGen, loadGen) }
+        }
+    }
+
+    private fun handlePlayerError(error: PlaybackException, sourceGen: Long, loadGen: Long) {
+        when (val action = recovery.decideErrorRecovery(error, avcFallbacks, streamRefresher != null)) {
+            ErrorRecoveryAction.Ignore -> Unit
+            ErrorRecoveryAction.RebuildDecoder -> {
+                diagnostic("codec flush retry")
+                if (!rebuildDecoder(player.currentPosition, player.playWhenReady)) {
+                    recovery.setPlaybackError("播放失败 (${error.errorCodeName})")
+                    publish()
+                }
+            }
+            is ErrorRecoveryAction.SwitchSource -> retryWith(action.nextIndex)
+            is ErrorRecoveryAction.RefreshExpiredStream ->
+                refreshExpiredStream(action.request, sourceGen, loadGen, error)
+            ErrorRecoveryAction.RestartRenderers -> {
+                diagnostic("HEVC decoder retry")
+                restartRenderers(player.currentPosition, player.playWhenReady)
+            }
+            is ErrorRecoveryAction.Fail -> {
+                recovery.setPlaybackError(action.message)
+                publish()
+            }
+        }
+    }
+
+    private fun refreshExpiredStream(
+        request: StreamRefreshRequest, sourceGen: Long, loadGen: Long, fallbackError: PlaybackException,
+    ) {
+        val refresher = streamRefresher ?: run {
+            failAfterRefresh(fallbackError)
+            return
+        }
+        cancelRefreshJob()
+        refreshJob = scope.launch {
+            val refreshed = try {
+                refresher(request)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diagnostic("stream refresh failed", e)
+                null
+            }
+            if (released || !recovery.isLoadCurrent(loadGen) || !recovery.isSourceCurrent(sourceGen)) return@launch
+            val position = player.currentPosition.coerceAtLeast(0L)
+            val plan = refreshed?.let { info ->
+                runCatching {
+                    sourceBuilder.buildPlan(
+                        info, request.quality, position, switching = true,
+                        request.preferHevc, request.preferHiResAudio, x86Emulator, avcFallbacks,
+                    )
+                }.onFailure { diagnostic("stream refresh build failed", it) }.getOrNull()
+            }
+            if (released || !recovery.isLoadCurrent(loadGen) || !recovery.isSourceCurrent(sourceGen)) return@launch
+            if (plan == null) {
+                failAfterRefresh(fallbackError)
+                return@launch
+            }
+            val play = player.playWhenReady
+            recovery.commitPlan(plan, request.copy(quality = plan.quality), resetBudget = false)
+            statsCollector.clear()
+            refreshJob = null
+            prepare(position, play)
+        }
+    }
+
+    private fun failAfterRefresh(error: PlaybackException) {
+        recovery.finishRefreshAttempt()
+        recovery.setPlaybackError("播放失败 (${error.errorCodeName})")
+        publish()
+    }
+
+    // Only recover on the main clock tick, never re-enter a Media3 event callback.
+    private fun publish(tick: Boolean = false) {
+        if (released) return
+        recovery.clearStallErrorIfProgressed(player.currentPosition.coerceAtLeast(0L))
+        val sample = statsCollector.collect(player, recovery.currentSource, recovery.errorMessage)
+        when (val decision = recovery.evaluateStall(sample, player, SystemClock.elapsedRealtime(), tick, avcFallbacks)) {
+            StallDecision.None -> mutablePlayback.value = sample
+            is StallDecision.ReportStallError -> mutablePlayback.value = sample.copy(error = decision.message)
+            is StallDecision.SwitchSource -> {
+                diagnostic("playback stall positionMs=${sample.positionMs} aheadMs=${sample.bufferedMs - sample.positionMs} " +
+                    "codec=${decision.codec} attempt=${decision.attempt} rebuild=false")
+                prepare(sample.positionMs, true)
+            }
+            is StallDecision.RestartRenderers -> {
+                diagnostic("playback stall positionMs=${sample.positionMs} aheadMs=${sample.bufferedMs - sample.positionMs} " +
+                    "codec=${decision.codec} attempt=${decision.attempt} rebuild=true")
+                restartRenderers(sample.positionMs, true)
+            }
+        }
+    }
+
+    private fun rebuildDecoder(position: Long, play: Boolean): Boolean {
+        // One rebuild per load or manual retry, shared with stall and HEVC recovery.
+        recovery.markDecoderRebuilt()
+        val old = player
+        try {
+            val next = createPlayer()
+            try {
+                detachListener(old)
+                next.playbackParameters = old.playbackParameters
+                if (muted) next.volume = 0f
+                old.clearVideoSurface()
+                output.bind(next)
+                attachListener(next)
+                player = next
+            } catch (e: RuntimeException) {
+                next.releaseSafely()
+                attachListener(old)
+                output.bind(old)
+                throw e
+            }
+            old.releaseSafely()
+            prepare(position, play)
+            return true
+        } catch (e: RuntimeException) {
+            recovery.advanceSourceId() // Drop duplicate errors posted before a failed handoff.
+            diagnostic("codec flush retry failed", e)
+            return false
+        }
+    }
+
+    private fun restartRenderers(position: Long, play: Boolean) {
+        // stop releases the renderers before prepare, retaining surface, speed and volume.
+        recovery.markDecoderRebuilt()
+        player.stop()
+        prepare(position, play)
+    }
+
+    suspend fun load(
+        info: PlayStreamInfo, qn: Int, startMs: Long = 0L, switching: Boolean = false,
+        preferHevc: Boolean = true, preferHiResAudio: Boolean = false,
+    ): Int {
+        cancelRefreshJob()
+        val id = recovery.beginLoad(switching)
+        ensureLoading(id)
+        val plan = sourceBuilder.buildPlan(
+            info, qn, startMs, switching, preferHevc, preferHiResAudio, x86Emulator, avcFallbacks,
+        )
+        diagnostic("DASH qn=${plan.quality} codecId=${plan.primaryVideo?.codecId ?: 0}")
+        // Keep the old track audible while the replacement buffers. If the device cannot
+        // allocate a second decoder, fall back to reusing the current one at the live position.
+        var warmError: PlaybackException? = null
+        val swapped = switching && allowWarmSwitch && supportsSecondDecoder(player.videoFormat?.sampleMimeType) &&
+            warmSwitch(plan.sources.first().urls, id) { warmError = it }
+        ensureLoading(id)
+        val refreshMeta = StreamRefreshRequest(info.bvid, info.cid, plan.quality, preferHevc, preferHiResAudio, null)
+        recovery.commitPlan(plan, refreshMeta, resetBudget = true, advanceSource = swapped)
+        statsCollector.clear()
+        if (!swapped) {
+            // A second decoder may simply be busy. Only skip a track on a format failure.
+            warmError?.let { recovery.applyWarmSwitchFormatFallback(it, avcFallbacks) }
+            prepare(if (switching) player.currentPosition else startMs, !switching || player.playWhenReady)
+        } else {
+            checkAudioSelection()
+            publish()
+        }
+        return plan.quality
+    }
+
+    private suspend fun ensureLoading(id: Long) {
+        currentCoroutineContext().ensureActive()
+        if (released || !recovery.isLoadCurrent(id)) throw CancellationException("Playback load expired")
+    }
+
+    private suspend fun warmSwitch(
+        source: DashStreamSelector.Source, id: Long, onError: (PlaybackException) -> Unit,
+    ): Boolean {
+        val next = try {
+            createPlayer()
+        } catch (e: RuntimeException) {
+            diagnostic("decoder unavailable", e)
+            return false
+        }
+        val old = player
+        var restorePlay: Boolean? = null
+        try {
+            val ahead = if (old.isPlaying) (600 * old.playbackParameters.speed).toLong() else 0L
+            val target = (old.currentPosition + ahead).coerceAtMost(old.duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
+            next.playbackParameters = old.playbackParameters
+            next.setMediaSource(sourceBuilder.createMediaSource(source), target)
+            next.prepare()
+            val ready = withTimeoutOrNull(8_000) {
+                while (player === old && next.playerError == null && next.playbackState == Player.STATE_BUFFERING) {
+                    delay(16)
+                    ensureLoading(id)
+                }
+                next.playbackState == Player.STATE_READY
+            } ?: false
+            ensureLoading(id)
+            // A codec flush failure can replace and release old while next buffers.
+            if (player !== old) return false
+            next.playerError?.let { onError(it); return false }
+            if (!ready) return false
+            // Bound the handoff wait even if the user seeks backwards during preparation.
+            withTimeoutOrNull(800) {
+                while (player === old && old.isPlaying && old.currentPosition + 16 < target) {
+                    delay(16)
+                    ensureLoading(id)
+                }
+            }
+            ensureLoading(id)
+            if (player !== old) return false
+            next.playerError?.let { onError(it); return false }
+            val play = old.playWhenReady
+            val livePosition = old.currentPosition
+            val handoffTarget = if (abs(target - livePosition) > 40) {
+                next.seekTo(livePosition)
+                livePosition
+            } else target
+            next.playbackParameters = old.playbackParameters
+            // Commit ownership only after all fallible binding steps. On failure,
+            // release next before rebinding the old TextureView or Stage surface.
+            restorePlay = play
+            detachListener(old)
+            old.pause()
+            old.clearVideoSurface()
+            output.bind(next)
+            // Read mute at handoff, since it can change while the new decoder buffers.
+            if (muted) next.volume = 0f
+            next.playWhenReady = play
+            val nextListener = attachListener(next)
+            player = next
+            recovery.awaitFirstProgress(handoffTarget)
+            nextListener.onVideoSizeChanged(next.videoSize)
+            return true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: RuntimeException) {
+            diagnostic("quality switch", e)
+            return player === next
+        } finally {
+            if (player === next) {
+                old.releaseSafely()
+            } else {
+                next.releaseSafely()
+                if (restorePlay != null && !released) {
+                    attachListener(old)
+                    old.playWhenReady = restorePlay
+                    output.bind(old)
+                }
+            }
+        }
+    }
+
+    private fun prepare(position: Long, play: Boolean) {
+        if (released) return
+        val source = recovery.currentSource ?: return
+        val target = position.coerceAtLeast(0L)
+        cancelRefreshJob()
+        recovery.awaitFirstProgress(target)
+        recovery.advanceSourceId()
+        player.setMediaSource(sourceBuilder.createMediaSource(source.urls), target)
+        player.playWhenReady = play
+        player.prepare()
+        publish()
+    }
+
+    fun stop() {
+        if (released) return
+        cancelRefreshJob()
+        recovery.clear()
+        statsCollector.clear()
+        player.stop()
+        player.clearMediaItems()
+        publish()
+    }
+
+    // Lifecycle changes can precede the next playback snapshot, including during buffering.
+    private fun canPlay() = !released && player.playbackState != Player.STATE_ENDED &&
+        player.playbackState != Player.STATE_IDLE
+
+    fun isActivelyPlaying(): Boolean = canPlay() && player.playWhenReady
+
+    fun pause() {
+        if (released) return
+        recovery.clearStallTimer()
+        if (isActivelyPlaying()) player.pause()
+    }
+
+    fun resume() {
+        if (canPlay() && !player.playWhenReady && recovery.errorMessage == null && player.playerError == null) {
+            player.play()
+        }
+    }
+
+    fun retryFromCurrentPosition(): Boolean {
+        if (released || !recovery.onManualRetry()) return false
+        cancelRefreshJob()
+        prepare(player.currentPosition, true)
+        return true
+    }
+
+    fun toggle() {
+        if (released) return
+        recovery.clearStallTimer()
+        when {
+            recovery.errorMessage != null -> retryFromCurrentPosition()
+            player.playbackState == Player.STATE_ENDED -> {
+                seekTo(0)
+                player.play()
+            }
+            player.playWhenReady -> player.pause()
+            else -> player.play()
+        }
+    }
+
+    fun setMuted(muted: Boolean) {
+        if (released || this.muted == muted) return
+        this.muted = muted
+        player.volume = if (muted) 0f else 1f
+    }
+
+    fun setSpeed(speed: Float) {
+        if (!released) player.setPlaybackSpeed(speed)
+    }
+
+    fun setTemporarySpeed(speed: Float?, playbackSpeed: Float) {
+        if (released) return
+        if (speed == null) setSpeed(playbackSpeed)
+        else if (speed.isFinite() && isActivelyPlaying()) setSpeed(speed.coerceIn(0.5f, 3f))
+    }
+
+    fun setAspectMode(mode: VideoAspectMode) {
+        if (!released) output.setAspectMode(mode)
+    }
+
+    fun seekTo(positionMs: Long) {
+        if (released) return
+        recovery.clearStallErrorOnSeek()
+        val target = positionMs.coerceIn(0L, player.duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
+        recovery.awaitFirstProgress(target, player.currentPosition)
+        player.seekTo(target)
+        publish()
+    }
+
+    fun seekRelative(deltaMs: Long) {
+        if (!released) seekTo(player.currentPosition + deltaMs)
+    }
+
+    fun rewind() = seekRelative(-10_000)
+    fun forward() = seekRelative(10_000)
+
+    internal fun attach(view: CinemaView) {
+        if (!released) output.attach(player, view)
+    }
+
+    internal fun detach(view: CinemaView) {
+        if (!released) output.detach(player, view)
+    }
+
+    fun attachSurface(surface: Surface) {
+        check(!released)
+        output.attachSurface(player, surface)
+    }
+
+    fun detachSurface(surface: Surface) {
+        if (!released) output.detachSurface(player, surface)
+    }
+
+    fun release() {
+        if (released) return
+        muted = false
+        released = true
+        cancelRefreshJob()
+        scope.cancel()
+        recovery.clear()
+        statsCollector.clear()
+        try {
+            output.clear(player)
+            detachListener(player)
+        } finally {
+            player.releaseSafely()
+        }
+    }
+}

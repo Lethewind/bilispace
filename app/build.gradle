@@ -1,0 +1,108 @@
+apply plugin: 'com.android.application'
+apply plugin: 'org.jetbrains.kotlin.plugin.compose'
+apply plugin: 'org.jetbrains.kotlin.plugin.serialization'
+
+android {
+    namespace 'dev.lethewind.bilispace'
+    compileSdk 37
+    buildToolsVersion "37.0.0"
+
+    defaultConfig {
+        applicationId 'dev.lethewind.bilispace'
+        minSdk 35
+        targetSdk 35
+        versionCode 33
+        versionName "1.0.0"
+        ndk { abiFilters 'arm64-v8a' }
+    }
+
+    flavorDimensions += 'mode'
+    productFlavors {
+        spatial {
+            dimension 'mode'
+        }
+        compat3d {
+            dimension 'mode'
+            applicationIdSuffix '.compat3d'
+            minSdk 32
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
+
+    testOptions {
+        unitTests.includeAndroidResources = true
+        unitTests.all {
+            maxHeapSize = "2g"
+            def screenshots = layout.buildDirectory.dir(
+                name == "testSpatialDebugUnitTest" ? "visual-checks" : "visual-checks-${name}"
+            )
+            outputs.dir(screenshots)
+            systemProperty "bilispace.visualDir", screenshots.get().asFile.absolutePath
+
+            // Robolectric resolves the platform jar separately from Gradle.
+            if (gradle.startParameter.offline) {
+                def sdk = "org/robolectric/android-all-instrumented/15-robolectric-13954326-i7"
+                systemProperty "robolectric.dependency.dir", "${System.getProperty('user.home')}/.m2/repository/${sdk}"
+            }
+        }
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+        resources {
+            excludes += [
+                'META-INF/LICENSE*',
+                'META-INF/NOTICE*',
+                'META-INF/AL2.0',
+                'META-INF/LGPL2.1'
+            ]
+        }
+    }
+}
+
+dependencies {
+    implementation platform('com.pico.spatial:bom:6.3.4')
+    implementation 'com.pico.spatial.foundation:foundation'
+    implementation 'com.pico.spatial.core:core'
+    implementation 'com.pico.spatial.ui:platform'
+    implementation 'com.pico.spatial.ui:foundation'
+    implementation 'com.pico.spatial.ui:design'
+
+    implementation 'androidx.activity:activity-compose:1.10.1'
+    implementation 'androidx.core:core-ktx:1.15.0'
+    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.8.7'
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.11.0'
+    implementation 'org.jetbrains.kotlinx:kotlinx-serialization-json:1.8.0'
+
+    implementation 'com.squareup.okhttp3:okhttp:4.12.0'
+    implementation 'com.google.zxing:core:3.5.3'
+
+    implementation 'androidx.media3:media3-exoplayer:1.5.1'
+    implementation 'androidx.media3:media3-exoplayer-dash:1.5.1'
+    implementation 'androidx.media3:media3-datasource-okhttp:1.5.1'
+    implementation 'androidx.media3:media3-ui:1.5.1'
+
+    testImplementation 'org.robolectric:robolectric:4.17'
+    testImplementation 'androidx.activity:activity:1.10.1'
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.jetbrains.kotlinx:kotlinx-coroutines-test:1.11.0'
+}
+
+// Required by PICO Spatial BOM 6.3.4 so upstream Jetpack Compose UI does not collide with Spatial UI.
+configurations.configureEach {
+    exclude group: 'androidx.compose.ui', module: 'ui'
+    exclude group: 'androidx.compose.ui', module: 'ui-graphics'
+    exclude group: 'androidx.compose.ui', module: 'ui-text'
+    exclude group: 'androidx.compose.foundation', module: 'foundation'
+}
