@@ -5,7 +5,6 @@ import android.content.Context
 import android.widget.Toast
 import com.pico.spatial.ui.platform.containers.closeWindowContainer
 import com.pico.spatial.ui.platform.containers.openWindowContainer
-import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.api.*
 import dev.lethewind.bilispace.cinema.CinemaStageHost
 import dev.lethewind.bilispace.cinema.mixed
@@ -15,6 +14,8 @@ import dev.lethewind.bilispace.player.BiliMediaPlayerController
 import dev.lethewind.bilispace.ui.BiliImageCache
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 const val PLAYER_WINDOW_ID = "bilispace_player_window"
 const val PLAYER_WINDOW_TAG = "cinema"
@@ -31,11 +32,14 @@ class BiliSpaceController internal constructor(
     private val context: Context,
     private val mediaFactory: (Context, BiliCookieStore, () -> Unit) -> BiliMediaPlayerController =
         ::BiliMediaPlayerController,
+    private val stageFactory: (Context, CoroutineScope, (Boolean) -> Unit) -> CinemaStageHost =
+        ::CinemaStageHost,
     apiFactory: (BiliCookieStore) -> BiliApiClient,
 ) : BiliSpaceActions {
     constructor(context: Context) : this(context, apiFactory = { BiliApiClient(it) }) {
-        if (BuildConfig.FLAVOR == "compat3d" && context is Application) {
-            val callbacks = FlatPlaybackLifecycle(this)
+        DiagnosticsHook.sink?.onState(state)
+        if (context is Application) {
+            val callbacks = AppPlaybackLifecycle(this)
             context.registerActivityLifecycleCallbacks(callbacks)
             context.registerComponentCallbacks(callbacks)
         }
@@ -47,6 +51,11 @@ class BiliSpaceController internal constructor(
     private val store = BiliSettingsStore(context)
     private val history = SearchHistoryStore(context)
     private val localHistory = LocalHistoryStore(context)
+    private var notesStore = VideoNotesStore(context, deferInitialRead = true)
+    private val notesMutex = Mutex()
+    internal var notesIoDispatcher: CoroutineDispatcher = Dispatchers.IO
+    private var notesLoadJob: Job? = null
+    private val activeNotesJobs = mutableListOf<Job>()
     private val mutable = MutableStateFlow(store.load().let { saved ->
         // The first feed waits for the anonymous session. Until then the page is loading, not empty.
         MainBrowseUiState(settings = saved, searchHistory = history.load(), localHistory = localHistory.entries,
@@ -74,10 +83,10 @@ class BiliSpaceController internal constructor(
         open = { context.openWindowContainer(id = PLAYER_WINDOW_ID, tag = PLAYER_WINDOW_TAG) },
         close = { context.closeWindowContainer(id = PLAYER_WINDOW_ID, tag = PLAYER_WINDOW_TAG) },
     )
-    private val stage = CinemaStageHost(context, scope) { failed ->
+    private val stage = stageFactory(context, scope) { failed ->
         player {
             val next = copy(theaterStageActive = false)
-            if (failed) next.withToast("影院切换失败") else next
+            if (failed && isOpen) next.withToast("影院切换失败") else next
         }
         if (current.isOpen && !current.inMainWindow) {
             runCatching { windows.sync(current) }.onFailure { diagnostic("restore window", it) }
@@ -87,12 +96,18 @@ class BiliSpaceController internal constructor(
     private val playback = PlaybackUpdates(mutable)
     val playbackPositionMs: StateFlow<Long> = playback.positionMs
     private val timeline get() = playback.timeline
+    private val foreground = ForegroundTracker()
     private val visibility = PlaybackVisibility()
     private val continuity = PlaybackContinuity(scope, mutable, PlaybackResumeStore(context),
         { media?.playback?.value }, seek = { media?.seekTo(it) },
         // Autoplay is independent of the tab left visible behind the player.
         open = { card, continueWatchLater ->
-            openVideo(card, fromWatchLater = false, allowContinueQueue = continueWatchLater)
+            openVideo(
+                card,
+                fromWatchLater = false,
+                allowContinueQueue = continueWatchLater,
+                startAudioOnly = current.audioOnlyMode,
+            )
         },
         pause = {
             visibility.reset()
@@ -146,9 +161,27 @@ class BiliSpaceController internal constructor(
     internal var cacheIoDispatcher: CoroutineDispatcher
         get() = imageCache.dispatcher
         set(value) { imageCache.dispatcher = value }
+    internal fun setNotesStoreForTest(store: VideoNotesStore) {
+        notesStore = store
+    }
+    internal suspend fun awaitNotesIoForTest() {
+        while (true) {
+            val pending = activeNotesJobs.filter { it.isActive }
+            if (pending.isEmpty()) break
+            pending.joinAll()
+        }
+    }
     private val avcFallbacks = AvcFallbacks()
     var media: BiliMediaPlayerController? = null
         private set
+
+    internal fun onForegroundTokenStarted(token: Any) {
+        if (foreground.start(token)) onStart()
+    }
+
+    internal fun onForegroundTokenStopped(token: Any) {
+        if (foreground.stop(token)) onStop()
+    }
 
     internal fun onStart() {
         if (visibility.start() && current.isOpen) media?.resume()
@@ -242,7 +275,7 @@ class BiliSpaceController internal constructor(
         }
         if (reset || old.videoAspectMode != next.videoAspectMode) media?.setAspectMode(next.videoAspectMode)
         if (current.theaterStageActive && old.cinemaEnvironment.mixed != next.cinemaEnvironment.mixed) {
-            stage.show(next.cinemaEnvironment.mixed)
+            stage.switchStyle(next.cinemaEnvironment.mixed)
         }
         if (moving) {
             try {
@@ -293,7 +326,7 @@ class BiliSpaceController internal constructor(
 
     override fun enterCinemaStage() {
         if (media == null || stage.active || !current.isOpen) return
-        player { copy(theaterStageActive = true) }
+        player { copy(theaterStageActive = true, audioOnlyMode = false) }
         stage.show(settings.cinemaEnvironment.mixed)
     }
 
@@ -484,7 +517,16 @@ class BiliSpaceController internal constructor(
         val browse = state.value
         val fromWatchLater = !current.isOpen && browse.activeTab == MainNavTab.LIBRARY &&
             browse.librarySubTab == LibrarySubTab.WATCH_LATER && browse.upSpaceMid == null && !browse.settingsOpen
-        openVideo(card, fromWatchLater, allowContinueQueue = true)
+        openVideo(
+            card,
+            fromWatchLater,
+            allowContinueQueue = true,
+            startAudioOnly = current.isOpen && current.audioOnlyMode,
+        )
+    }
+
+    override fun openVideoAudioOnly(card: VideoCard) {
+        openVideo(card, fromWatchLater = false, allowContinueQueue = false, startAudioOnly = true)
     }
 
     override fun openWatchLaterVideo(card: VideoCard) =
@@ -495,18 +537,24 @@ class BiliSpaceController internal constructor(
         fromWatchLater: Boolean,
         allowContinueQueue: Boolean,
         forceRefreshDetail: Boolean = false,
+        startAudioOnly: Boolean = false,
     ) {
+        val audioOnly = startAudioOnly
+        val keepStage = !audioOnly && current.theaterStageActive && stage.active && !stage.isExiting
         val continueQueue = allowContinueQueue && current.watchLaterQueueActive &&
             state.value.watchLaterItems.any { it.bvid == card.bvid }
         val initial = settings.newPlayer().copy(gestureSession = ++sessionCounter, theaterDimming = current.theaterDimming,
+            theaterStageActive = keepStage,
+            audioOnlyMode = audioOnly,
+            videoNotes = notesStore.notesFor(card.bvid),
             watchLaterQueueActive = fromWatchLater || continueQueue, toastSequence = current.toastSequence,
             isMirrored = current.isMirrored && openedCard?.bvid == card.bvid,
             // Picking the next episode keeps the panel it was picked from.
             companionOpen = current.isOpen && current.companionOpen, companionTab = current.companionTab,
             isMuted = current.isMuted, sleepTimerOption = current.sleepTimerOption,
             sleepTimerRemainingSec = current.sleepTimerRemainingSec)
-        diagnostic("player open embedded=${initial.inMainWindow}")
-        releaseSource()
+        diagnostic("player open embedded=${initial.inMainWindow} stage=$keepStage")
+        releaseSource(exitStage = !keepStage)
         openedCard = card
         val cinema = CoroutineScope(SupervisorJob(scope.coroutineContext.job) + Dispatchers.Main.immediate)
         windowScope = cinema
@@ -518,7 +566,8 @@ class BiliSpaceController internal constructor(
             engine.setSpeed(initial.playbackSpeed)
             engine.setAspectMode(initial.videoAspectMode)
             player { initial }
-            windows.sync(initial)
+            if (!keepStage) windows.sync(initial)
+            refreshNotesForVideo(card.bvid)
             if (state.value.user == null && localHistory.record(card, force = true)) {
                 publishLocalHistory()
             }
@@ -546,7 +595,9 @@ class BiliSpaceController internal constructor(
                 val detail = api.fetchVideoDetail(card.bvid, forceRefresh = forceRefreshDetail)
                 val index = detail.parts.indexOfFirst { it.cid == card.cid }.coerceAtLeast(0)
                 player { copy(detail = detail, commentsLoading = true, relatedLoading = true,
+                    videoNotes = notesStore.notesFor(detail.bvid, detail.parts),
                     isInWatchLater = state.value.watchLaterItems.any { it.bvid == detail.bvid }) }
+                refreshNotesForVideo(detail.bvid, detail.parts)
                 loadPart(index, card.progressSec * 1000L)
                 // This child belongs to the video window, so releaseSource cancels it on replacement.
                 cinema.launch {
@@ -593,7 +644,13 @@ class BiliSpaceController internal constructor(
         val detail = current.detail
         if (detail == null) {
             openedCard?.let {
-                openVideo(it, current.watchLaterQueueActive, allowContinueQueue = true, forceRefreshDetail = true)
+                openVideo(
+                    it,
+                    current.watchLaterQueueActive,
+                    allowContinueQueue = true,
+                    forceRefreshDetail = true,
+                    startAudioOnly = current.audioOnlyMode,
+                )
             }
             return
         }
@@ -602,7 +659,7 @@ class BiliSpaceController internal constructor(
             retryPositionMs = playbackPositionMs.value.takeIf { it > 0 })
     }
 
-    private fun loadPart(index: Int, startMs: Long) {
+    private fun loadPart(index: Int, startMs: Long, explicitStartMs: Long? = null) {
         val detail = current.detail ?: return
         val part = detail.parts.getOrNull(index) ?: return
         continuity.leavePart()
@@ -620,10 +677,11 @@ class BiliSpaceController internal constructor(
                 playbackStats = PlaybackStats(), abLoopStartMs = null, abLoopEndMs = null,
                 highEnergyCurve = emptyList(), danmakuSending = false, danmakuLoading = true,
                 chapters = emptyList(), resumedFromMs = null, skippedIntroSec = null, positionMs = 0L, durationMs = 0L,
-                sponsorSegmentActive = false, loading = true, subtitleText = "", videoshot = null, subtitleAvailable = false)
+                sponsorSegmentActive = false, loading = true, subtitleText = "", videoshot = null, subtitleAvailable = false,
+                subtitleCues = null, subtitleLoadFailed = false, noteSaveError = null)
         }
         partAssets.startMetadata(detail, part)
-        loadStream(detail, part, current.selectedQn, switching = false)
+        loadStream(detail, part, current.selectedQn, switching = false, explicitStartMs = explicitStartMs)
         partAssets.startSupplementary(detail, part)
     }
 
@@ -635,18 +693,28 @@ class BiliSpaceController internal constructor(
         loadStream(detail, part, qn, switching = current.streamInfo != null, cached = cached)
     }
 
-    private fun loadStream(detail: VideoDetail, part: VideoPart, qn: Int, switching: Boolean,
-                           cached: PlayStreamInfo? = null, retryPositionMs: Long? = null) {
+    private fun loadStream(
+        detail: VideoDetail,
+        part: VideoPart,
+        qn: Int,
+        switching: Boolean,
+        cached: PlayStreamInfo? = null,
+        retryPositionMs: Long? = null,
+        explicitStartMs: Long? = null,
+    ) {
         streamJob?.cancel()
         requestedQn = qn
         player { copy(loading = true, error = null) }
         streamJob = windowScope?.launch {
             try {
                 val info = cached ?: api.fetchPlayUrl(detail.bvid, part.cid, qn)
+                val maxPartMs = part.durationSec.takeIf { it > 0 }?.times(1_000L) ?: Long.MAX_VALUE
+                val explicitClamped = explicitStartMs?.coerceIn(0L, maxPartMs)
                 // ExoPlayer takes an initial seek position. Avoid playing the opening frames twice.
                 val startMs = when {
                     switching -> playbackPositionMs.value
                     retryPositionMs != null -> retryPositionMs
+                    explicitClamped != null -> explicitClamped
                     else -> continuity.startPosition(detail.bvid, part) {
                         val last = partAssets.awaitLastPlayTimeMs()
                         last?.takeIf { it > 0 } ?: historyPositionMs
@@ -658,9 +726,23 @@ class BiliSpaceController internal constructor(
                     media?.pause()
                     pauseOnLoad = false
                 }
-                player { copy(streamInfo = info, selectedQn = selected, loading = false, error = null) }
+                player {
+                    val base = copy(streamInfo = info, selectedQn = selected, loading = false, error = null)
+                    if (explicitClamped != null) {
+                        base.withToast("已切至 P${part.page} · ${formatNoteTimestamp(explicitClamped)}")
+                    } else {
+                        base
+                    }
+                }
+                if (explicitClamped != null) {
+                    media?.playback?.value?.let { playback.publish(it, force = true) }
+                }
                 if (!switching) {
-                    continuity.loaded(startMs, isRetry = retryPositionMs != null)
+                    continuity.loaded(
+                        startMs,
+                        isRetry = retryPositionMs != null || explicitClamped != null,
+                        showStartBanner = explicitClamped == null,
+                    )
                     startHeartbeat(detail.aid, part.cid)
                 }
             } catch (e: CancellationException) {
@@ -693,11 +775,11 @@ class BiliSpaceController internal constructor(
         }
     }
 
-    private fun releaseSource() {
+    private fun releaseSource(exitStage: Boolean = true) {
         openedCard = null
         pauseOnLoad = false
         continuity.leavePart()
-        stage.exit()
+        if (exitStage) stage.exit()
         windowScope?.cancel()
         windowScope = null
         partAssets.resetVideo()
@@ -745,7 +827,131 @@ class BiliSpaceController internal constructor(
     override fun seekRelative(deltaMs: Long) = controls.seekRelative(deltaMs)
     override fun skipSponsorOrToggle() = controls.skipSponsorOrToggle()
     override fun toggleTheaterDimming() = controls.toggleTheaterDimming()
-    override fun toggleCompanion(tab: CompanionTab?) = controls.toggleCompanion(tab)
+    override fun toggleCompanion(tab: CompanionTab?) {
+        controls.toggleCompanion(tab)
+        if (current.companionOpen && current.companionTab == CompanionTab.NOTES) {
+            partAssets.requestSubtitleCues()
+        }
+    }
+
+    override fun toggleAudioOnlyMode() = setAudioOnlyMode(!current.audioOnlyMode)
+
+    override fun setAudioOnlyMode(enabled: Boolean) {
+        if (!current.isOpen || current.audioOnlyMode == enabled) return
+        if (enabled && current.theaterStageActive) stage.exit()
+        if (enabled && current.favoritePickerVisible) interactions.dismissFavoritePicker()
+        player {
+            copy(audioOnlyMode = enabled).withToast(if (enabled) "已开启躺平听播" else "已恢复视频画面")
+        }
+        if (enabled) partAssets.requestSubtitleCues()
+    }
+
+    private fun trackNotesJob(job: Job) {
+        activeNotesJobs += job
+        job.invokeOnCompletion {
+            scope.launch { activeNotesJobs.remove(job) }
+        }
+    }
+
+    private fun refreshNotesForVideo(bvid: String, parts: List<VideoPart> = emptyList()) {
+        notesLoadJob?.cancel()
+        val job = scope.launch {
+            val notes = notesMutex.withLock {
+                withContext(notesIoDispatcher) {
+                    notesStore.ensureLoaded()
+                    notesStore.notesFor(bvid, parts)
+                }
+            }
+            if (current.detail?.bvid == bvid || (current.detail == null && openedCard?.bvid == bvid)) {
+                player { copy(videoNotes = notes) }
+            }
+        }
+        notesLoadJob = job
+        trackNotesJob(job)
+    }
+
+    override fun jumpToNote(note: VideoNote) {
+        val detail = current.detail ?: return jumpToTimestamp(note.positionMs)
+        if (note.bvid.isNotBlank() && note.bvid != detail.bvid) return
+        val currentPart = detail.parts.getOrNull(current.currentPartIndex)
+        if (note.cid <= 0L || currentPart?.cid == note.cid) {
+            return jumpToTimestamp(note.positionMs)
+        }
+        val targetIndex = detail.parts.indexOfFirst { it.cid == note.cid }
+        if (targetIndex < 0) {
+            return jumpToTimestamp(note.positionMs)
+        }
+        pauseOnLoad = false
+        loadPart(targetIndex, 0L, explicitStartMs = note.positionMs)
+    }
+
+    override fun captureSubtitleNote(remark: String, positionMsOverride: Long?, subtitleOverride: String?) {
+        val detail = current.detail ?: return
+        val part = detail.parts.getOrNull(current.currentPartIndex)
+        val posMs = (positionMsOverride ?: playbackPositionMs.value).coerceAtLeast(0L)
+        val excerpt = (subtitleOverride ?: timeline.cues.subtitleAt(posMs).ifBlank { current.subtitleText }).trim()
+        val bvid = detail.bvid
+        val cid = part?.cid ?: 0L
+        val title = detail.title
+        val parts = detail.parts
+        player { copy(noteSaveError = null) }
+        val job = scope.launch {
+            val result = notesMutex.withLock {
+                withContext(notesIoDispatcher) {
+                    notesStore.addWithResult(
+                        bvid = bvid,
+                        cid = cid,
+                        videoTitle = title,
+                        positionMs = posMs,
+                        subtitleExcerpt = excerpt,
+                        remark = remark,
+                    )
+                }
+            }
+            val added = result.note
+            if (added == null) {
+                val err = "笔记保存失败，请检查存储空间后重试"
+                player { copy(noteSaveError = err).withToast(err) }
+                return@launch
+            }
+            val refreshed = notesStore.notesFor(bvid, parts)
+            val toast = if (result.evictedCount > 0) {
+                "已记录笔记 ${formatNoteTimestamp(added.positionMs)}（已达 ${VIDEO_NOTES_LIMIT} 条上限，已淘汰最旧的 ${result.evictedCount} 条）"
+            } else {
+                "已记录笔记 ${formatNoteTimestamp(added.positionMs)}"
+            }
+            player {
+                val updated = if (this.detail?.bvid == bvid) {
+                    copy(videoNotes = refreshed, notesSaved = notesSaved + 1, noteSaveError = null)
+                } else {
+                    this
+                }
+                updated.withToast(toast)
+            }
+        }
+        trackNotesJob(job)
+    }
+
+    override fun deleteVideoNote(noteId: String) {
+        val bvid = current.detail?.bvid ?: openedCard?.bvid ?: ""
+        val parts = current.detail?.parts.orEmpty()
+        val job = scope.launch {
+            val deleted = notesMutex.withLock {
+                withContext(notesIoDispatcher) { notesStore.delete(noteId) }
+            }
+            if (!deleted) return@launch
+            val refreshed = notesStore.notesFor(bvid, parts)
+            player {
+                val updated = if (this.detail?.bvid == bvid || (this.detail == null && openedCard?.bvid == bvid)) {
+                    copy(videoNotes = refreshed)
+                } else {
+                    this
+                }
+                updated.withToast("已删除笔记")
+            }
+        }
+        trackNotesJob(job)
+    }
     override fun updateDanmakuSettings(transform: (DanmakuSettings) -> DanmakuSettings) =
         updateSettings { it.copy(danmakuSettings = transform(it.danmakuSettings)) }
 
@@ -756,6 +962,7 @@ class BiliSpaceController internal constructor(
     override fun retryComments() = interactions.retryComments()
     override fun retryRelated() = interactions.retryRelated()
     override fun retryDanmaku() = partAssets.retryDanmaku()
+    override fun requestSubtitleCues() = partAssets.requestSubtitleCues()
     override fun openCommentThread(comment: CommentItem) = interactions.openCommentThread(comment)
     override fun closeCommentThread() = interactions.closeCommentThread()
     override fun loadMoreCommentReplies() = interactions.loadMoreCommentReplies()

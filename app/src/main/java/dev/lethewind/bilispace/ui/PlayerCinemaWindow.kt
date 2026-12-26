@@ -52,9 +52,11 @@ import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.windows.Subwindow
 import com.pico.spatial.ui.design.windows.SubwindowPlacement
 import com.pico.spatial.ui.platform.ViewPoint
+import dev.lethewind.bilispace.BiliSpaceApp
 import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.model.AppSettings
 import dev.lethewind.bilispace.model.BiliSpaceActions
+import dev.lethewind.bilispace.model.DanmakuSettings
 import dev.lethewind.bilispace.model.PlayerUiState
 import dev.lethewind.bilispace.state.BiliSpaceController
 import dev.lethewind.bilispace.state.LocalPlaybackPositionMs
@@ -62,7 +64,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 
-internal enum class CinemaPanel { Quality, Speed, Danmaku, BlockKeywords, Composer, Stereo, SleepTimer, QuickJump, More }
+internal enum class CinemaPanel { Quality, Speed, Danmaku, BlockKeywords, Composer, Stereo, SleepTimer, QuickJump, More, Storyboard }
 
 internal fun quickJumpPercentTargetMs(durationMs: Long, percent: Int): Long {
     if (durationMs <= 0L) return 0L
@@ -85,13 +87,14 @@ internal object CinemaTokens {
     val PreviewHeight = 135.dp
 }
 
-// The flat host wraps actions, and its Application class is absent from the spatial source set.
-// Resolve its public controller getter once per window until both hosts provide the local directly.
+// Both hosts hand the player a wrapper around the controller, not the controller itself. The flat
+// Application class is absent from the spatial source set, so its getter is resolved by name.
 internal fun hostPlaybackClock(actions: BiliSpaceActions, application: Context): StateFlow<Long>? =
     hostController(actions, application)?.playbackPositionMs
 
 private fun hostController(actions: BiliSpaceActions, application: Context): BiliSpaceController? {
     if (actions is BiliSpaceController) return actions
+    if (application is BiliSpaceApp) return application.controller.takeIf { actions === it.windowActions }
     if (BuildConfig.FLAVOR != "compat3d") return null
     val getter = application.javaClass.methods.singleOrNull {
         it.name.substringBefore('$') == "getController" && it.parameterCount == 0 &&
@@ -125,9 +128,11 @@ fun PlayerCinemaWindow(
         val browse = controller.state.collectAsState()
         remember(browse) { derivedStateOf { browse.value.settings } }.value
     } else remember { AppSettings() }
+    // The player state may carry subtitle-safe danmaku overrides. Settings controls edit what is saved.
+    val savedDanmaku = settings.danmakuSettings.takeIf { appSettings != null || controller != null }
     CompositionLocalProvider(LocalPlaybackPositionMs provides clock) {
         CinemaContent(
-            state, actions, videoSurface, modifier, v2, v2Callbacks, settings,
+            state, actions, videoSurface, modifier, v2, v2Callbacks, settings, savedDanmaku,
             onRetry = onRetry ?: actions::retryPlayback,
         )
     }
@@ -142,6 +147,7 @@ private fun CinemaContent(
     v2: UiV2PlayerExtra,
     v2Callbacks: UiV2Callbacks,
     appSettings: AppSettings,
+    savedDanmaku: DanmakuSettings?,
     onRetry: () -> Unit,
 ) {
     BiliSpatialTheme(appearanceMode = v2.appearanceMode ?: SpatialUiSession.appearanceMode) {
@@ -163,6 +169,7 @@ private fun CinemaContent(
             }
         }
         val playbackClock = LocalPlaybackPositionMs.current
+        val storyboard = remember(state.detail?.bvid, state.currentPartIndex) { StoryboardSession() }
         var sharePosition by remember(state.detail?.bvid, state.currentPartIndex) { mutableStateOf<Long?>(null) }
         var showGuide by remember(state.detail?.bvid) { mutableStateOf(false) }
         var previewVisible by remember { mutableStateOf(false) }
@@ -181,6 +188,7 @@ private fun CinemaContent(
             idle = false
             interactionStamp++
         }
+        val keyFocus = remember { PlayerKeyFocus() }
         // Match paint order. Never unregister between the menu and its replacement modal.
         val inThread = state.companionOpen && state.activeCommentThread != null
         val modalOpen = { showGuide || sharePosition != null || state.favoritePickerVisible || panel != null }
@@ -191,7 +199,11 @@ private fun CinemaContent(
                 sharePosition != null -> sharePosition = null
                 state.favoritePickerVisible -> actions.dismissFavoritePicker()
                 panel == CinemaPanel.BlockKeywords -> panel = CinemaPanel.Danmaku
-                panel != null -> panel = null
+                panel != null -> {
+                    val wasStoryboard = panel == CinemaPanel.Storyboard
+                    panel = null
+                    if (wasStoryboard) keyFocus.requester.requestFocus()
+                }
                 state.statsOverlayVisible -> actions.toggleStatsOverlay()
                 inThread -> actions.closeCommentThread()
             }
@@ -199,7 +211,6 @@ private fun CinemaContent(
         }
         val prepareOverlay = rememberOverlayBackHandler(overlayOpen, dismissOverlay)
         val embedded = v2.hostMode == UiPlayerHostMode.EMBEDDED
-        val keyFocus = remember { PlayerKeyFocus() }
         var detailsFocused by remember { mutableStateOf(false) }
         LaunchedEffect(state.companionOpen) {
             if (!state.companionOpen && detailsFocused) {
@@ -207,10 +218,20 @@ private fun CinemaContent(
                 keyFocus.requester.requestFocus()
             }
         }
+        LaunchedEffect(state.audioOnlyMode) {
+            if (state.audioOnlyMode) {
+                panel = null
+                showGuide = false
+                sharePosition = null
+                keyFocus.requester.requestFocus()
+            }
+        }
         val keyBack = {
             when {
                 overlayOpen() -> dismissOverlay()
+                state.theaterStageActive -> actions.exitCinemaStage()
                 state.companionOpen -> actions.toggleCompanion(null)
+                state.audioOnlyMode -> actions.setAudioOnlyMode(false)
                 else -> actions.closePlayer()
             }
         }
@@ -243,6 +264,12 @@ private fun CinemaContent(
             },
             onBack = keyBack,
             onHandled = bump,
+            onStoryboard = {
+                if (canOpenStoryboard(state) && !modalOpen()) {
+                    prepareOverlay()
+                    panel = CinemaPanel.Storyboard
+                }
+            },
         ).clipToBounds().background(backdrop).observeChromePointers(
             pictureBounds, onPressing = { pressing = it }, onBottomHovered = { bottomHovered = it },
         )) {
@@ -274,18 +301,18 @@ private fun CinemaContent(
                 val availableWidth = if (pinned) videoWidth else videoWidth - CinemaTokens.OverlayInset * 2
                 val barHeight = CinemaTokens.BarHeight
                 val budget = videoHeight - barHeight - CinemaTokens.CanvasToBarGap - CinemaTokens.BottomInset
-                val canvasWidth = if (pinned) minOf(videoWidth, budget.coerceAtLeast(0.dp) * (16f / 9f)) else videoWidth
-                val canvasHeight = if (pinned) canvasWidth * (9f / 16f) else videoHeight
+                val canvasWidth = if (pinned && !state.audioOnlyMode) minOf(videoWidth, budget.coerceAtLeast(0.dp) * (16f / 9f)) else videoWidth
+                val canvasHeight = if (pinned && !state.audioOnlyMode) canvasWidth * (9f / 16f) else videoHeight
                 val barWidth = if (pinned) minOf(videoWidth, maxOf(canvasWidth, 1200.dp))
                     else minOf(availableWidth, 1240.dp)
                 val controls = when {
-                    barWidth >= 760.dp -> ControlLayout.Wide
-                    barWidth >= 520.dp -> ControlLayout.Medium
+                    barWidth >= 860.dp -> ControlLayout.Wide
+                    barWidth >= 560.dp -> ControlLayout.Medium
                     else -> ControlLayout.Narrow
                 }
-                val overlayHeight = if (pinned) 0.dp else barHeight + CinemaTokens.OverlayInset
+                val overlayHeight = if (pinned || state.audioOnlyMode) 0.dp else barHeight + CinemaTokens.OverlayInset
                 val controlsInset by animateDpAsState(
-                    if (chromeVisible) overlayHeight else 0.dp, tween(CinemaTokens.MotionMs), label = "subtitle-clearance",
+                    if (chromeVisible && !state.audioOnlyMode) overlayHeight else 0.dp, tween(CinemaTokens.MotionMs), label = "subtitle-clearance",
                 )
                 CinemaCanvas(
                     state = state,
@@ -300,6 +327,7 @@ private fun CinemaContent(
                     darkPopovers = !pinned,
                     controls = controls,
                     appSettings = appSettings,
+                    savedDanmaku = savedDanmaku,
                     infoSource = infoSource,
                     transientSource = transientSource,
                     panel = panel,
@@ -333,7 +361,8 @@ private fun CinemaContent(
                     Modifier.align(Alignment.BottomCenter).padding(bottom = CinemaTokens.OverlayInset)
                 }
                 AnimatedVisibility(
-                    visible = chromeVisible,
+                    // The wall and ambient audio stage cover the bar; hidden controls must not take focus behind them.
+                    visible = chromeVisible && !state.audioOnlyMode && panel != CinemaPanel.Storyboard,
                     modifier = placement,
                     enter = fadeIn(tween(CinemaTokens.MotionMs)) + slideInVertically(tween(CinemaTokens.MotionMs)) { it },
                     exit = fadeOut(tween(CinemaTokens.MotionMs)) + slideOutVertically(tween(CinemaTokens.MotionMs)) { it },
@@ -359,6 +388,14 @@ private fun CinemaContent(
                         )
                     }
                 }
+                StoryboardWallLayer(
+                    visible = panel == CinemaPanel.Storyboard,
+                    state = state,
+                    actions = actions,
+                    videoshot = v2.videoshot,
+                    session = storyboard,
+                    onClose = { panel = null; keyFocus.requester.requestFocus(); bump() },
+                )
             }
             if (embedded && !stackedDetails && revealX > 0.dp) {
                 EmbeddedDetails(

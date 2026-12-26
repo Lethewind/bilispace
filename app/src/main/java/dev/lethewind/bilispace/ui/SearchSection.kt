@@ -1,5 +1,7 @@
 package dev.lethewind.bilispace.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -8,6 +10,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -54,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
@@ -100,9 +104,11 @@ internal fun SearchSection(
     onSearchOrderChange: (UiSearchOrder) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    var localSubmitted by remember { mutableStateOf(false) }
+    var localSubmittedQuery by remember { mutableStateOf<String?>(null) }
     var suggestionsCollapsed by remember { mutableStateOf(false) }
     var searchButtonWidth by remember { mutableIntStateOf(0) }
+    val trimmedQuery = state.searchQuery.trim()
+    val localSubmitted = localSubmittedQuery != null && trimmedQuery.isNotEmpty() && localSubmittedQuery == trimmedQuery
     val submitted = state.searchSubmitted || v2.searchSubmitted || localSubmitted
     val density = LocalDensity.current
     // The system keyboard stays up for as long as the field holds the caret. Every submit releases both,
@@ -115,9 +121,10 @@ internal fun SearchSection(
     }
 
     val submit: (String) -> Unit = { query ->
-        if (query.isNotBlank()) {
+        val clean = query.trim()
+        if (clean.isNotEmpty()) {
             releaseKeyboard()
-            localSubmitted = true
+            localSubmittedQuery = clean
             suggestionsCollapsed = true
             actions.submitSearch(query)
         }
@@ -125,7 +132,7 @@ internal fun SearchSection(
     val pickSuggestion: (String) -> Unit = { raw ->
         val keyword = stripSuggestionMarkup(raw)
         releaseKeyboard()
-        localSubmitted = true
+        localSubmittedQuery = keyword.trim().takeIf { it.isNotEmpty() }
         suggestionsCollapsed = true
         val custom = v2Callbacks.onSuggestionPick
         if (custom != null) {
@@ -136,6 +143,13 @@ internal fun SearchSection(
         }
     }
     val showSuggestions = state.searchQuery.isNotBlank() && v2.searchSuggestions.isNotEmpty() && !suggestionsCollapsed
+    val browseBackSuppressed = LocalBrowseBackSuppressed.current
+    if (LocalOnBackPressedDispatcherOwner.current != null) {
+        BackHandler(enabled = !browseBackSuppressed && showSuggestions) {
+            suggestionsCollapsed = true
+            releaseKeyboard()
+        }
+    }
     val showHot = shouldShowHotSearch(state.searchQuery, state.searchResults, submitted)
     val showSort = submitted || state.searchResults.isNotEmpty()
 
@@ -149,13 +163,13 @@ internal fun SearchSection(
                     value = state.searchQuery,
                     onValueChange = { text ->
                         // Edited text has not been searched yet, so it cannot have "no results" either.
-                        localSubmitted = false
+                        localSubmittedQuery = null
                         suggestionsCollapsed = false
                         actions.updateSearchQuery(text)
                     },
                     onSubmit = { submit(state.searchQuery) },
                     onClear = {
-                        localSubmitted = false
+                        localSubmittedQuery = null
                         suggestionsCollapsed = false
                         actions.updateSearchQuery("")
                     },
@@ -386,6 +400,8 @@ private fun SuggestionList(query: String, suggestions: List<String>, onPick: (St
                 radius = BiliTokens.CardRadius + 4.dp,
                 elevation = 10.dp,
             )
+            // Absorb taps on gaps/padding so clicks never leak through to cards underneath.
+            .pointerInput(Unit) { detectTapGestures {} }
             // Eight rows are taller than a short window.
             .verticalScroll(rememberScrollState())
             .padding(8.dp),
@@ -420,14 +436,27 @@ private fun SuggestionList(query: String, suggestions: List<String>, onPick: (St
 @Composable
 private fun SearchIdleHint(text: String, hint: String) {
     val palette = LocalBiliPalette.current
-    Column(Modifier.fillMaxSize().padding(top = 64.dp), horizontalAlignment = Alignment.CenterHorizontally) {
-        Box(Modifier.size(72.dp).clip(CircleShape).background(palette.controlFill), contentAlignment = Alignment.Center) {
-            BiliIcon(R.drawable.ic_bili_search, tint = palette.secondaryInk, size = 32.dp)
+    BoxWithConstraints(Modifier.fillMaxSize()) {
+        val compact = maxHeight < 260.dp
+        Column(
+            Modifier
+                .fillMaxSize()
+                // Inside the hot search grid the height is unbounded, and a nested scroll would crash.
+                .then(if (constraints.hasBoundedHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier)
+                .padding(top = if (compact) 20.dp else 64.dp, bottom = 16.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Box(
+                Modifier.size(if (compact) 52.dp else 72.dp).clip(CircleShape).background(palette.controlFill),
+                contentAlignment = Alignment.Center,
+            ) {
+                BiliIcon(R.drawable.ic_bili_search, tint = palette.secondaryInk, size = if (compact) 24.dp else 32.dp)
+            }
+            Spacer(Modifier.height(if (compact) 10.dp else 16.dp))
+            Text(text = text, style = BiliType.subtitle(), color = palette.primaryInk)
+            Spacer(Modifier.height(6.dp))
+            Text(text = hint, style = BiliType.meta(), color = palette.tertiaryInk)
         }
-        Spacer(Modifier.height(16.dp))
-        Text(text = text, style = BiliType.subtitle(), color = palette.primaryInk)
-        Spacer(Modifier.height(6.dp))
-        Text(text = hint, style = BiliType.meta(), color = palette.tertiaryInk)
     }
 }
 

@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Text
+import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.PlaybackLoopMode
@@ -41,6 +42,37 @@ import dev.lethewind.bilispace.model.SleepTimerOption
 import dev.lethewind.bilispace.model.VideoAspectMode
 
 internal enum class ControlLayout { Narrow, Medium, Wide }
+
+/** Compact, readable control-bar quality chip text so verbose Bilibili labels never degrade to generic "清晰度". */
+internal fun formatControlBarQualityLabel(
+    label: String,
+    qn: Int = 0,
+    compact: Boolean = false,
+): String {
+    val trimmed = label.trim()
+    val upper = trimmed.uppercase()
+    val mapped = when {
+        "8K" in upper || qn == 127 -> "8K"
+        "杜比" in trimmed || qn == 126 -> if (compact) "杜比" else "杜比视界"
+        "HDR" in upper || qn == 125 -> "HDR"
+        "4K" in upper || qn == 120 -> "4K"
+        "1080P" in upper && ("60" in upper || "高帧" in trimmed) -> "1080P60"
+        "1080P" in upper && ("高码" in trimmed || "+" in trimmed) -> "1080P+"
+        qn == 116 -> "1080P60"
+        qn == 112 -> "1080P+"
+        "1080P" in upper -> "1080P"
+        "720P" in upper && ("60" in upper || "高帧" in trimmed) -> "720P60"
+        qn == 74 -> "720P60"
+        "720P" in upper -> "720P"
+        "480P" in upper -> "480P"
+        "360P" in upper -> "360P"
+        else -> null
+    }
+    if (mapped != null) return mapped
+    if (trimmed.isEmpty()) return "清晰度"
+    val maxLength = if (compact) 8 else 10
+    return if (trimmed.length > maxLength) "清晰度" else trimmed
+}
 
 @Composable
 internal fun CinemaControlBar(
@@ -62,13 +94,14 @@ internal fun CinemaControlBar(
     val narrow = controls == ControlLayout.Narrow
     val gap = when {
         narrow -> 4.dp
-        barWidth < 800.dp -> 8.dp
+        barWidth < 880.dp -> 6.dp
+        barWidth < 960.dp -> 8.dp
         else -> 10.dp
     }
-    val inset = when (controls) {
-        ControlLayout.Narrow -> 8.dp
-        ControlLayout.Medium -> 12.dp
-        ControlLayout.Wide -> 18.dp
+    val inset = when {
+        controls == ControlLayout.Narrow -> 8.dp
+        controls == ControlLayout.Medium || barWidth < 960.dp -> 12.dp
+        else -> 18.dp
     }
     // Reserve both chips and all four gaps before sizing the three narrow-screen icons.
     // Below 48dp the chips give way instead.
@@ -77,6 +110,7 @@ internal fun CinemaControlBar(
     val hasActiveMenuState = state.isMuted || state.playbackSpeed != 1f ||
         state.isMirrored ||
         state.theaterDimming ||
+        state.audioOnlyMode ||
         state.statsOverlayVisible ||
         state.abLoopStartMs != null ||
         state.sleepTimerOption != SleepTimerOption.OFF ||
@@ -148,12 +182,17 @@ internal fun CinemaControlBar(
                 MuteButton(state.isMuted) { actions.toggleMute(); onInteraction() }
             }
             Spacer(Modifier.weight(1f))
-            val quality = state.qualityLabel()
-            SpatialTooltipBox("切换清晰度", Modifier.widthIn(max = if (narrow) 96.dp else 100.dp)) {
+            val quality = formatControlBarQualityLabel(
+                label = state.qualityLabel(),
+                qn = state.selectedQn,
+                compact = narrow && barWidth < 360.dp,
+            )
+            SpatialTooltipBox("切换清晰度", Modifier.widthIn(max = if (narrow) 96.dp else 112.dp)) {
                 CapsuleTextChip(
-                    text = if (quality.length > 8 || (narrow && barWidth < 360.dp && quality.length > 6)) "清晰度" else quality,
+                    text = quality,
                     active = activePanel == CinemaPanel.Quality,
                     compact = narrow,
+                    contentDescription = "切换清晰度",
                 ) { onTogglePanel(CinemaPanel.Quality) }
             }
             SpatialTooltipBox("播放倍速") {
@@ -171,12 +210,28 @@ internal fun CinemaControlBar(
                 cue = if (danmakuOn) BiliCue.Off else BiliCue.On,
                 onClick = { actions.updateDanmakuSettings { it.copy(enabled = !it.enabled) }; onInteraction() },
             )
+            if (!narrow) {
+                SpatialTooltipIconButton(
+                    modifier = Modifier.size(iconSize),
+                    label = "摊开看（G）",
+                    icon = R.drawable.ic_bili_grid,
+                    active = activePanel == CinemaPanel.Storyboard,
+                    onClick = { if (canOpenStoryboard(state)) onTogglePanel(CinemaPanel.Storyboard) },
+                )
+            }
             if (wide) {
                 LikeQuickButton(state, actions, onInteraction)
                 SpatialTooltipIconButton(
+                    label = if (state.audioOnlyMode) "恢复看画面" else "躺平听播",
+                    icon = R.drawable.ic_bili_headphones,
+                    active = state.audioOnlyMode,
+                    accent = palette.pink,
+                    onClick = { actions.toggleAudioOnlyMode(); onInteraction() },
+                )
+                SpatialTooltipIconButton(
                     label = "全屏影院环境",
                     icon = R.drawable.ic_bili_cinema,
-                    active = v2.theaterStageActive,
+                    active = if (BuildConfig.FLAVOR == "compat3d") state.theaterDimming else v2.theaterStageActive,
                     onClick = { v2Callbacks.onEnterCinemaStage(); onInteraction() },
                 )
             }
@@ -299,6 +354,7 @@ internal fun CapsuleTextChip(
     modifier: Modifier = Modifier,
     blue: Boolean = false,
     compact: Boolean = false,
+    contentDescription: String? = null,
     onClick: () -> Unit,
 ) {
     val palette = LocalBiliPalette.current
@@ -308,7 +364,10 @@ internal fun CapsuleTextChip(
             .widthIn(min = if (compact) 56.dp else 72.dp)
             .clip(RoundedCornerShape(BiliTokens.PillRadius))
             .background(if (blue) palette.blueSoft else if (active) palette.pink.copy(alpha = 0.22f) else palette.controlFill)
-            .semantics { selected = active }
+            .semantics {
+                selected = active
+                if (contentDescription != null) this.contentDescription = contentDescription
+            }
             .biliClickable(radius = BiliTokens.PillRadius, onClick = onClick)
             .padding(horizontal = if (compact) 4.dp else 8.dp),
         contentAlignment = Alignment.Center,

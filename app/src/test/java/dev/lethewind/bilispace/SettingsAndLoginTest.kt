@@ -193,7 +193,7 @@ class SettingsAndLoginTest {
         val login = LoginSession(this, state, BiliCookieStore(emptyMap()) {}, {
             starts++
             LanLoginCompanionServer {
-                WifiSubnet(java.net.InetAddress.getByName("127.0.0.1") as java.net.Inet4Address, 8)
+                WifiSubnet(loopbackV4, 8)
             }
         }, { BiliApiClient(it, http) }, { error("unexpected login") })
         login.select(LoginMethod.HEADSET_QR)

@@ -65,10 +65,10 @@ private val MenuHeading = 20.dp
 private enum class MoreMenuPage(val label: String) { Common("常用"), Tools("画面与工具") }
 
 internal enum class MoreMenuAction {
-    Compose, ToggleDanmaku, DanmakuSettings, Subtitle, Like, Triple, Coin, Favorite, WatchLater,
+    Compose, ToggleDanmaku, DanmakuSettings, Subtitle, QuickNote, Like, Triple, Coin, Favorite, WatchLater,
     PreviousChapter, NextChapter, Rewind, Forward, Mute,
-    Loop, Aspect, AbLoop, Mirror, Stereo, Theater, Intro, Outro, Sponsor, Stage, Window,
-    Timer, Stats, Share, Guide,
+    Loop, Aspect, AbLoop, Mirror, Stereo, Theater, AudioOnly, Intro, Outro, Sponsor, Stage, Window,
+    Timer, Stats, Share, Guide, Storyboard,
 }
 
 /** Holds only values, so a tile skips recomposition until something it shows has changed. */
@@ -122,6 +122,12 @@ internal fun commonMenu(state: PlayerUiState, v2: UiV2PlayerExtra, controls: Con
             enabled = v2.subtitleAvailable,
         ),
         MoreMenuItem(
+            MoreMenuAction.QuickNote, R.drawable.ic_bili_note,
+            label = "记一句",
+            tooltip = "摘录当前字幕并记笔记",
+            enabled = detail != null,
+        ),
+        MoreMenuItem(
             MoreMenuAction.Like, R.drawable.ic_bili_like, if (liked) "取消点赞" else "点赞",
             active = liked, enabled = detail != null,
         ),
@@ -146,6 +152,8 @@ internal fun commonMenu(state: PlayerUiState, v2: UiV2PlayerExtra, controls: Con
         ),
     )
     val shortcuts = buildList {
+        add(MoreMenuItem(MoreMenuAction.Storyboard, R.drawable.ic_bili_grid, "摊开看", "摊开看画面墙",
+            enabled = canOpenStoryboard(state)))
         if (state.chapters.isNotEmpty()) {
             add(MoreMenuItem(MoreMenuAction.PreviousChapter, R.drawable.ic_bili_prev_chapter, "上一章", "跳到上一章"))
             add(MoreMenuItem(MoreMenuAction.NextChapter, R.drawable.ic_bili_next_chapter, "下一章", "跳到下一章"))
@@ -204,6 +212,8 @@ internal fun toolsMenu(
         }
         add(MoreMenuItem(MoreMenuAction.Theater, R.drawable.ic_bili_theater, "影院调暗",
             if (state.theaterDimming) "退出影院调暗" else "影院调暗", active = state.theaterDimming))
+        add(MoreMenuItem(MoreMenuAction.AudioOnly, R.drawable.ic_bili_headphones, "躺平听播",
+            if (state.audioOnlyMode) "退出躺平听播" else "切入躺平听播", active = state.audioOnlyMode))
         add(MoreMenuItem(MoreMenuAction.Intro, R.drawable.ic_bili_skip,
             if (intro > 0) "片头 ${intro}秒" else "跳过片头",
             if (intro > 0) "自动跳过片头 · ${intro}秒" else "自动跳过片头 · 关", active = intro > 0))
@@ -222,7 +232,7 @@ internal fun toolsMenu(
         ))
         if (controls != ControlLayout.Wide) {
             add(MoreMenuItem(MoreMenuAction.Stage, R.drawable.ic_bili_cinema, "全屏影院", "全屏影院环境",
-                active = v2.theaterStageActive))
+                active = if (BuildConfig.FLAVOR == "compat3d") state.theaterDimming else v2.theaterStageActive))
         }
         // The flat build has a single Activity and no second window to move to.
         if (BuildConfig.FLAVOR != "compat3d") {
@@ -311,6 +321,7 @@ internal fun MoreMenuPanel(
             MoreMenuAction.ToggleDanmaku -> actions.updateDanmakuSettings { it.copy(enabled = !it.enabled) }
             MoreMenuAction.DanmakuSettings -> onOpenPanel(CinemaPanel.Danmaku)
             MoreMenuAction.Subtitle -> v2Callbacks.onToggleSubtitle()
+            MoreMenuAction.QuickNote -> actions.captureSubtitleNote()
             MoreMenuAction.Like -> actions.toggleLike()
             MoreMenuAction.Triple -> actions.tripleAction()
             MoreMenuAction.Coin -> actions.giveCoin()
@@ -327,6 +338,7 @@ internal fun MoreMenuPanel(
             MoreMenuAction.Mirror -> actions.toggleMirror()
             MoreMenuAction.Stereo -> onOpenPanel(CinemaPanel.Stereo)
             MoreMenuAction.Theater -> actions.toggleTheaterDimming()
+            MoreMenuAction.AudioOnly -> { onDismiss(); actions.toggleAudioOnlyMode() }
             MoreMenuAction.Intro -> actions.updateSettings { it.copy(skipIntroSec = IntroSkipSteps.after(it.skipIntroSec)) }
             MoreMenuAction.Outro -> actions.updateSettings { it.copy(skipOutroSec = OutroSkipSteps.after(it.skipOutroSec)) }
             MoreMenuAction.Sponsor -> v2Callbacks.onSkipSponsorSegment()
@@ -340,6 +352,7 @@ internal fun MoreMenuPanel(
             MoreMenuAction.Stats -> actions.toggleStatsOverlay()
             MoreMenuAction.Share -> onShare()
             MoreMenuAction.Guide -> onShowGuide()
+            MoreMenuAction.Storyboard -> onOpenPanel(CinemaPanel.Storyboard)
         }
         onInteraction()
     }
@@ -370,6 +383,7 @@ internal fun MoreMenuPanel(
                 MenuStatus(if (state.abLoopEndMs != null) "A-B 复读中" else "已设 A 点", active = true)
             }
             if (state.isMirrored) MenuStatus("水平镜像", active = true)
+            if (state.audioOnlyMode) MenuStatus("躺平听播", active = true)
             if (state.sleepTimerOption != SleepTimerOption.OFF) MenuStatus("定时 ${state.sleepTimerOption.label}", active = true)
             if (state.isMuted) MenuStatus("已静音", active = true)
         }

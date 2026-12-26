@@ -7,6 +7,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
@@ -50,6 +51,7 @@ fun DanmakuOverlay(
     val sorted = remember(danmakuList) { danmakuList.sortedBy { it.timeMs } }
     val latestSettings by rememberUpdatedState(settings)
     var frameTick by remember { mutableLongStateOf(0L) }
+    var viewportSize by remember { mutableStateOf(IntSize.Zero) }
 
     LaunchedEffect(sorted) { engine.setSource(sorted) }
     val latestPlaying by rememberUpdatedState(isPlaying)
@@ -62,6 +64,12 @@ fun DanmakuOverlay(
                 withFrameNanos { now -> engine.step(now, latestSettings, density.density, density.fontScale) }
                 frameTick++
             }
+        }
+    }
+    LaunchedEffect(viewportSize, settings.enabled) {
+        if (!latestPlaying && latestSettings.enabled && viewportSize.width > 0 && viewportSize.height > 0) {
+            withFrameNanos { now -> engine.step(now, latestSettings, density.density, density.fontScale) }
+            frameTick++
         }
     }
     LaunchedEffect(settings.enabled) { if (!settings.enabled) engine.clearActive() }
@@ -90,7 +98,10 @@ fun DanmakuOverlay(
     Canvas(
         modifier = modifier
             .clipToBounds()
-            .onSizeChanged { engine.viewport = it },
+            .onSizeChanged {
+                engine.viewport = it
+                viewportSize = it
+            },
     ) {
         @Suppress("UNUSED_VARIABLE")
         val tick = frameTick // read → invalidate draw (not composition) every frame
@@ -148,6 +159,8 @@ internal class DanmakuEngine {
         val startMs: Long,
         val durationMs: Long,
         val textWidth: Float,
+        val textSizePx: Float = 0f,
+        val baselineY: Float = 0f,
     ) {
         fun speed(viewWidth: Float): Float = (viewWidth + textWidth) / durationMs.toFloat()
 
@@ -172,7 +185,15 @@ internal class DanmakuEngine {
     internal val currentDisplayMs: Long get() = displayMs
 
     internal fun activeSnapshots(): List<ActiveSnapshot> = active.map {
-        ActiveSnapshot(it.item, it.track, it.startMs, it.durationMs, it.textWidth)
+        ActiveSnapshot(
+            item = it.item,
+            track = it.track,
+            startMs = it.startMs,
+            durationMs = it.durationMs,
+            textWidth = it.textWidth,
+            textSizePx = it.textSizePx,
+            baselineY = baselineYFor(it.item.mode, it.track, it.textSizePx, viewport.height.toFloat()),
+        )
     }
 
     internal fun occupiedScrollTrackCount(): Int = scrollTrackTail.count { it != null }
@@ -187,6 +208,9 @@ internal class DanmakuEngine {
     // Cached layout metrics
     private var lineHeightPx = 0f
     private var baseTextPx = 0f
+    private var currentDensity = 1f
+    internal val horizontalGapPx: Float
+        get() = scrollTrackGapPx(baseTextPx, currentDensity)
 
     private val selfPaint = Paint(Paint.ANTI_ALIAS_FLAG)
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -243,8 +267,10 @@ internal class DanmakuEngine {
         val candidateSpeed = candidate.speed(width)
         val existingTail = existing.x(now, width) + existing.textWidth
         val candidateTail = candidate.x(now, width) + candidate.textWidth
-        val existingEnterRem = ((existingTail + TRACK_GAP_PX - width) / existingSpeed).coerceAtLeast(0f)
-        val candidateEnterRem = ((candidateTail + TRACK_GAP_PX - width) / candidateSpeed).coerceAtLeast(0f)
+        val existingGap = scrollTrackGapPx(baseTextPx, currentDensity, existing.textSizePx, baseTextPx)
+        val candidateGap = scrollTrackGapPx(baseTextPx, currentDensity, candidate.textSizePx, baseTextPx)
+        val existingEnterRem = ((existingTail + existingGap - width) / existingSpeed).coerceAtLeast(0f)
+        val candidateEnterRem = ((candidateTail + candidateGap - width) / candidateSpeed).coerceAtLeast(0f)
         if (existingEnterRem > candidateEnterRem) return existing
         if (candidateEnterRem > existingEnterRem) return candidate
         val existingExitRem = (existingTail / existingSpeed).coerceAtLeast(0f)
@@ -487,6 +513,7 @@ internal class DanmakuEngine {
         val height = viewport.height.toFloat()
         if (width <= 0f || height <= 0f || !settings.enabled) return
 
+        currentDensity = density.coerceAtLeast(1f)
         baseTextPx = BASE_TEXT_SP * density * fontScale * settings.fontScale.coerceIn(0.5f, 2.0f)
         lineHeightPx = baseTextPx * 1.32f
 
@@ -542,9 +569,28 @@ internal class DanmakuEngine {
                     .coerceAtLeast(1L)
                 val newSpeed = (width + textWidth) / duration.toFloat()
                 scrollTrackTail = ensureTrackCapacity(scrollTrackTail, trackCount)
+                // Pass 1: prefer tracks not currently occupied by TOP fixed danmaku so lines never overlap.
                 for (track in 0 until trackCount) {
+                    if (hasTopOccupied(track)) continue
                     val last = scrollTrackTail[track]
-                    if (last == null || scrollTrackFree(last, newSpeed, width)) {
+                    if (last == null || scrollTrackFree(last, newSpeed, textPx, width)) {
+                        val entry = ActiveDanmaku(item, startMs, track, textWidth, textPx, duration, fill, stroke)
+                        active.add(entry)
+                        activeIds.add(item.id)
+                        scrollTrackTail[track] = entry
+                        return
+                    }
+                }
+                // Pass 2: allow a TOP-occupied row only if that TOP item will expire before the new scroll reaches it.
+                for (track in 0 until trackCount) {
+                    val top = topTrackOccupied.getOrNull(track) ?: continue
+                    val last = scrollTrackTail[track]
+                    if (last != null && !scrollTrackFree(last, newSpeed, textPx, width)) continue
+                    val topGap = scrollTrackGapPx(baseTextPx, currentDensity, top.textSizePx, textPx)
+                    val topRight = (width + top.textWidth) / 2f + topGap
+                    val topRemainingMs = (top.startMs + top.durationMs) - startMs
+                    val scrollReachTopMs = ((width - topRight) / newSpeed).coerceAtLeast(0f)
+                    if (scrollReachTopMs >= topRemainingMs) {
                         val entry = ActiveDanmaku(item, startMs, track, textWidth, textPx, duration, fill, stroke)
                         active.add(entry)
                         activeIds.add(item.id)
@@ -553,10 +599,11 @@ internal class DanmakuEngine {
                     }
                 }
                 if (item.isSelf) {
-                    val entry = ActiveDanmaku(item, startMs, 0, textWidth, textPx, duration, fill, stroke)
+                    val selfTrack = (0 until trackCount).firstOrNull { !hasTopOccupied(it) } ?: 0
+                    val entry = ActiveDanmaku(item, startMs, selfTrack, textWidth, textPx, duration, fill, stroke)
                     active.add(entry)
                     activeIds.add(item.id)
-                    scrollTrackTail[0] = moreRestrictiveScrollTail(scrollTrackTail[0], entry, width)
+                    scrollTrackTail[selfTrack] = moreRestrictiveScrollTail(scrollTrackTail[selfTrack], entry, width)
                 }
             }
             DanmakuMode.TOP, DanmakuMode.BOTTOM -> {
@@ -568,6 +615,19 @@ internal class DanmakuEngine {
                 } else {
                     bottomTrackOccupied = ensureTrackCapacity(bottomTrackOccupied, fixedTracks)
                     bottomTrackOccupied
+                }
+                if (isTop) {
+                    val topLeft = (width - textWidth) / 2f
+                    // Pass 1: avoid rows with active SCROLL items that have not yet cleared the centered TOP span.
+                    for (track in 0 until fixedTracks) {
+                        if (slots[track] == null && !hasScrollConflictForTop(track, topLeft, textPx, width)) {
+                            val entry = ActiveDanmaku(item, startMs, track, textWidth, textPx, FIXED_DURATION_MS, fill, stroke)
+                            active.add(entry)
+                            activeIds.add(item.id)
+                            slots[track] = entry
+                            return
+                        }
+                    }
                 }
                 for (track in 0 until fixedTracks) {
                     if (slots[track] == null) {
@@ -589,16 +649,39 @@ internal class DanmakuEngine {
         // No free track → drop (same policy as the official client under heavy load).
     }
 
-    /** Track is free when the previous tail has fully entered AND the new head can't catch it before it exits. */
-    private fun scrollTrackFree(last: ActiveDanmaku, newSpeed: Float, width: Float): Boolean {
+    private fun hasTopOccupied(track: Int): Boolean =
+        track in topTrackOccupied.indices && topTrackOccupied[track] != null
+
+    private fun hasScrollConflictForTop(track: Int, topLeft: Float, topTextSizePx: Float, width: Float): Boolean {
+        val now = displayMs
+        for (i in 0 until active.size) {
+            val entry = active[i]
+            if (entry.item.mode != DanmakuMode.SCROLL || entry.track != track) continue
+            val gap = scrollTrackGapPx(baseTextPx, currentDensity, entry.textSizePx, topTextSizePx)
+            val tail = entry.x(now, width) + entry.textWidth
+            // If the scrolling item's tail has not passed left of the centered TOP text, it will cross or overlap it.
+            if (tail + gap > topLeft) return true
+        }
+        return false
+    }
+
+    /** Track is free when the previous tail has entered with adaptive gap AND the new head cannot close within that gap before exit. */
+    private fun scrollTrackFree(last: ActiveDanmaku, newSpeed: Float, newTextSizePx: Float, width: Float): Boolean {
+        val gap = scrollTrackGapPx(baseTextPx, currentDensity, last.textSizePx, newTextSizePx)
         val lastSpeed = last.speed(width)
         val lastX = width - (displayMs - last.startMs) * lastSpeed
         val tail = lastX + last.textWidth
-        if (tail + TRACK_GAP_PX > width) return false
+        if (tail + gap > width) return false
         if (newSpeed <= lastSpeed) return true
+        if (width <= gap) return false
         val lastExitMs = tail / lastSpeed
-        val newReachLeftMs = width / newSpeed
-        return newReachLeftMs >= lastExitMs
+        val newReachGapMs = (width - gap) / newSpeed
+        return newReachGapMs >= lastExitMs
+    }
+
+    private fun baselineYFor(mode: DanmakuMode, track: Int, textSizePx: Float, height: Float): Float = when (mode) {
+        DanmakuMode.SCROLL, DanmakuMode.TOP -> TOP_PADDING_PX + track * lineHeightPx + textSizePx
+        DanmakuMode.BOTTOM -> height - BOTTOM_PADDING_PX - track * lineHeightPx - textSizePx * 0.25f
     }
 
     fun draw(canvas: android.graphics.Canvas, settings: DanmakuSettings) {
@@ -609,22 +692,11 @@ internal class DanmakuEngine {
         val now = displayMs
         for (i in 0 until active.size) {
             val d = active[i]
-            val x: Float
-            val baselineY: Float
-            when (d.item.mode) {
-                DanmakuMode.SCROLL -> {
-                    x = d.x(now, width)
-                    baselineY = TOP_PADDING_PX + d.track * lineHeightPx + d.textSizePx
-                }
-                DanmakuMode.TOP -> {
-                    x = (width - d.textWidth) / 2f
-                    baselineY = TOP_PADDING_PX + d.track * lineHeightPx + d.textSizePx
-                }
-                DanmakuMode.BOTTOM -> {
-                    x = (width - d.textWidth) / 2f
-                    baselineY = height - BOTTOM_PADDING_PX - d.track * lineHeightPx - d.textSizePx * 0.25f
-                }
+            val x = when (d.item.mode) {
+                DanmakuMode.SCROLL -> d.x(now, width)
+                DanmakuMode.TOP, DanmakuMode.BOTTOM -> (width - d.textWidth) / 2f
             }
+            val baselineY = baselineYFor(d.item.mode, d.track, d.textSizePx, height)
             if (x > width || x + d.textWidth < 0f) continue
             if (d.item.isSelf) {
                 val em = d.textSizePx
@@ -644,7 +716,7 @@ internal class DanmakuEngine {
                 canvas.drawRoundRect(left, top, right, bottom, radius, radius, selfPaint)
             }
             strokePaint.textSize = d.textSizePx
-            strokePaint.strokeWidth = (d.textSizePx * 0.12f).coerceIn(2f, 5f)
+            strokePaint.strokeWidth = danmakuStrokeWidthPx(d.textSizePx)
             strokePaint.color = d.strokeColor
             strokePaint.alpha = (alpha * (android.graphics.Color.alpha(d.strokeColor) / 255f)).toInt()
             canvas.drawText(d.item.text, x, baselineY, strokePaint)
@@ -674,7 +746,25 @@ internal class DanmakuEngine {
         private const val PRUNE_INTERVAL_MS = 250L
         private const val INITIAL_TRACK_CAPACITY = 16
         const val TRACK_GAP_PX = 24f
+        const val TRACK_GAP_MIN_DP = 24f
+        const val TRACK_GAP_EM_FACTOR = 1.25f
         const val TOP_PADDING_PX = 8f
         const val BOTTOM_PADDING_PX = 12f
+
+        internal fun danmakuStrokeWidthPx(textSizePx: Float): Float =
+            (textSizePx * 0.12f).coerceIn(2f, 5f)
+
+        internal fun scrollTrackGapPx(
+            baseTextPx: Float,
+            density: Float,
+            prevTextSizePx: Float = baseTextPx,
+            nextTextSizePx: Float = baseTextPx,
+        ): Float {
+            val safeDensity = density.coerceAtLeast(1f)
+            val safeBase = baseTextPx.coerceAtLeast(BASE_TEXT_SP * safeDensity)
+            val strokeAllowance = (danmakuStrokeWidthPx(prevTextSizePx) + danmakuStrokeWidthPx(nextTextSizePx)) * 0.5f
+            val baseGap = max(safeBase * TRACK_GAP_EM_FACTOR, TRACK_GAP_MIN_DP * safeDensity)
+            return baseGap + strokeAllowance
+        }
     }
 }

@@ -83,6 +83,7 @@ internal sealed interface ErrorRecoveryAction {
 internal sealed interface StallDecision {
     data object None : StallDecision
     data class SwitchSource(val nextIndex: Int, val attempt: Int, val codec: VideoCodec?) : StallDecision
+    data class Reprepare(val attempt: Int, val codec: VideoCodec?) : StallDecision
     data class RestartRenderers(val attempt: Int, val codec: VideoCodec?) : StallDecision
     data class ReportStallError(val message: String) : StallDecision
 }
@@ -93,6 +94,7 @@ internal sealed interface StallDecision {
  */
 internal class PlayerRecoveryCoordinator(
     private val maxStallRecoveries: Int = DEFAULT_MAX_STALL_RECOVERIES,
+    private val maxLowBufferRecoveries: Int = DEFAULT_MAX_LOW_BUFFER_RECOVERIES,
     private val maxUrlRefreshes: Int = DEFAULT_MAX_URL_REFRESHES,
     private val maxErrorSwitches: Int = DEFAULT_MAX_ERROR_SWITCHES,
 ) {
@@ -112,6 +114,14 @@ internal class PlayerRecoveryCoordinator(
     private var sourceId: Long = 0L
     private var stalledSince: Long? = null
     private var stallPosition: Long = 0L
+    private var lowBufferStalledSince: Long? = null
+    private var lowBufferPositionMs: Long = 0L
+    private var lowBufferBufferedMs: Long = 0L
+    private var lowBufferRecoveries: Int = 0
+    private var stablePlaybackSince: Long? = null
+    private var stablePlaybackStartPosMs: Long = C.TIME_UNSET
+    private var stablePlaybackLastPosMs: Long = C.TIME_UNSET
+    private var stablePlaybackLastAdvanceAtMs: Long = C.TIME_UNSET
     private var awaitingFirstProgress: Boolean = false
     private var progressTargetMs: Long = 0L
     private var preSeekPositionMs: Long = C.TIME_UNSET
@@ -147,6 +157,8 @@ internal class PlayerRecoveryCoordinator(
             // Immediately invalidate stale error/ended callbacks from the previous video or part.
             sourceId++
             stalledSince = null
+            lowBufferStalledSince = null
+            resetStablePlaybackTracking()
         }
         return id
     }
@@ -175,17 +187,30 @@ internal class PlayerRecoveryCoordinator(
         if (stallErrorActive) setPlaybackError(null)
     }
 
+    private fun resetStablePlaybackTracking() {
+        stablePlaybackSince = null
+        stablePlaybackStartPosMs = C.TIME_UNSET
+        stablePlaybackLastPosMs = C.TIME_UNSET
+        stablePlaybackLastAdvanceAtMs = C.TIME_UNSET
+    }
+
     fun clearStallTimer() {
         stalledSince = null
+        lowBufferStalledSince = null
+        resetStablePlaybackTracking()
     }
 
     fun setInteracting(pressed: Boolean) {
         interacting = pressed
         stalledSince = null
+        lowBufferStalledSince = null
+        resetStablePlaybackTracking()
     }
 
     fun awaitFirstProgress(targetMs: Long, previousMs: Long = C.TIME_UNSET) {
         stalledSince = null
+        lowBufferStalledSince = null
+        resetStablePlaybackTracking()
         progressTargetMs = targetMs
         preSeekPositionMs = previousMs
         awaitingFirstProgress = true
@@ -200,6 +225,8 @@ internal class PlayerRecoveryCoordinator(
 
     fun resetBudget() {
         recoveries = 0
+        lowBufferRecoveries = 0
+        resetStablePlaybackTracking()
         decoderRebuilt = false
         urlRefreshAttempts = 0
         errorSwitches = 0
@@ -284,6 +311,7 @@ internal class PlayerRecoveryCoordinator(
         hasRefresher: Boolean,
     ): ErrorRecoveryAction {
         stalledSince = null
+        lowBufferStalledSince = null
         if (sources.isEmpty() || index !in sources.indices) {
             return ErrorRecoveryAction.Fail("播放失败 (${error.errorCodeName})")
         }
@@ -329,23 +357,129 @@ internal class PlayerRecoveryCoordinator(
         avcFallbacks: AvcFallbacks,
     ): StallDecision {
         if (sources.isEmpty() || index !in sources.indices) return StallDecision.None
-        if (!isStalled(sample, player, nowMs) || !tick) {
-            return StallDecision.None
+        trackStablePlaybackForLowBufferBudget(sample, player, nowMs)
+        val highBufferStalled = isStalled(sample, player, nowMs)
+        val lowBufferStalled = isLowBufferBufferingStalled(sample, player, nowMs)
+        if (!tick) return StallDecision.None
+        if (highBufferStalled) {
+            if (!canRecover) {
+                setPlaybackError("播放卡住，请点击重试或切换清晰度", stall = true)
+                return StallDecision.ReportStallError(errorMessage.orEmpty())
+            }
+            val codec = sources[index].videoTrack?.videoCodec
+            val next = if (codec != null && skipCodec(codec, avcFallbacks)) 0 else index + 1
+            val rebuild = next >= sources.size
+            recoveries++
+            return if (rebuild) {
+                StallDecision.RestartRenderers(attempt = recoveries, codec = codec)
+            } else {
+                index = next
+                StallDecision.SwitchSource(nextIndex = next, attempt = recoveries, codec = codec)
+            }
         }
-        if (!canRecover) {
-            setPlaybackError("播放卡住，请点击重试或切换清晰度", stall = true)
-            return StallDecision.ReportStallError(errorMessage.orEmpty())
+        if (lowBufferStalled) {
+            lowBufferStalledSince = null
+            resetStablePlaybackTracking()
+            if (lowBufferRecoveries >= maxLowBufferRecoveries) {
+                stallPosition = sample.positionMs
+                setPlaybackError("缓冲超时，请点击重试或切换清晰度", stall = true)
+                return StallDecision.ReportStallError(errorMessage.orEmpty())
+            }
+            lowBufferRecoveries++
+            val codec = sources[index].videoTrack?.videoCodec
+            // Network low-buffer stalls only switch mirrors or re-prepare the current source;
+            // never consume the decoder hard-rebuild budget (RestartRenderers / decoderRebuilt).
+            return if (index + 1 < sources.size) {
+                index++
+                StallDecision.SwitchSource(nextIndex = index, attempt = lowBufferRecoveries, codec = codec)
+            } else {
+                StallDecision.Reprepare(attempt = lowBufferRecoveries, codec = codec)
+            }
         }
-        val codec = sources[index].videoTrack?.videoCodec
-        val next = if (codec != null && skipCodec(codec, avcFallbacks)) 0 else index + 1
-        val rebuild = next >= sources.size
-        recoveries++
-        return if (rebuild) {
-            StallDecision.RestartRenderers(attempt = recoveries, codec = codec)
-        } else {
-            index = next
-            StallDecision.SwitchSource(nextIndex = next, attempt = recoveries, codec = codec)
+        return StallDecision.None
+    }
+
+    private fun trackStablePlaybackForLowBufferBudget(sample: Playback, player: Player, nowMs: Long) {
+        if (lowBufferRecoveries == 0) {
+            resetStablePlaybackTracking()
+            return
         }
+        val healthyPlaying = !interacting &&
+            sample.error == null &&
+            player.playbackState == Player.STATE_READY &&
+            player.playWhenReady &&
+            player.playerError == null &&
+            player.playbackSuppressionReason == Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        if (!healthyPlaying) {
+            resetStablePlaybackTracking()
+            return
+        }
+        val pos = sample.positionMs
+        val since = stablePlaybackSince
+        if (since == null) {
+            stablePlaybackSince = nowMs
+            stablePlaybackStartPosMs = pos
+            stablePlaybackLastPosMs = pos
+            stablePlaybackLastAdvanceAtMs = nowMs
+            return
+        }
+        when {
+            pos > stablePlaybackLastPosMs -> {
+                stablePlaybackLastPosMs = pos
+                stablePlaybackLastAdvanceAtMs = nowMs
+            }
+            pos < stablePlaybackLastPosMs -> {
+                stablePlaybackSince = nowMs
+                stablePlaybackStartPosMs = pos
+                stablePlaybackLastPosMs = pos
+                stablePlaybackLastAdvanceAtMs = nowMs
+                return
+            }
+            nowMs - stablePlaybackLastAdvanceAtMs >= RUNNING_STALL_TIMEOUT_MS -> {
+                stablePlaybackSince = nowMs
+                stablePlaybackStartPosMs = pos
+                stablePlaybackLastAdvanceAtMs = nowMs
+                return
+            }
+        }
+        if (nowMs - since >= LOW_BUFFER_BUDGET_RESET_PLAYBACK_MS && pos > stablePlaybackStartPosMs) {
+            lowBufferRecoveries = 0
+            resetStablePlaybackTracking()
+        }
+    }
+
+    private fun isLowBufferBufferingStalled(sample: Playback, player: Player, nowMs: Long): Boolean {
+        val state = player.playbackState
+        if (interacting ||
+            sample.bufferedMs - sample.positionMs >= MIN_STALL_BUFFER_AHEAD_MS ||
+            sample.error != null ||
+            state != Player.STATE_BUFFERING ||
+            !player.playWhenReady ||
+            player.playerError != null ||
+            player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        ) {
+            lowBufferStalledSince = null
+            return false
+        }
+        val since = lowBufferStalledSince
+        if (since == null ||
+            lowBufferPositionMs != sample.positionMs ||
+            sample.bufferedMs > lowBufferBufferedMs
+        ) {
+            lowBufferStalledSince = nowMs
+            lowBufferPositionMs = sample.positionMs
+            lowBufferBufferedMs = sample.bufferedMs
+            return false
+        }
+        if (sample.bufferedMs < lowBufferBufferedMs) {
+            lowBufferBufferedMs = sample.bufferedMs
+        }
+        val timeoutMs = when {
+            lowBufferRecoveries >= maxLowBufferRecoveries -> LOW_BUFFER_EXHAUSTED_TIMEOUT_MS
+            lowBufferRecoveries == 0 -> if (awaitingFirstProgress) LOW_BUFFER_INITIAL_TIMEOUT_MS else LOW_BUFFER_STALL_TIMEOUT_MS
+            else -> LOW_BUFFER_STALL_TIMEOUT_MS + lowBufferRecoveries * LOW_BUFFER_BACKOFF_STEP_MS
+        }
+        return nowMs - since >= timeoutMs
     }
 
     private fun isStalled(sample: Playback, player: Player, nowMs: Long): Boolean {
@@ -389,6 +523,9 @@ internal class PlayerRecoveryCoordinator(
         requestMeta = null
         stalledSince = null
         stallPosition = 0L
+        lowBufferStalledSince = null
+        lowBufferPositionMs = 0L
+        lowBufferBufferedMs = 0L
         awaitingFirstProgress = false
         progressTargetMs = 0L
         preSeekPositionMs = C.TIME_UNSET
@@ -399,11 +536,17 @@ internal class PlayerRecoveryCoordinator(
 
     companion object {
         const val DEFAULT_MAX_STALL_RECOVERIES = 2
+        const val DEFAULT_MAX_LOW_BUFFER_RECOVERIES = 2
         const val DEFAULT_MAX_URL_REFRESHES = 2
         const val DEFAULT_MAX_ERROR_SWITCHES = 24
         private const val MIN_STALL_BUFFER_AHEAD_MS = 3_000L
         private const val RUNNING_STALL_TIMEOUT_MS = 4_500L
         private const val EXHAUSTED_STALL_TIMEOUT_MS = 6_000L
         private const val INITIAL_PROGRESS_STALL_TIMEOUT_MS = 7_000L
+        internal const val LOW_BUFFER_STALL_TIMEOUT_MS = 13_000L
+        internal const val LOW_BUFFER_INITIAL_TIMEOUT_MS = 14_000L
+        internal const val LOW_BUFFER_BACKOFF_STEP_MS = 5_000L
+        internal const val LOW_BUFFER_EXHAUSTED_TIMEOUT_MS = 15_000L
+        internal const val LOW_BUFFER_BUDGET_RESET_PLAYBACK_MS = 10_000L
     }
 }

@@ -12,8 +12,9 @@ import java.util.concurrent.TimeUnit
 
 private const val API = "https://api.bilibili.com/x/"
 private const val QR = "https://passport.bilibili.com/x/passport-login/web/qrcode/"
+private const val CHROME_MAJOR_VERSION = 131
 const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/$CHROME_MAJOR_VERSION.0.0.0 Safari/537.36"
 const val REFERER = "https://www.bilibili.com/"
 
 private object AnonymousRequest
@@ -399,12 +400,21 @@ class BiliApiClient(
     suspend fun fetchSubtitles(bvid: String, cid: Long) = fetchSubtitles(fetchPlayerMetadata(bvid, cid).subtitleUrls)
 
     internal suspend fun fetchSubtitles(tracks: List<HttpUrl>): List<SubtitleCue> {
+        if (tracks.isEmpty()) return emptyList()
+        var lastFailure: Exception? = null
+        var anySucceeded = false
         for (url in tracks.take(3)) {
-            val cues = optional {
-                execute(Request.Builder().url(url).build()) { subtitleCues(it.body!!.string()) }
+            try {
+                val cues = execute(Request.Builder().url(url).build()) { subtitleCues(it.body!!.string()) }
+                anySucceeded = true
+                if (cues.isNotEmpty()) return cues
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                lastFailure = e
             }
-            if (!cues.isNullOrEmpty()) return cues
         }
+        if (!anySucceeded && lastFailure != null) throw lastFailure
         return emptyList()
     }
 

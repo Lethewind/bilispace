@@ -19,11 +19,32 @@ internal val CinemaEnvironment.mixed get() = this == CinemaEnvironment.PASSTHROU
 internal class StageSession(val mixed: Boolean) {
     val ready = CompletableDeferred<() -> Boolean>()
     val change = CompletableDeferred<Unit>()
+    val panelsDetached = CompletableDeferred<Unit>()
     var systemBack = false
         private set
     val disposed = CompletableDeferred<Unit>()
     var failed = false
         private set
+    var exitRequested = false
+        private set
+    private var panelsRetired = false
+    private var sceneReleased = false
+
+    val awaitingPanelDetach: Boolean
+        get() = panelsRetired && !panelsDetached.isCompleted && !disposed.isCompleted
+
+    var retirePanels: (() -> Unit)? = null
+        set(value) {
+            field = value
+            if (value != null && exitRequested && !panelsRetired && !disposed.isCompleted) {
+                panelsRetired = true
+                runCatching(value).onFailure {
+                    diagnostic("cinema retire panels", it)
+                    panelsDetached.complete(Unit)
+                }
+            }
+        }
+
     var releaseScene: (() -> Unit)? = null
 
     fun onReady(isLive: () -> Boolean = { true }) { ready.complete(isLive) }
@@ -33,10 +54,35 @@ internal class StageSession(val mixed: Boolean) {
         change.complete(Unit)
     }
 
+    fun onPanelsDetached() {
+        panelsDetached.complete(Unit)
+    }
+
+    fun detachPanelsNow() {
+        exitRequested = true
+        if (panelsRetired || disposed.isCompleted) return
+        val action = retirePanels ?: return
+        panelsRetired = true
+        runCatching(action).onFailure {
+            diagnostic("cinema retire panels", it)
+            panelsDetached.complete(Unit)
+        }
+    }
+
+    fun releaseSceneNow() {
+        if (sceneReleased) return
+        val action = releaseScene ?: return
+        sceneReleased = true
+        releaseScene = null
+        runCatching(action).onFailure { diagnostic("cinema release scene", it) }
+    }
+
     fun onDisposed() {
         if (disposed.isCompleted) return
         systemBack = !change.isCompleted
+        retirePanels = null
         releaseScene = null
+        panelsDetached.complete(Unit)
         disposed.complete(Unit)
         change.complete(Unit)
     }
@@ -61,16 +107,23 @@ internal class CinemaStageHost(
     )
 
     companion object {
+        private const val PANEL_DETACH_TIMEOUT_MS = 300L
         private var opening: StageSession? = null
-        fun sceneSession(mixed: Boolean) = opening?.takeIf { it.mixed == mixed }
+        fun sceneSession(mixed: Boolean) =
+            opening?.takeIf { it.mixed == mixed && !it.disposed.isCompleted }
     }
 
     enum class State { Idle, Opening, Open, Closing }
     var state = State.Idle
         private set
     val active get() = state != State.Idle
+    val isExiting get() = active && requested == null
     private var requested: Boolean? = null
     private var current: StageSession? = null
+
+    fun switchStyle(mixed: Boolean) {
+        if (requested != null) show(mixed)
+    }
 
     fun show(mixed: Boolean) {
         if (requested == mixed) return
@@ -129,11 +182,20 @@ internal class CinemaStageHost(
             if (!denied && !session.disposed.isCompleted) {
                 withContext(NonCancellable) { closeAndAwait(session) }
             }
+            if (opening === session) opening = null
         }
         check(!session.failed)
     }
 
     private suspend fun closeAndAwait(session: StageSession) {
+        // Detach SpatialView AttachmentPanels before destroying the ECS scene root and before
+        // closeStage() destroys SpatialStubActivity to prevent Android WindowLeaked warnings.
+        session.detachPanelsNow()
+        if (session.awaitingPanelDetach) {
+            withTimeoutOrNull(PANEL_DETACH_TIMEOUT_MS) { session.panelsDetached.await() }
+            yield()
+        }
+        session.releaseSceneNow()
         repeat(2) {
             if (session.disposed.isCompleted) return
             try {
@@ -146,12 +208,13 @@ internal class CinemaStageHost(
                 diagnostic("cinema close", e)
             }
         }
-        session.releaseScene?.invoke()
+        session.releaseSceneNow()
         error("Stage disposal not acknowledged")
     }
 
     fun exit() {
         requested = null
+        current?.detachPanelsNow()
         current?.change?.complete(Unit)
     }
 

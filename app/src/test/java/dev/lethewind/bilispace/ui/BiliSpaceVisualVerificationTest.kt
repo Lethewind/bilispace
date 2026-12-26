@@ -292,7 +292,7 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
             assertEquals(listOf("好喜欢这片云海！" to null, "谢谢指路！" to 21L), posts)
             tap("返回热评 · 12 条回复")
             assertNull(data.player.activeCommentThread)
-            text("发一条友善的评论…")
+            assertEquals("The hot comment draft is still there", "等待发送", field().config[SemanticsProperties.EditableText].text)
         }
     }
 

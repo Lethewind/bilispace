@@ -57,6 +57,7 @@ import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.AppSettings
 import dev.lethewind.bilispace.model.BiliSpaceActions
+import dev.lethewind.bilispace.model.DanmakuSettings
 import dev.lethewind.bilispace.model.PlayerUiState
 import kotlinx.coroutines.delay
 
@@ -74,6 +75,7 @@ internal fun CinemaCanvas(
     darkPopovers: Boolean,
     controls: ControlLayout,
     appSettings: AppSettings,
+    savedDanmaku: DanmakuSettings?,
     infoSource: MutableInteractionSource,
     transientSource: MutableInteractionSource,
     panel: CinemaPanel?,
@@ -113,9 +115,21 @@ internal fun CinemaCanvas(
         PictureLayer(state, v2, videoSurface, brightness, chromeVisible, controlsInset, canvasSize.width,
             composing = panel == CinemaPanel.Composer)
 
+        if (state.audioOnlyMode) {
+            AmbientAudioStage(
+                state = state,
+                actions = actions,
+                embedded = v2.hostMode == UiPlayerHostMode.EMBEDDED,
+                onOpenSpeed = { onSelectPanel(CinemaPanel.Speed) },
+                onOpenStoryboard = if (canOpenStoryboard(state)) { { onSelectPanel(CinemaPanel.Storyboard) } } else null,
+                onInteraction = onInteraction,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+
         if (panel != null) {
             Box(Modifier.fillMaxSize().pointerInput(panel) { detectTapGestures { latestTap() } })
-        } else if (state.isOpen && !state.theaterStageActive && state.error == null &&
+        } else if (!state.audioOnlyMode && state.isOpen && !state.theaterStageActive && state.error == null &&
             !state.loading && LocalWindowInfo.current.isWindowFocused
         ) {
             key(state.gestureSession, state.detail?.bvid, state.currentPartIndex, v2.hostMode) {
@@ -140,32 +154,50 @@ internal fun CinemaCanvas(
             }
         }
 
-        CaptionStack(
-            state = state,
-            actions = actions,
-            v2 = v2,
-            v2Callbacks = v2Callbacks,
-            controlsInset = controlsInset,
-            canvasHeight = canvasSize.height,
-            previewVisible = previewVisible,
-            darkPopovers = darkPopovers,
-            panel = panel,
-            transientSource = transientSource,
-            danmakuDraft = danmakuDraft,
-            onDismissPanel = onDismissPanel,
-            onInteraction = onInteraction,
-            modifier = Modifier.align(Alignment.BottomCenter),
-        )
+        if (!state.audioOnlyMode) {
+            CaptionStack(
+                state = state,
+                actions = actions,
+                v2 = v2,
+                v2Callbacks = v2Callbacks,
+                controlsInset = controlsInset,
+                canvasHeight = canvasSize.height,
+                previewVisible = previewVisible,
+                darkPopovers = darkPopovers,
+                panel = panel,
+                transientSource = transientSource,
+                danmakuDraft = danmakuDraft,
+                onDismissPanel = onDismissPanel,
+                onInteraction = onInteraction,
+                modifier = Modifier.align(Alignment.BottomCenter),
+            )
+        } else if (panel == null && state.upNextVideo != null && state.upNextCountdownSec != null) {
+            CompositionLocalProvider(LocalBiliPalette provides BiliSpatialPalettes.ObsidianDark) {
+                Box(
+                    Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(start = 16.dp, end = 20.dp, bottom = 148.dp)
+                        .hoverable(transientSource),
+                ) {
+                    UpNextCard(
+                        state.upNextVideo,
+                        state.upNextCountdownSec,
+                        state.upNextFromWatchLater,
+                        actions,
+                    )
+                }
+            }
+        }
 
         val hasNext = state.upNextVideo != null && state.upNextCountdownSec != null
         // Paused glyph (only when everything else is quiet)
-        if (panel == null && !hasNext && !state.isPlaying && !state.loading && !state.isBuffering && state.error == null && state.detail != null) {
+        if (!state.audioOnlyMode && panel == null && !hasNext && !state.isPlaying && !state.loading && !state.isBuffering && state.error == null && state.detail != null) {
             PausedGlyph(Modifier.align(Alignment.Center), actions::togglePlayPause)
         }
 
         // Minimal top info strip (tap / paused only).
         AnimatedVisibility(
-            visible = chromeVisible,
+            visible = chromeVisible && !state.audioOnlyMode,
             enter = fadeIn(tween(200)) + slideInVertically { -it / 3 },
             exit = fadeOut(tween(160)) + slideOutVertically { -it / 3 },
             modifier = Modifier.align(Alignment.TopCenter).hoverable(infoSource),
@@ -197,7 +229,7 @@ internal fun CinemaCanvas(
         // Remove the panel and its hit targets in the same frame as the scrim. The caption
         // stack owns the composer, timer and quick jump.
         if (panel != null && panel != CinemaPanel.Composer && panel != CinemaPanel.SleepTimer &&
-            panel != CinemaPanel.QuickJump
+            panel != CinemaPanel.QuickJump && panel != CinemaPanel.Storyboard
         ) {
             val more = panel == CinemaPanel.More
             val bottomInset = controlsInset + if (more) 8.dp else 12.dp
@@ -210,7 +242,7 @@ internal fun CinemaCanvas(
                 modifier = Modifier.align(Alignment.BottomEnd),
             ) {
                 when (panel) {
-                    CinemaPanel.Composer, CinemaPanel.SleepTimer, CinemaPanel.QuickJump -> Unit
+                    CinemaPanel.Composer, CinemaPanel.SleepTimer, CinemaPanel.QuickJump, CinemaPanel.Storyboard -> Unit
                     CinemaPanel.Stereo -> StereoPanel(v2.video3dMode) { mode ->
                         v2Callbacks.onVideo3dModeChange(mode)
                         onDismissPanel()
@@ -229,7 +261,8 @@ internal fun CinemaCanvas(
                         onDismissPanel()
                     })
                     CinemaPanel.Danmaku, CinemaPanel.BlockKeywords -> DanmakuSettingsPanel(
-                        settings = state.danmakuSettings,
+                        // Showing a forced-off value would make its toggle save the opposite choice.
+                        settings = savedDanmaku ?: state.danmakuSettings,
                         editing = panel == CinemaPanel.BlockKeywords,
                         onSelectPanel = onSelectPanel,
                         onChange = { transform ->
@@ -281,7 +314,7 @@ private fun PictureLayer(
     }
     if (brightness < 1f) Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = dimAlpha(brightness))))
 
-    if (state.danmakuSettings.enabled) {
+    if (state.danmakuSettings.enabled && !state.theaterStageActive && !state.audioOnlyMode) {
         val topInset by animateDpAsState(if (chromeVisible) 84.dp else 0.dp, tween(200), label = "danmaku-inset")
         DanmakuOverlay(
             danmakuList = state.danmakuList,

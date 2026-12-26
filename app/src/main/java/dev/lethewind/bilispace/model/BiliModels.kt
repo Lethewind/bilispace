@@ -91,6 +91,23 @@ enum class LibrarySubTab(val label: String) {
     FOLLOWINGS("关注 UP"),
 }
 
+enum class LibraryViewMode(val label: String) {
+    GRID("网格"),
+    VINYL("黑胶架"),
+}
+
+@kotlinx.serialization.Serializable
+data class VideoNote(
+    val id: String,
+    val bvid: String,
+    val cid: Long = 0L,
+    val videoTitle: String = "",
+    val positionMs: Long = 0L,
+    val subtitleExcerpt: String = "",
+    val remark: String = "",
+    val createdAtMs: Long = 0L,
+)
+
 data class FollowedUploader(
     val mid: Long,
     val name: String,
@@ -119,6 +136,7 @@ enum class CompanionTab(val label: String) {
     DANMAKU("弹幕"),
     COMMENTS("评论"),
     RELATED("推荐"),
+    NOTES("笔记"),
 }
 
 data class UserProfile(
@@ -385,6 +403,15 @@ data class PlayerUiState(
     /** Grow on every accepted send, so an input knows when its draft may go. */
     val commentsSent: Int = 0,
     val danmakuSent: Int = 0,
+    val audioOnlyMode: Boolean = false,
+    /** Every subtitle of the current part; null until loaded. */
+    val subtitleCues: List<SubtitleCue>? = null,
+    /** True when subtitle download failed so callers can offer retry instead of claiming no subtitles. */
+    val subtitleLoadFailed: Boolean = false,
+    val videoNotes: List<VideoNote> = emptyList(),
+    /** Increments only when a note save succeeds, so SubtitleNotesPanel keeps the remark draft on failure. */
+    val notesSaved: Int = 0,
+    val noteSaveError: String? = null,
 ) {
     /** What the play button means. Rebuffering does not turn "pause" into "play". */
     val playbackActive: Boolean get() = isPlaying || isBuffering && playWhenReady
@@ -447,6 +474,14 @@ data class MainBrowseUiState(
  */
 interface BiliSpaceActions {
     fun toggleMirror() = Unit
+    /** Fetch [PlayerUiState.subtitleCues] for searching, audio-only listening, or notes, even while subtitles are not shown. */
+    fun requestSubtitleCues() = Unit
+    fun openVideoAudioOnly(card: VideoCard) = openVideo(card)
+    fun toggleAudioOnlyMode() = Unit
+    fun setAudioOnlyMode(enabled: Boolean) = Unit
+    fun captureSubtitleNote(remark: String = "", positionMsOverride: Long? = null, subtitleOverride: String? = null) = Unit
+    fun deleteVideoNote(noteId: String) = Unit
+    fun jumpToNote(note: VideoNote) = jumpToTimestamp(note.positionMs)
     fun jumpChapter(delta: Int) = Unit
     fun toggleMute() = Unit
     fun setAbLoopPoint() = Unit

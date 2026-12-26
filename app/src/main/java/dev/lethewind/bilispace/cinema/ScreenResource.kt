@@ -5,6 +5,7 @@ import com.pico.spatial.core.ecs.resource.*
 import com.pico.spatial.core.ecs.video.VideoDimensionMode
 import com.pico.spatial.core.math.Vector3
 import dev.lethewind.bilispace.model.Video3dMode
+import dev.lethewind.bilispace.model.VideoAspectMode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -17,7 +18,18 @@ internal fun Video3dMode.dimension() = when (this) {
 internal const val DEFAULT_ASPECT = 16f / 9f
 
 /** Half SBS/OU retain the display aspect. Full-resolution pairs pack two full frames. */
-internal fun screenAspect(width: Int, height: Int, pixelRatio: Float, mode: Video3dMode): Float {
+internal fun screenAspect(
+    width: Int,
+    height: Int,
+    pixelRatio: Float,
+    mode: Video3dMode,
+    aspectMode: VideoAspectMode = VideoAspectMode.FIT,
+): Float {
+    when (aspectMode) {
+        VideoAspectMode.RATIO_16_9 -> return 16f / 9f
+        VideoAspectMode.RATIO_21_9 -> return 21f / 9f
+        else -> Unit
+    }
     if (width <= 0 || height <= 0 || !pixelRatio.isFinite() || pixelRatio <= 0f) return DEFAULT_ASPECT
     val aspect = width * pixelRatio / height
     return when {

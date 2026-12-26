@@ -163,25 +163,26 @@ class DanmakuPerformanceTest {
         engine.setSource(firstWave)
 
         // Emit first wave at t = 0ms.
+        // SCROLL takes track 0; TOP avoids active SCROLL on track 0 so they never overlap on row 0.
         engine.step(1_000_000_000L, settings, density = 2f, fontScale = 1f)
         val wave1 = engine.activeSnapshots().associateBy { it.item.id }
         assertEquals(0, wave1.getValue(1L).track)
-        assertEquals(0, wave1.getValue(2L).track)
+        assertEquals(1, wave1.getValue(2L).track)
         assertEquals(0, wave1.getValue(3L).track)
         assertEquals(1, engine.occupiedScrollTrackCount())
         assertEquals(1, engine.occupiedTopTrackCount())
         assertEquals(1, engine.occupiedBottomTrackCount())
 
-        // At t = 4,100ms, TOP and BOTTOM from wave 1 retire and release track 0 while SCROLL is still flying.
+        // At t = 4,100ms, TOP and BOTTOM from wave 1 retire and release their tracks while SCROLL is still flying.
         engine.step(1_000_000_000L + 4_100_000_000L, settings, density = 2f, fontScale = 1f)
         assertEquals(1, engine.occupiedScrollTrackCount())
         assertEquals(0, engine.occupiedTopTrackCount())
         assertEquals(0, engine.occupiedBottomTrackCount())
 
-        // At t = 4,200ms, new TOP & BOTTOM immediately reuse track 0.
+        // At t = 4,200ms, new TOP avoids still-crossing SCROLL on track 0 and reuses freed track 1; BOTTOM reuses track 0.
         engine.step(1_000_000_000L + 4_200_000_000L, settings, density = 2f, fontScale = 1f)
         val wave2Fixed = engine.activeSnapshots().associateBy { it.item.id }
-        assertEquals(0, wave2Fixed.getValue(4L).track)
+        assertEquals(1, wave2Fixed.getValue(4L).track)
         assertEquals(0, wave2Fixed.getValue(5L).track)
 
         // At t = 8,100ms, SCROLL from wave 1 retires and releases track 0.
@@ -444,5 +445,108 @@ class DanmakuPerformanceTest {
             "Historical self danmaku from 1:00 must not replay immediately at 10:00 after filter toggle",
             -50L in engine.activeItems.map { it.id },
         )
+    }
+
+    @Test
+    fun topAndScrollDanmakuNeverOverlapBaselineYOnFirstRowInEitherOrder() {
+        val viewport = IntSize(1920, 1080)
+        val settings = DanmakuSettings(
+            enabled = true,
+            displayAreaFraction = 0.75f,
+            maxOnScreen = 48,
+            showTop = true,
+            showBottom = false,
+        )
+
+        // Case 1: TOP arrives first on row 0, then SCROLL arrives -> SCROLL must skip row 0.
+        val engineTopFirst = newEngine(startMs = 0L, viewport = viewport)
+        engineTopFirst.setSource(
+            listOf(
+                DanmakuItem(1L, 0L, DanmakuMode.TOP, 25, 0xFFFFFF, "顶部固定弹幕"),
+                DanmakuItem(2L, 100L, DanmakuMode.SCROLL, 25, 0xFFFFFF, "第一条滚动弹幕"),
+            ),
+        )
+        engineTopFirst.step(1_000_000_000L, settings, density = 3f, fontScale = 1f)
+        engineTopFirst.step(1_100_000_000L, settings, density = 3f, fontScale = 1f)
+        val topFirstSnaps = engineTopFirst.activeSnapshots().associateBy { it.item.id }
+        assertEquals(0, topFirstSnaps.getValue(1L).track)
+        assertEquals(1, topFirstSnaps.getValue(2L).track)
+        assertTrue(
+            "TOP and SCROLL baselines must be separated by at least one line height",
+            kotlin.math.abs(topFirstSnaps.getValue(2L).baselineY - topFirstSnaps.getValue(1L).baselineY) >=
+                topFirstSnaps.getValue(1L).textSizePx,
+        )
+
+        // Once TOP retires at 4.1s, a new SCROLL can reclaim row 0 without wasting top space.
+        engineTopFirst.setSource(
+            listOf(
+                DanmakuItem(1L, 0L, DanmakuMode.TOP, 25, 0xFFFFFF, "顶部固定弹幕"),
+                DanmakuItem(2L, 100L, DanmakuMode.SCROLL, 25, 0xFFFFFF, "第一条滚动弹幕"),
+                DanmakuItem(3L, 4_200L, DanmakuMode.SCROLL, 25, 0xFFFFFF, "顶部消失后回到首行"),
+            ),
+        )
+        engineTopFirst.step(1_000_000_000L + 4_200_000_000L, settings, density = 3f, fontScale = 1f)
+        val afterTopRetired = engineTopFirst.activeSnapshots().associateBy { it.item.id }
+        assertEquals(0, afterTopRetired.getValue(3L).track)
+
+        // Case 2: SCROLL arrives first on row 0, then TOP arrives while SCROLL crosses screen -> TOP avoids row 0.
+        val engineScrollFirst = newEngine(startMs = 0L, viewport = viewport)
+        engineScrollFirst.setSource(
+            listOf(
+                DanmakuItem(10L, 0L, DanmakuMode.SCROLL, 25, 0xFFFFFF, "首行滚动弹幕"),
+                DanmakuItem(11L, 100L, DanmakuMode.TOP, 25, 0xFFFFFF, "随后出现的顶部弹幕"),
+            ),
+        )
+        engineScrollFirst.step(1_000_000_000L, settings, density = 3f, fontScale = 1f)
+        engineScrollFirst.step(1_100_000_000L, settings, density = 3f, fontScale = 1f)
+        val scrollFirstSnaps = engineScrollFirst.activeSnapshots().associateBy { it.item.id }
+        assertEquals(0, scrollFirstSnaps.getValue(10L).track)
+        assertEquals(1, scrollFirstSnaps.getValue(11L).track)
+        assertTrue(
+            "SCROLL and TOP baselines must not overlap",
+            kotlin.math.abs(scrollFirstSnaps.getValue(11L).baselineY - scrollFirstSnaps.getValue(10L).baselineY) >=
+                scrollFirstSnaps.getValue(10L).textSizePx,
+        )
+    }
+
+    @Test
+    fun scrollHorizontalGapAdaptsToDensityFontSizeAndStrokeWidthOnHighDpiScreens() {
+        val gap1x = DanmakuEngine.scrollTrackGapPx(baseTextPx = 22f, density = 1f)
+        val gap2x = DanmakuEngine.scrollTrackGapPx(baseTextPx = 44f, density = 2f)
+        val gap3x = DanmakuEngine.scrollTrackGapPx(baseTextPx = 66f, density = 3f)
+        val gap3xLargeFont = DanmakuEngine.scrollTrackGapPx(baseTextPx = 99f, density = 3f)
+
+        assertTrue("1x gap must exceed legacy 24px with stroke allowance ($gap1x)", gap1x > DanmakuEngine.TRACK_GAP_PX)
+        assertTrue("2x gap must scale above 1x ($gap2x > $gap1x)", gap2x > gap1x * 1.8f)
+        assertTrue("3x Pico high-DPI gap must scale above 2x ($gap3x > $gap2x)", gap3x > gap2x * 1.3f)
+        assertTrue("Larger font size must widen gap ($gap3xLargeFont > $gap3x)", gap3xLargeFont > gap3x)
+
+        // On a 3x high-DPI screen with 1 track, consecutive SCROLL items must keep >= gap3x spacing.
+        val viewport = IntSize(1920, 120)
+        val settings = DanmakuSettings(enabled = true, displayAreaFraction = 1f, maxOnScreen = 16)
+        val engine = newEngine(startMs = 0L, viewport = viewport)
+        val items = (0..12).map { idx ->
+            DanmakuItem(idx + 1L, idx * 400L, DanmakuMode.SCROLL, 25, 0xFFFFFF, "高分屏弹幕测试$idx")
+        }
+        engine.setSource(items)
+        val width = viewport.width.toFloat()
+        var verifiedPair = false
+        for (frame in 0..120) {
+            val nowNanos = 1_000_000_000L + frame * 100_000_000L
+            engine.step(nowNanos, settings, density = 3f, fontScale = 1f)
+            val nowMs = engine.currentDisplayMs
+            val onTrack0 = engine.activeSnapshots().filter { it.track == 0 }.sortedBy { it.startMs }
+            for (i in 0 until onTrack0.lastIndex) {
+                val earlier = onTrack0[i]
+                val later = onTrack0[i + 1]
+                val spacing = later.x(nowMs, width) - (earlier.x(nowMs, width) + earlier.textWidth)
+                assertTrue(
+                    "Expected adaptive gap >= $gap3x on 3x screen, got $spacing",
+                    spacing >= gap3x - 1f,
+                )
+                verifiedPair = true
+            }
+        }
+        assertTrue("Expected at least two consecutive SCROLL danmaku on track 0", verifiedPair)
     }
 }

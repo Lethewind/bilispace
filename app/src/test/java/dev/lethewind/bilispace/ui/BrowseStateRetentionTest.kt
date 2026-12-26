@@ -228,7 +228,7 @@ class BrowseStateRetentionTest : VisualWindowTest() {
         val actions = object : BiliSpaceActions by data {
             override fun refreshQrCode() { refreshes++ }
         }
-        data.browse = data.browse.copy(qrLogin = QrLoginState(true, method = LoginMethod.LAN_COMPANION, lanUrl = "http://192.0.2.1"))
+        data.browse = data.browse.copy(qrLogin = QrLoginState(true, method = LoginMethod.LAN_COMPANION, lanUrl = "http://lan.test"))
         data.extra = data.extra.copy(loginMethod = UiLoginMethod.LAN_COMPANION)
         window({ MainBrowseWindow(data.browse, actions, v2 = data.extra, v2Callbacks = data.callbacks) }) {
             // What the controller publishes after a confirmed login.

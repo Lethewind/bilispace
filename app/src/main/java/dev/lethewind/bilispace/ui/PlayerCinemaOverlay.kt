@@ -81,7 +81,7 @@ private fun RestartPill(message: String, label: String, onRestart: () -> Unit) {
 internal fun UpNextCard(video: VideoCard, countdown: Int, watchLater: Boolean, actions: BiliSpaceActions) {
     val palette = LocalBiliPalette.current
     Row(
-        Modifier.width(428.dp).biliThemedGlass(palette.floatingGlass, BiliTokens.WindowRadius, 6.dp)
+        Modifier.widthIn(max = 428.dp).biliThemedGlass(palette.floatingGlass, BiliTokens.WindowRadius, 6.dp)
             .padding(14.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {

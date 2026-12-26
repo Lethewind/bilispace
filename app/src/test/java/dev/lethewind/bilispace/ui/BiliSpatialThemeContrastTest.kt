@@ -52,12 +52,35 @@ class BiliSpatialThemeContrastTest {
         assertEquals(Color(0xFFFB7299), light.picoColorScheme.fillPrimary)
     }
 
+    @Test fun lightUncheckedSwitchTrackAndBorderHaveClearContrastWhileDarkStaysUnchanged() {
+        val light = BiliSpatialPalettes.CloudLight
+        val card = light.cardSurface.copy(alpha = 1f)
+        // WCAG 2.1 SC 1.4.11 non-text UI component contrast >= 3.0:1 against both card and white thumb.
+        assertUiContrast(light.switchUncheckedTrack, card)
+        assertUiContrast(light.switchUncheckedTrack, Color.White)
+        assertUiContrast(light.switchUncheckedBorder, card)
+
+        // Dark mode keeps exact original PICO track fill and no extra border.
+        assertEquals(dark.picoColorScheme.fillTertiary, dark.switchUncheckedTrack)
+        assertEquals(Color.Transparent, dark.switchUncheckedBorder)
+        assertEquals(Color(0xFFFB7299), dark.pink)
+    }
+
+    private fun contrastRatio(a: Color, b: Color): Double {
+        assertEquals(1f, a.alpha, 0f)
+        assertEquals(1f, b.alpha, 0f)
+        val la = a.luminance()
+        val lb = b.luminance()
+        return (maxOf(la, lb) + 0.05) / (minOf(la, lb) + 0.05)
+    }
+
     private fun assertTextContrast(ink: Color, fill: Color) {
-        assertEquals(1f, ink.alpha, 0f)
-        assertEquals(1f, fill.alpha, 0f)
-        val a = ink.luminance()
-        val b = fill.luminance()
-        val ratio = (maxOf(a, b) + 0.05) / (minOf(a, b) + 0.05)
+        val ratio = contrastRatio(ink, fill)
         assertTrue("Expected at least 4.5:1 for $ink on $fill, got $ratio:1", ratio >= 4.5)
+    }
+
+    private fun assertUiContrast(fg: Color, bg: Color) {
+        val ratio = contrastRatio(fg, bg)
+        assertTrue("Expected at least 3.0:1 for $fg on $bg, got $ratio:1", ratio >= 3.0)
     }
 }

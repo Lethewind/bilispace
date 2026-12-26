@@ -4,8 +4,9 @@ import com.google.zxing.BinaryBitmap
 import com.google.zxing.RGBLuminanceSource
 import com.google.zxing.common.HybridBinarizer
 import com.google.zxing.qrcode.QRCodeReader
+import dev.lethewind.bilispace.loopbackV4
+import dev.lethewind.bilispace.testIpv4
 import java.io.BufferedReader
-import java.net.Inet4Address
 import java.net.InetAddress
 import java.net.Socket
 import java.net.URI
@@ -20,16 +21,16 @@ import org.junit.Test
 
 class LanLoginCompanionServerTest {
     private val qr = "https://passport.bilibili.com/h5-app/passport/login/scan?navhide=1&qrcode_key=test'only"
-    private fun ipv4(ip: String) = InetAddress.getByName(ip) as Inet4Address
-    private fun server() = LanLoginCompanionServer { WifiSubnet(ipv4("127.0.0.1"), 8) }
+    private fun server() = LanLoginCompanionServer { WifiSubnet(loopbackV4, 8) }
 
     @Test fun usesActualIpv4PrefixIncludingPartialBytes() {
-        val wifi = WifiSubnet(ipv4("192.168.7.133"), 25)
-        assertTrue(wifi.contains(ipv4("192.168.7.254")))
-        assertFalse(wifi.contains(ipv4("192.168.7.127")))
-        assertFalse(wifi.contains(InetAddress.getByName("::1")))
-        assertTrue(WifiSubnet(ipv4("10.0.5.3"), 22).contains(ipv4("10.0.7.5")))
-        assertThrows(IllegalArgumentException::class.java) { WifiSubnet(ipv4("10.0.0.1"), 0) }
+        val wifi = WifiSubnet(testIpv4(192, 168, 7, 133), 25)
+        assertTrue(wifi.contains(testIpv4(192, 168, 7, 254)))
+        assertFalse(wifi.contains(testIpv4(192, 168, 7, 127)))
+        val loopbackV6 = InetAddress.getByAddress(ByteArray(16).apply { this[15] = 1 })
+        assertFalse(wifi.contains(loopbackV6))
+        assertTrue(WifiSubnet(testIpv4(10, 0, 5, 3), 22).contains(testIpv4(10, 0, 7, 5)))
+        assertThrows(IllegalArgumentException::class.java) { WifiSubnet(testIpv4(10, 0, 0, 1), 0) }
     }
 
     @Test fun pngDecodesToOriginalUrlAndLinkIsEscaped() {
@@ -73,7 +74,7 @@ class LanLoginCompanionServerTest {
     @Test fun onlyServesExpectedHostMethodAndResources() {
         server().use { service ->
             val uri = URI(service.start(qr))
-            assertEquals("127.0.0.1", uri.host)
+            assertEquals(loopbackV4.hostAddress, uri.host)
             assertTrue(uri.port in 49152..65535)
             assertTrue(uri.path.matches(Regex("/s/[0-9a-f]{32}")))
             assertTrue(uri.request("GET ${uri.path}").contains("data:image/png"))
@@ -144,7 +145,7 @@ class LanLoginCompanionServerTest {
 
     @Test fun idleClientPollAndSessionHaveSeparateDeadlines() {
         val clock = AtomicLong()
-        LanLoginCompanionServer(clock::get) { WifiSubnet(ipv4("127.0.0.1"), 8) }.use { service ->
+        LanLoginCompanionServer(clock::get) { WifiSubnet(loopbackV4, 8) }.use { service ->
             val uri = URI(service.start(qr))
             uri.connect("GET / HTTP/1.1\r\n").use { slow ->
                 uri.poll().use { poll ->

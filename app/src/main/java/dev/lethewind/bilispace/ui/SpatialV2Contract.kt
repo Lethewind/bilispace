@@ -244,7 +244,7 @@ data class UiV2BrowseExtra(
     // Login
     val loginMethod: UiLoginMethod = UiLoginMethod.WEB_LOGIN,
     val webLoginUrl: String = "https://passport.bilibili.com/login",
-    /** e.g. `http://192.168.1.23:8765`; blank = companion server not started yet. */
+    /** The companion server's local URL, blank until the server starts. */
     val lanCompanionUrl: String = "",
     val lanCompanionLoading: Boolean = false,
     // Uploader space (null = hidden)

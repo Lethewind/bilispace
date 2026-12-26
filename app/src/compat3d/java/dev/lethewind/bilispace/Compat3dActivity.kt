@@ -19,9 +19,14 @@ import dev.lethewind.bilispace.player.BiliVideoSurface
 import dev.lethewind.bilispace.player.observePlaybackPress
 import dev.lethewind.bilispace.state.WindowLocals
 import dev.lethewind.bilispace.state.trimImageCache
+import dev.lethewind.bilispace.ui.BiliSpatialTheme
+import dev.lethewind.bilispace.ui.BiliWindowClass
+import dev.lethewind.bilispace.ui.LocalBiliWindowClass
+import dev.lethewind.bilispace.ui.LocalPlayerCovered
 import dev.lethewind.bilispace.ui.MainBrowseWindow
 import dev.lethewind.bilispace.ui.PlayerCinemaWindow
 import dev.lethewind.bilispace.ui.PlayerHostKeys
+import dev.lethewind.bilispace.ui.QrLoginModal
 
 class Compat3dActivity : ComponentActivity() {
     private val controller get() = (application as Compat3dApp).controller
@@ -57,7 +62,9 @@ class Compat3dActivity : ComponentActivity() {
                 }
             }
         }
-        val extra = remember(state, expanded) { state.compatExtra(expanded) }
+        val fullscreen = expanded
+        val extra = remember(state, fullscreen) { state.compatExtra(fullscreen) }
+        var loginMethod by remember(extra.loginMethod) { mutableStateOf(extra.loginMethod) }
         val engine = controller.media?.takeIf { state.player.isOpen }
         if (engine != null && state.player.theaterDimming) {
             DisposableEffect(window) {
@@ -92,8 +99,39 @@ class Compat3dActivity : ComponentActivity() {
                 .observePlaybackPress(engine),
         ) {
             CompositionLocalProvider(LocalDensity provides adaptedDensity) {
-                if (engine != null && expanded) {
-                    PlayerCinemaWindow(player, actions, { BiliVideoSurface(engine, it) }, Modifier.fillMaxSize(), extra.player, callbacks)
+                if (engine != null && fullscreen) {
+                    BiliSpatialTheme(appearanceMode = extra.settings.appearanceMode) {
+                        BoxWithConstraints(Modifier.fillMaxSize()) {
+                            CompositionLocalProvider(
+                                LocalBiliWindowClass provides BiliWindowClass.of(maxWidth, maxHeight),
+                                LocalPlayerCovered provides state.qrLogin.visible,
+                            ) {
+                                PlayerCinemaWindow(
+                                    player,
+                                    actions,
+                                    { BiliVideoSurface(engine, it) },
+                                    Modifier.fillMaxSize(),
+                                    extra.player,
+                                    callbacks,
+                                )
+                                QrLoginModal(
+                                    state = state.qrLogin,
+                                    onRefresh = actions::refreshQrCode,
+                                    onDismiss = actions::dismissQrLogin,
+                                    loginMethod = loginMethod,
+                                    onLoginMethodChange = { method ->
+                                        loginMethod = method
+                                        callbacks.onLoginMethodChange(method)
+                                    },
+                                    webLoginUrl = extra.webLoginUrl,
+                                    onWebCookiesCaptured = callbacks.onWebCookiesCaptured,
+                                    lanCompanionUrl = extra.lanCompanionUrl,
+                                    lanCompanionLoading = extra.lanCompanionLoading,
+                                    onRefreshLanCompanion = callbacks.onRefreshLanCompanion,
+                                )
+                            }
+                        }
+                    }
                 } else {
                     MainBrowseWindow(
                         state = state.copy(player = player),
@@ -115,14 +153,8 @@ class Compat3dActivity : ComponentActivity() {
     override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean =
         keys.handle(event) || super.onKeyUp(keyCode, event)
 
-    override fun onStart() {
-        super.onStart()
-        controller.onStart()
-    }
-
     override fun onStop() {
         keys.clear()
-        controller.onStop()
         super.onStop()
     }
 

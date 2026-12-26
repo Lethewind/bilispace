@@ -4,7 +4,9 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.os.SystemClock
+import android.view.KeyEvent
 import android.view.MotionEvent
+import androidx.activity.addCallback
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,8 +24,14 @@ import dev.lethewind.bilispace.cinema.CinemaControls
 import dev.lethewind.bilispace.cinema.CinemaDanmaku
 import dev.lethewind.bilispace.cinema.trackFraction
 import dev.lethewind.bilispace.model.BiliSpaceActions
+import dev.lethewind.bilispace.model.DanmakuSettings
 import dev.lethewind.bilispace.model.Video3dMode
 import dev.lethewind.bilispace.state.LocalPlaybackPositionMs
+import dev.lethewind.bilispace.cinema.CinemaScaleGesture
+import androidx.activity.OnBackPressedDispatcher
+import androidx.activity.OnBackPressedDispatcherOwner
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -204,6 +212,244 @@ class CinemaStagePanelTest : VisualWindowTest() {
             }
             assertEquals(listOf(data.player.video3dMode), selected)
             capture("26_stage_${mode.name.lowercase()}")
+        }
+    }
+
+    @Test fun hoveringControlBarHoldsAutoHideAndLeavingResumesIt() {
+        stage {
+            val bar = icon("播放进度条").boundsInRoot
+            hover(MotionEvent.ACTION_HOVER_ENTER, bar.center)
+            settle(5_000)
+            assertTrue("Hovering the 3D control bar must keep controls visible", texts("退出影院").isNotEmpty())
+            hover(MotionEvent.ACTION_HOVER_EXIT, Offset(2f, 2f))
+            settle(5_000)
+            assertTrue("Auto-hide must resume after hover exits", texts("退出影院").isEmpty())
+        }
+    }
+
+    @Test fun unseekableStreamDisablesScrubbingAndEdgeScrubBubbleStaysWithinTrack() {
+        data.player = data.player.copy(canSeek = false)
+        stage {
+            val bar = icon("播放进度条").boundsInRoot
+            tap(bar.at(.5f))
+            val start = SystemClock.uptimeMillis()
+            touch(start, MotionEvent.ACTION_DOWN, bar.at(.2f))
+            touch(start, MotionEvent.ACTION_MOVE, bar.at(.8f))
+            touch(start, MotionEvent.ACTION_UP, bar.at(.8f))
+            assertTrue("Unseekable stream must not seek: $seeks", seeks.isEmpty())
+            assertFalse(icon("播放进度条").config.contains(SemanticsActions.SetProgress))
+        }
+
+        data.player = data.player.copy(canSeek = true)
+        stage {
+            val bar = icon("播放进度条").boundsInRoot
+            val start = SystemClock.uptimeMillis()
+            touch(start, MotionEvent.ACTION_DOWN, bar.at(.5f))
+            touch(start, MotionEvent.ACTION_MOVE, bar.at(0f))
+            val leftBubble = texts("00:00").maxBy { it.boundsInRoot.left }.boundsInRoot
+            assertTrue("Left scrub bubble $leftBubble overflowed left edge of track $bar", leftBubble.left >= bar.left - 1f)
+            touch(start, MotionEvent.ACTION_MOVE, bar.at(1f))
+            val rightBubble = texts("10:00").minBy { it.boundsInRoot.left }.boundsInRoot
+            assertTrue("Right scrub bubble $rightBubble overflowed right edge of track $bar", rightBubble.right <= bar.right + 1f)
+            touch(start, MotionEvent.ACTION_CANCEL, bar.at(1f))
+        }
+    }
+
+    @Test fun cinemaControlsSupportDanmakuQualityRecenterRetryUpNextAndBackLayers() {
+        val events = mutableListOf<String>()
+        val recentered = mutableListOf<Boolean>()
+        val testActions = object : BiliSpaceActions by actions {
+            override fun updateDanmakuSettings(transform: (DanmakuSettings) -> DanmakuSettings) {
+                val next = transform(data.player.danmakuSettings)
+                data.player = data.player.copy(danmakuSettings = next)
+                events += "danmaku:${next.enabled}"
+            }
+            override fun selectQuality(qn: Int) {
+                data.player = data.player.copy(selectedQn = qn)
+                events += "quality:$qn"
+            }
+            override fun retryPlayback() { events += "retry" }
+            override fun playUpNextNow() { events += "playUpNext" }
+            override fun cancelUpNext() { events += "cancelUpNext" }
+            override fun exitCinemaStage() { events += "exitStage" }
+        }
+        val dispatcher = OnBackPressedDispatcher()
+        val gesture = CinemaScaleGesture { 0L }
+        val wake = mutableIntStateOf(0)
+        // Float-drifted 1.2 scale must still highlight the 巨幕 preset.
+        data.player = data.player.copy(isPlaying = false, cinemaScreenScale = 1.200001f)
+        window({
+            val lifecycle = LocalLifecycleOwner.current.lifecycle
+            val backOwner = object : OnBackPressedDispatcherOwner {
+                override val lifecycle = lifecycle
+                override val onBackPressedDispatcher = dispatcher
+            }
+            CompositionLocalProvider(
+                LocalPlaybackPositionMs provides live,
+                LocalOnBackPressedDispatcherOwner provides backOwner,
+            ) {
+                BiliSpatialTheme(UiAppearanceMode.DARK) {
+                    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                        CinemaControls(
+                            data.player,
+                            pinned = false,
+                            controller = testActions,
+                            wake = wake,
+                            scaleGesture = gesture,
+                            onRecenter = { recentered += true },
+                        )
+                    }
+                }
+            }
+        }) {
+            assertEquals(true, button(text("巨幕")).config.getOrNull(SemanticsProperties.Selected))
+
+            tap("弹幕")
+            assertEquals(listOf("danmaku:false"), events)
+            events.clear()
+
+            tap("回中")
+            assertEquals(listOf(true), recentered)
+
+            // Open inline quality row, Back closes it without exiting Stage.
+            tap("1080P")
+            text("720P")
+            dispatcher.onBackPressed()
+            settle()
+            assertTrue("Back closed inline quality row", texts("720P").isEmpty())
+            assertTrue("Back did not exit stage", events.isEmpty())
+
+            // Reopen quality row and pick 720P.
+            tap("1080P")
+            tap("720P")
+            assertEquals(listOf("quality:64"), events)
+            events.clear()
+
+            // Entering scale adjust mode, Back exits adjustment mode cleanly.
+            tap("调整幕布")
+            assertTrue(gesture.adjusting)
+            dispatcher.onBackPressed()
+            settle()
+            assertFalse(gesture.adjusting)
+            assertTrue(events.isEmpty())
+
+            // Error state turns primary button into 重试 and dispatches retryPlayback.
+            data.player = data.player.copy(error = "网络连接失败")
+            settle()
+            tap("重试")
+            assertEquals(listOf("retry"), events)
+            events.clear()
+
+            // Up-Next countdown displays quick play/cancel buttons.
+            data.player = data.player.copy(error = null, subtitleText = "", upNextVideo = data.cards.first(), upNextCountdownSec = 4)
+            settle()
+            tap("立即播放")
+            tap("取消")
+            assertEquals(listOf("playUpNext", "cancelUpNext"), events)
+        }
+    }
+
+    @Test fun cinemaControlsBackAndButtonBWorkWhenVisibleCollapsedAndPinned() {
+        val exits = mutableListOf<String>()
+        val testActions = object : BiliSpaceActions by actions {
+            override fun exitCinemaStage() { exits += "exitStage" }
+        }
+        fun sendKey(code: Int) {
+            view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code))
+            view.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_UP, code))
+            settle(120)
+        }
+
+        // Case 1 & 2: Visible (including nested quality row) AND collapsed after auto-hide.
+        run {
+            val dispatcher = OnBackPressedDispatcher()
+            dispatcher.addCallback { exits += "dispatcherExit" }
+            val wake = mutableIntStateOf(0)
+            data.player = data.player.copy(isPlaying = true)
+            window({
+                val lifecycle = LocalLifecycleOwner.current.lifecycle
+                val backOwner = object : OnBackPressedDispatcherOwner {
+                    override val lifecycle = lifecycle
+                    override val onBackPressedDispatcher = dispatcher
+                }
+                CompositionLocalProvider(
+                    LocalPlaybackPositionMs provides live,
+                    LocalOnBackPressedDispatcherOwner provides backOwner,
+                ) {
+                    BiliSpatialTheme(UiAppearanceMode.DARK) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CinemaControls(data.player, pinned = false, controller = testActions, wake = wake)
+                        }
+                    }
+                }
+            }) {
+                // Visible state: open quality row -> KEYCODE_BACK closes quality row first, does not exit.
+                tap("1080P")
+                text("720P")
+                sendKey(KeyEvent.KEYCODE_BACK)
+                assertTrue("KEYCODE_BACK closes inline quality row", texts("720P").isEmpty())
+                assertTrue(exits.isEmpty())
+
+                // Visible state: KEYCODE_BUTTON_B dispatches through backLayers dispatcher to exit cinema.
+                sendKey(KeyEvent.KEYCODE_BUTTON_B)
+                assertEquals(listOf("dispatcherExit"), exits)
+                exits.clear()
+
+                // Auto-hide controls -> panel collapses, leaving only root focusable node.
+                settle(5_000)
+                assertTrue("Controls must be collapsed", texts("退出影院").isEmpty())
+
+                // Collapsed state: KEYCODE_BACK and BUTTON_B must STILL reach the shared back dispatcher.
+                sendKey(KeyEvent.KEYCODE_BACK)
+                assertEquals(listOf("dispatcherExit"), exits)
+                exits.clear()
+
+                sendKey(KeyEvent.KEYCODE_BUTTON_B)
+                assertEquals(listOf("dispatcherExit"), exits)
+                exits.clear()
+
+                // Direct system back callback while collapsed also reaches the dispatcher.
+                dispatcher.onBackPressed()
+                settle()
+                assertEquals(listOf("dispatcherExit"), exits)
+                exits.clear()
+            }
+        }
+
+        // Case 3: Pinned controls (always shown).
+        run {
+            val dispatcher = OnBackPressedDispatcher()
+            dispatcher.addCallback { exits += "pinnedDispatcherExit" }
+            val wake = mutableIntStateOf(0)
+            data.player = data.player.copy(isPlaying = true)
+            window({
+                val lifecycle = LocalLifecycleOwner.current.lifecycle
+                val backOwner = object : OnBackPressedDispatcherOwner {
+                    override val lifecycle = lifecycle
+                    override val onBackPressedDispatcher = dispatcher
+                }
+                CompositionLocalProvider(
+                    LocalPlaybackPositionMs provides live,
+                    LocalOnBackPressedDispatcherOwner provides backOwner,
+                ) {
+                    BiliSpatialTheme(UiAppearanceMode.DARK) {
+                        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            CinemaControls(data.player, pinned = true, controller = testActions, wake = wake)
+                        }
+                    }
+                }
+            }) {
+                settle(5_000)
+                assertTrue("Pinned controls remain visible", texts("退出影院").isNotEmpty())
+                sendKey(KeyEvent.KEYCODE_BACK)
+                sendKey(KeyEvent.KEYCODE_BUTTON_B)
+                dispatcher.onBackPressed()
+                settle()
+                assertEquals(
+                    listOf("pinnedDispatcherExit", "pinnedDispatcherExit", "pinnedDispatcherExit"),
+                    exits,
+                )
+            }
         }
     }
 }

@@ -116,10 +116,10 @@ class V16VisualTest : VisualWindowTest() {
         fullyVisible("1080P60")
         fullyVisible("1.25x")
         icon("关闭弹幕")
-        if (count >= 6) icon("静音")
-        if (count == 10) {
+        if (count >= 6) { icon("静音"); icon("摊开看（G）") }
+        if (count == 12) {
             val like = if (data.player.detail!!.isLiked) "取消点赞" else "点赞"
-            listOf("后退 10 秒", "前进 10 秒", like, "全屏影院环境").forEach { icon(it) }
+            listOf("后退 10 秒", "前进 10 秒", like, "躺平听播", "全屏影院环境").forEach { icon(it) }
         }
     }
 
@@ -134,7 +134,7 @@ class V16VisualTest : VisualWindowTest() {
             tap("1080P60")
             text("清晰度")
             back()
-            if (count < 10) {
+            if (count < 12) {
                 more()
                 scrollBody().scroll(1200f)
                 snapshot("folded")
@@ -153,15 +153,15 @@ class V16VisualTest : VisualWindowTest() {
                 }
             }
             tap("收起详情")
-            checkControls(if (view.width == 720) 6 else 10)
+            checkControls(if (view.width == 720) 7 else 12)
             snapshot("full")
         }
     }
 
     @Test fun small() = split(5)
-    @Test @Config(qualifiers = "zh-rCN-w960dp-h640dp-land-mdpi") fun medium() = split(6)
-    @Test @Config(qualifiers = "zh-rCN-w1280dp-h800dp-land-mdpi") fun large() = split(10)
-    @Test @Config(qualifiers = "zh-rCN-w1920dp-h1080dp-land-mdpi") fun wide() = split(10)
+    @Test @Config(qualifiers = "zh-rCN-w960dp-h640dp-land-mdpi") fun medium() = split(7)
+    @Test @Config(qualifiers = "zh-rCN-w1280dp-h800dp-land-mdpi") fun large() = split(12)
+    @Test @Config(qualifiers = "zh-rCN-w1920dp-h1080dp-land-mdpi") fun wide() = split(12)
 
     @Test fun fixedHeadersAndBack() = player {
         for ((label, close) in listOf("扫码接力" to "关闭分享", "手势指南" to "关闭指南")) {

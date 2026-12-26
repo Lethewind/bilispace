@@ -14,6 +14,7 @@ import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.media3.common.VideoSize
 import com.pico.spatial.core.ecs.*
 import com.pico.spatial.core.ecs.anchor.AnchorTarget
 import com.pico.spatial.core.ecs.resource.*
@@ -31,6 +32,7 @@ import com.pico.spatial.ui.platform.MaterialHighlight
 import dev.lethewind.bilispace.model.*
 import dev.lethewind.bilispace.player.BiliMediaPlayerController
 import dev.lethewind.bilispace.state.BiliSpaceController
+import dev.lethewind.bilispace.state.BindWindowBackDispatcher
 import dev.lethewind.bilispace.state.WindowLocals
 import dev.lethewind.bilispace.state.diagnostic
 import dev.lethewind.bilispace.ui.BiliSpatialTheme
@@ -58,6 +60,42 @@ private const val CINEMA_PANEL_METERS_PER_DP = 0.00125f
 private const val CINEMA_DANMAKU_MAX_WIDTH_DP = 1280
 private const val CINEMA_DANMAKU_MAX_HEIGHT_DP = 960
 private const val CINEMA_DANMAKU_MIN_SIDE_DP = 320
+
+internal const val CINEMA_FLOOR_Y = -2.1f
+private const val CINEMA_CONTROLS_MIN_DROP_M = 0.85f
+private const val CINEMA_CONTROLS_MAX_DROP_M = 1.55f
+private const val CINEMA_CONTROLS_CLEARANCE_M = 0.30f
+internal const val CINEMA_CONTROLS_HALF_HEIGHT_M = 348f * CINEMA_PANEL_METERS_PER_DP / 2f
+
+internal data class CinemaControlsPose(
+    val positionY: Float,
+    val positionZ: Float,
+    val pitchHalfRad: Float,
+)
+
+/**
+ * Pure placement math for the floating controls panel below the curved cinema screen.
+ * Keeps the controls comfortably below the screen bottom while guaranteeing the panel never
+ * sinks into or below the theater floor ([CINEMA_FLOOR_Y]) at 巨幕/IMAX scales.
+ */
+internal fun computeCinemaControlsPose(
+    screenScale: Float,
+    aspect: Float,
+): CinemaControlsPose {
+    val safeScale = if (screenScale.isFinite() && screenScale > 0f) screenScale.coerceIn(0.75f, 1.45f) else 1f
+    val safeAspect = if (aspect.isFinite() && aspect > 0f) aspect.coerceIn(0.4f, 4.0f) else DEFAULT_ASPECT
+    val effectiveScale = safeScale * min(1f, safeAspect / DEFAULT_ASPECT)
+    val screenHalfHeightM = (CINEMA_SCREEN_BASE_WIDTH_M * effectiveScale / safeAspect) / 2f
+    val projectedBottomDrop = screenHalfHeightM * (abs(CINEMA_CONTROLS_Z) / abs(CINEMA_SCREEN_Z))
+    val drop = (projectedBottomDrop + CINEMA_CONTROLS_CLEARANCE_M)
+        .coerceIn(CINEMA_CONTROLS_MIN_DROP_M, CINEMA_CONTROLS_MAX_DROP_M)
+    val pitchHalfRad = -atan2(drop, abs(CINEMA_CONTROLS_Z)) / 2f
+    return CinemaControlsPose(
+        positionY = -drop,
+        positionZ = CINEMA_CONTROLS_Z,
+        pitchHalfRad = pitchHalfRad,
+    )
+}
 
 internal data class CinemaDanmakuLayout(
     val positionX: Float,
@@ -125,6 +163,7 @@ internal fun computeCinemaDanmakuLayout(
 @Composable
 internal fun CinemaStagePanel(controller: BiliSpaceController, content: @Composable () -> Unit) {
     controller.WindowLocals {
+        BindWindowBackDispatcher(controller.backLayers)
         // Same appearance rule as the player window: dimming the room never overrides the user's choice.
         BiliSpatialTheme(SpatialUiSession.appearanceMode) {
             Column { content() }
@@ -137,8 +176,8 @@ internal fun CinemaStagePanel(controller: BiliSpaceController, content: @Composa
 internal fun CinemaStageScene(controller: BiliSpaceController, mixed: Boolean) {
     val context = LocalContext.current
     val stage = remember(controller, mixed) { CinemaStageHost.sceneSession(mixed) } ?: return
-    var retired by remember(stage) { mutableStateOf(false) }
-    if (retired) return
+    BindWindowBackDispatcher(controller.backLayers)
+    var retired by remember(stage) { mutableStateOf(stage.exitRequested) }
     val scene = remember(stage) {
         runCatching { CinemaScene(mixed) }.onFailure { diagnostic("cinema init", it) }.getOrNull()
     }
@@ -147,25 +186,54 @@ internal fun CinemaStageScene(controller: BiliSpaceController, mixed: Boolean) {
     var danmakuLayout by remember(stage) {
         mutableStateOf(computeCinemaDanmakuLayout(1f, DEFAULT_ASPECT))
     }
-    DisposableEffect(stage) {
-        stage.releaseScene = {
-            retired = true
-            scene?.dispose()
+    // Keep stage disposal observer outside `if (retired)` so retiring AttachmentPanels before
+    // destroying scene.root and calling closeStage() never prematurely signals Activity disposal.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    DisposableEffect(stage, lifecycle) {
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+            controller.onForegroundTokenStarted(stage)
+        }
+        val foregroundObserver = LifecycleEventObserver { _, event ->
+            when (event) {
+                Lifecycle.Event.ON_START -> controller.onForegroundTokenStarted(stage)
+                Lifecycle.Event.ON_STOP -> controller.onForegroundTokenStopped(stage)
+                else -> Unit
+            }
+        }
+        lifecycle.addObserver(foregroundObserver)
+        stage.releaseScene = { scene?.dispose() }
+        stage.retirePanels = {
+            if (retired || scene == null) {
+                retired = true
+                stage.onPanelsDetached()
+            } else {
+                retired = true
+            }
         }
         onDispose {
+            lifecycle.removeObserver(foregroundObserver)
+            controller.onForegroundTokenStopped(stage)
             scene?.dispose()
             stage.onDisposed()
         }
     }
+    if (retired) return
     if (scene == null) {
-        LaunchedEffect(stage) { stage.onFailed() }
+        LaunchedEffect(stage) {
+            stage.onPanelsDetached()
+            stage.onFailed()
+        }
         return
+    }
+    DisposableEffect(stage, scene) {
+        onDispose {
+            stage.onPanelsDetached()
+        }
     }
 
     fun fail(e: Exception) {
         if (e is CancellationException) throw e
         diagnostic("cinema scene", e)
-        scene.dispose()
         stage.onFailed()
     }
 
@@ -176,7 +244,6 @@ internal fun CinemaStageScene(controller: BiliSpaceController, mixed: Boolean) {
     }.collectAsState(initial = controller.media)
     val gesture = remember(scene) { CinemaScaleGesture() }
     val window = LocalWindowInfo.current
-    val lifecycle = LocalLifecycleOwner.current.lifecycle
     DisposableEffect(lifecycle, gesture) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE) gesture.setAdjustmentMode(false)
@@ -229,29 +296,43 @@ internal fun CinemaStageScene(controller: BiliSpaceController, mixed: Boolean) {
                 alignment = AttachmentPanelComponent.Alignment.CENTER,
             ) {
                 controller.WindowLocals {
-                    val player by remember(controller) {
-                        controller.state.map { it.player }.distinctUntilChanged()
-                    }.collectAsState(initial = PlayerUiState())
+                    val state = controller.state.collectAsState()
+                    val player by remember(state) { derivedStateOf { state.value.player } }
                     CinemaDanmaku(
                         p = player,
                         modifier = Modifier.enableSpatialHittestProvider(false),
                         width = danmakuLayout.panelWidthDp.dp,
                         height = danmakuLayout.panelHeightDp.dp,
+                        active = !gesture.adjusting,
                     )
                 }
             }
             AttachmentPanel(CONTROLS, alignment = AttachmentPanelComponent.Alignment.CENTER) {
                 CinemaStagePanel(controller) {
                     val state by controller.state.collectAsState()
-                    CinemaControls(state.player, state.settings.alwaysShowPlayerControls, controller, wake,
-                        gesture, canAdjust = ready && scene.screenTarget != null)
+                    CinemaControls(
+                        state.player,
+                        state.settings.alwaysShowPlayerControls,
+                        controller,
+                        wake,
+                        gesture,
+                        canAdjust = ready && scene.screenTarget != null,
+                        onRecenter = { scene.center() },
+                    )
                 }
             }
         },
         initial = { content, panels ->
             try {
-                if (stage.change.isCompleted) return@SpatialView
-                val current = checkNotNull(controller.media)
+                if (retired || stage.exitRequested || stage.change.isCompleted || stage.disposed.isCompleted) {
+                    return@SpatialView
+                }
+                val current = controller.media
+                if (current == null) {
+                    diagnostic("cinema scene missing media")
+                    stage.onFailed()
+                    return@SpatialView
+                }
                 scene.build(
                     controlsAttachment = checkNotNull(panels.entity(CONTROLS)),
                     danmakuAttachment = checkNotNull(panels.entity(DANMAKU)),
@@ -259,7 +340,10 @@ internal fun CinemaStageScene(controller: BiliSpaceController, mixed: Boolean) {
                 )
                 val player = controller.state.value.player
                 val size = current.videoSize.value
-                val aspect = screenAspect(size.width, size.height, size.pixelWidthHeightRatio, player.video3dMode)
+                val aspect = screenAspect(
+                    size.width, size.height, size.pixelWidthHeightRatio,
+                    player.video3dMode, player.videoAspectMode,
+                )
                 val danmakuActive = player.danmakuSettings.enabled && player.danmakuList.isNotEmpty()
                 scene.update(player.screenOptions(), aspect, danmakuActive, gesture.adjusting)?.let {
                     danmakuLayout = it
@@ -277,27 +361,59 @@ internal fun CinemaStageScene(controller: BiliSpaceController, mixed: Boolean) {
     LaunchedEffect(ready) {
         if (!ready) return@LaunchedEffect
         try {
-            // Sample the opening pose once. Subsequent head movement must not move the film.
+            // Sample the opening pose once the head anchor is ready. Subsequent head movement must not move the film.
             repeat(3) { withFrameNanos { } }
-            scene.center()
+            for (attempt in 0 until 12) {
+                if (scene.center()) break
+                withFrameNanos { }
+            }
         } catch (e: Exception) {
             fail(e)
         }
     }
     LaunchedEffect(ready, engine) {
-        if (!ready || stage.change.isCompleted) return@LaunchedEffect
+        if (!ready || retired || stage.exitRequested || stage.change.isCompleted) return@LaunchedEffect
         try {
-            val current = checkNotNull(controller.media)
+            val current = controller.media
+            if (current == null) {
+                if (!retired && !stage.exitRequested && !stage.change.isCompleted && !stage.disposed.isCompleted) {
+                    diagnostic("cinema scene lost media")
+                    stage.onFailed()
+                }
+                return@LaunchedEffect
+            }
             scene.bind(current)
             val options = controller.state.map {
                 it.player.screenOptions() to (it.player.danmakuSettings.enabled && it.player.danmakuList.isNotEmpty())
             }.distinctUntilChanged()
             // A quality switch can change both dimensions without changing the aspect ratio.
+            // Ignore transient VideoSize.UNKNOWN (0x0) updates once a valid size is known for this video/part.
+            var lastValidSize: VideoSize? = current.videoSize.value.takeIf { it.width > 0 && it.height > 0 }
+            var lastVideoKey: Pair<String?, Int> =
+                controller.state.value.player.detail?.bvid to controller.state.value.player.currentPartIndex
             val sizes = current.videoSize.onEach { scene.resize(it.width, it.height) }
             combine(options, sizes, snapshotFlow { gesture.preview to gesture.adjusting }) { (_, danmakuActive), size, (preview, adjusting) ->
                 // Read the committed size directly so releasing a preview cannot replay an old flow value.
-                val settings = controller.state.value.player.screenOptions()
-                val aspect = screenAspect(size.width, size.height, size.pixelWidthHeightRatio, settings.mode)
+                val playerState = controller.state.value.player
+                val videoKey = playerState.detail?.bvid to playerState.currentPartIndex
+                if (videoKey != lastVideoKey) {
+                    lastVideoKey = videoKey
+                    lastValidSize = null
+                }
+                val effectiveSize = if (size.width > 0 && size.height > 0) {
+                    lastValidSize = size
+                    size
+                } else {
+                    lastValidSize ?: size
+                }
+                val settings = playerState.screenOptions()
+                val aspect = screenAspect(
+                    effectiveSize.width,
+                    effectiveSize.height,
+                    effectiveSize.pixelWidthHeightRatio,
+                    settings.mode,
+                    settings.aspectMode,
+                )
                 SceneFrame(settings.copy(scale = preview ?: settings.scale), aspect, danmakuActive, adjusting)
             }.distinctUntilChanged().collect { frame ->
                 scene.update(frame.options, frame.aspect, frame.danmakuActive, frame.adjusting)?.let {
@@ -320,9 +436,15 @@ private data class SceneFrame(
 private fun PlayerUiState.scaleSession() =
     if (isOpen && theaterStageActive) Triple(detail?.bvid, currentPartIndex, cinemaEnvironment) else null
 
-private data class ScreenOptions(val mode: Video3dMode, val environment: CinemaEnvironment, val scale: Float)
+private data class ScreenOptions(
+    val mode: Video3dMode,
+    val environment: CinemaEnvironment,
+    val scale: Float,
+    val aspectMode: VideoAspectMode = VideoAspectMode.FIT,
+)
 
-private fun PlayerUiState.screenOptions() = ScreenOptions(video3dMode, cinemaEnvironment, cinemaScreenScale)
+private fun PlayerUiState.screenOptions() =
+    ScreenOptions(video3dMode, cinemaEnvironment, cinemaScreenScale, videoAspectMode)
 
 private fun textureLimit(): Int {
     // Spatial callbacks may run without a current GL context.
@@ -403,7 +525,7 @@ private class CinemaScene(private val mixed: Boolean) {
     }
 
     fun isLive(current: BiliMediaPlayerController?) =
-        !closed && root.valid && surface?.isValid == true && engine != null && engine === current
+        !closed && root.valid && surface?.isValid == true && current != null
 
     fun bind(current: BiliMediaPlayerController) {
         if (closed || engine === current) return
@@ -414,13 +536,16 @@ private class CinemaScene(private val mixed: Boolean) {
         current.attachSurface(target)
     }
 
-    fun center() {
-        if (closed || !head.enabledInHierarchy) return
+    fun center(): Boolean {
+        if (closed || !head.enabledInHierarchy) return false
         val p = root.convertPositionFrom(Vector3.ZERO, head)
         if (p.x.isFinite() && p.y.isFinite() && p.z.isFinite()) auditorium.pose.position = p
         val forward = head.convertRotationTo(Quat(), root).rotateVector(Vector3(0f, 0f, -1f))
-        val yaw = atan2(-forward.x, -forward.z) / 2
-        if (yaw.isFinite()) auditorium.pose.quaternion = Quat(0f, sin(yaw), 0f, cos(yaw))
+        if (forward.x.isFinite() && forward.z.isFinite() && hypot(forward.x, forward.z) > 1e-4f) {
+            val yaw = atan2(-forward.x, -forward.z) / 2
+            if (yaw.isFinite()) auditorium.pose.quaternion = Quat(0f, sin(yaw), 0f, cos(yaw))
+        }
+        return true
     }
 
     fun update(
@@ -433,14 +558,15 @@ private class CinemaScene(private val mixed: Boolean) {
         if (appliedOptions?.environment != settings.environment) backdrop?.show(settings.environment)
         if (appliedOptions?.mode != settings.mode) video?.setDimensionMode(settings.mode.dimension())
         appliedOptions = settings
+        val safeScale = if (settings.scale.isFinite() && settings.scale > 0f) settings.scale.coerceIn(0.75f, 1.45f) else 1f
+        val safeAspect = if (aspect.isFinite() && aspect > 0f) aspect.coerceIn(0.4f, 4.0f) else DEFAULT_ASPECT
         // Cap portrait height, maintaining aspect and keeping the panel within reach.
-        val scale = settings.scale * min(1f, aspect / DEFAULT_ASPECT)
-        screen.pose.scaleVector = Vector3(scale, scale * DEFAULT_ASPECT / aspect, scale)
-        val drop = 0.58f + 2.3f * scale / aspect * (abs(CINEMA_CONTROLS_Z) / abs(CINEMA_SCREEN_Z))
-        panel.pose.position = Vector3(0f, -drop, CINEMA_CONTROLS_Z)
-        val pitch = -atan2(drop, abs(CINEMA_CONTROLS_Z)) / 2
-        panel.pose.quaternion = Quat(sin(pitch), 0f, 0f, cos(pitch))
-        val layout = computeCinemaDanmakuLayout(settings.scale, aspect)
+        val scale = safeScale * min(1f, safeAspect / DEFAULT_ASPECT)
+        screen.pose.scaleVector = Vector3(scale, scale * DEFAULT_ASPECT / safeAspect, scale)
+        val controlsPose = computeCinemaControlsPose(safeScale, safeAspect)
+        panel.pose.position = Vector3(0f, controlsPose.positionY, controlsPose.positionZ)
+        panel.pose.quaternion = Quat(sin(controlsPose.pitchHalfRad), 0f, 0f, cos(controlsPose.pitchHalfRad))
+        val layout = computeCinemaDanmakuLayout(safeScale, safeAspect)
         danmakuPanel.enabled = danmakuVisible && !adjusting
         danmakuPanel.pose.position = Vector3(layout.positionX, layout.positionY, layout.positionZ)
         danmakuPanel.pose.quaternion = Quat()
@@ -470,7 +596,8 @@ private class CinemaScene(private val mixed: Boolean) {
         fun release(block: () -> Unit) {
             runCatching(block).onFailure { diagnostic("cinema release", it) }
         }
-        if (::danmakuPanel.isInitialized) release { danmakuPanel.enabled = false }
+        if (::danmakuPanel.isInitialized && danmakuPanel.valid) release { danmakuPanel.enabled = false }
+        if (::panel.isInitialized && panel.valid) release { panel.enabled = false }
         surface?.let { target -> release { engine?.detachSurface(target) } }
         engine = null
         surface = null

@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <queries>
+        <package android:name="dev.lethewind.picocu" />
+    </queries>
+
+    <application>
+        <!-- Exported so PicoCU can read it without ADB. Every call checks the caller's UID in code. -->
+        <provider
+            android:name=".diagnostics.DebugDiagnosticsProvider"
+            android:authorities="${applicationId}.diagnostics"
+            android:exported="true"
+            tools:ignore="ExportedContentProvider" />
+    </application>
+</manifest>

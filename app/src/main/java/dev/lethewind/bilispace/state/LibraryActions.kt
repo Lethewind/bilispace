@@ -126,11 +126,20 @@ internal class LibraryActions(
     fun toggleCardWatchLater(card: VideoCard) = write("later:${card.bvid}", watchLater, banner = true) {
         val existing = state.value.watchLaterItems.firstOrNull { it.bvid == card.bvid }
         if (existing == null) return@write addVideo(card)
-        // Some feeds supply only a BVID. The delete endpoint requires the numeric aid.
-        val aid = existing.aid.takeIf { it > 0 } ?: card.aid.takeIf { it > 0 }
-            ?: state.value.player.detail?.takeIf { it.bvid == card.bvid && it.aid > 0 }?.aid
-            ?: api.fetchVideoDetail(card.bvid).takeIf { it.bvid == card.bvid }?.aid
-        removeVideo(aid ?: 0L, card.bvid)
+        val aid = resolveAid(existing.aid.takeIf { it > 0 } ?: card.aid, card.bvid)
+        removeVideo(aid, card.bvid)
+    }
+
+    // Some feeds supply only a BVID. The delete endpoints require the numeric aid.
+    private suspend fun resolveAid(aid: Long, bvid: String): Long {
+        if (aid > 0L) return aid
+        if (bvid.isBlank()) return 0L
+        val current = state.value
+        return current.watchLaterItems.firstOrNull { it.bvid == bvid && it.aid > 0L }?.aid
+            ?: current.historyItems.firstOrNull { it.bvid == bvid && it.aid > 0L }?.aid
+            ?: current.player.detail?.takeIf { it.bvid == bvid && it.aid > 0L }?.aid
+            ?: api.fetchVideoDetail(bvid).takeIf { it.bvid == bvid }?.aid
+            ?: 0L
     }
 
     private suspend fun addVideo(card: VideoCard) {
@@ -141,7 +150,9 @@ internal class LibraryActions(
 
     fun removeFromWatchLater(aid: Long, bvid: String) {
         val id = bvid.ifBlank { state.value.watchLaterItems.firstOrNull { it.aid == aid }?.bvid ?: aid.toString() }
-        write("later:$id", watchLater) { removeVideo(aid, bvid) }
+        write("later:$id", watchLater) {
+            removeVideo(resolveAid(aid, bvid), bvid)
+        }
     }
 
     private suspend fun removeVideo(aid: Long, bvid: String) {
@@ -170,11 +181,15 @@ internal class LibraryActions(
         }
     }
 
-    fun removeHistoryItem(aid: Long, bvid: String) = write("history:$aid", history) {
-        if (aid <= 0) return@write notify("视频信息不完整")
-        api.removeHistoryItem(aid)
-        state.update { it.copy(historyItems = it.historyItems.without(aid, bvid)) }
-        notify("已删除该条历史记录")
+    fun removeHistoryItem(aid: Long, bvid: String) {
+        val id = bvid.ifBlank { aid.toString() }
+        write("history:$id", history) {
+            val resolvedAid = resolveAid(aid, bvid)
+            if (resolvedAid <= 0) return@write notify("视频信息不完整")
+            api.removeHistoryItem(resolvedAid)
+            state.update { it.copy(historyItems = it.historyItems.without(resolvedAid, bvid)) }
+            notify("已删除该条历史记录")
+        }
     }
 
     private fun List<VideoCard>.without(aid: Long, bvid: String) =

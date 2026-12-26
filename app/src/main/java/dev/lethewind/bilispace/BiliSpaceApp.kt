@@ -113,7 +113,7 @@ class BiliSpaceApp : Application() {
                                 null
                             },
                         )
-                        if (!embedded && state.player.isOpen && state.player.theaterDimming) {
+                        if (!embedded && state.player.isOpen && state.player.theaterDimming && !state.player.theaterStageActive) {
                             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.65f)))
                         }
                     }

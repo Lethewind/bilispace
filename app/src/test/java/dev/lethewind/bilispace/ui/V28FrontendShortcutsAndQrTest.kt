@@ -109,6 +109,7 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
         assertEquals(listOf("mute"), press(KEYCODE_M))
         assertTrue(data.player.isMuted)
         assertEquals(listOf("mute"), press(KEYCODE_M))
+        assertFalse(data.player.isMuted)
 
         icon("关闭弹幕")
         assertEquals(listOf("danmaku false"), press(KEYCODE_D))
@@ -118,6 +119,10 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
 
         for ((name, meta) in mapOf("Ctrl" to (META_CTRL_ON or META_CTRL_LEFT_ON), "Alt" to (META_ALT_ON or META_ALT_LEFT_ON),
             "Meta" to (META_META_ON or META_META_LEFT_ON))) assertLettersAreFree(name, meta)
+        // Shift + bracket types a brace. It never changes the speed.
+        for (code in listOf(KEYCODE_LEFT_BRACKET, KEYCODE_RIGHT_BRACKET)) {
+            assertEquals(emptyList<String>(), press(code, META_SHIFT_ON or META_SHIFT_LEFT_ON))
+        }
 
         data.player = data.player.copy(error = "网络异常")
         settle()
@@ -152,6 +157,7 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
         for (mode in UiPlayerHostMode.entries) player(mode) {
             tap(icon("更多功能").boundsInRoot.center)
             assertLettersAreFree("Menu")
+            text("画面与工具")
             tap("发弹幕")
             tap(field().boundsInRoot.center)
             assertLettersAreFree("Composer")
@@ -170,7 +176,8 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
         assertFalse(data.player.companionOpen)
         settle()
 
-        press(KEYCODE_C)
+        assertEquals(listOf("details"), press(KEYCODE_C))
+        assertTrue(data.player.companionOpen)
         settle()
         tap(search)
         assertTrue(field().config[SemanticsProperties.Focused])
@@ -192,7 +199,7 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
 
     private var login by mutableStateOf(QrLoginState())
     private var method by mutableStateOf(UiLoginMethod.HEADSET_QR)
-    private var address by mutableStateOf("http://192.168.31.108:8080")
+    private var address by mutableStateOf("http://device.invalid:8080")
 
     private fun dialog(mode: UiAppearanceMode, verify: () -> Unit) {
         val backdrop = landscape(0, 1280, 800).asImageBitmap()
@@ -329,7 +336,7 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
     @Test @Config(qualifiers = SHORT) fun loginInAShortWindow() = everyState()
 
     @Test @Config(qualifiers = PORTRAIT) fun longestAddressStaysOnOneLine() {
-        address = "http://192.168.100.100:65535/abcdef"
+        address = "http://example.invalid:65535/abcdef"
         dialog(UiAppearanceMode.LIGHT) {
             show(UiLoginMethod.LAN_COMPANION, QrLoginStatus.WAITING_SCAN)
             assertDialogFits("Long address")

@@ -316,12 +316,16 @@ private fun LoginCard(
     var tab by remember(loginMethod) { mutableStateOf(loginMethod) }
     val latestRefresh by rememberUpdatedState(onRefresh)
     val latestLanRefresh by rememberUpdatedState(onRefreshLanCompanion)
-    LaunchedEffect(tab) {
+    // Only auto-start when the host itself opened directly into an IDLE tab without a code/URL yet.
+    // User tab switches already notify [onLoginMethodChange], and EXPIRED/ERROR/SUCCESS states must
+    // never self-refresh away their status message.
+    LaunchedEffect(tab, loginMethod) {
+        if (tab != loginMethod) return@LaunchedEffect
         when (tab) {
             UiLoginMethod.HEADSET_QR ->
-                if (state.qrUrl.isBlank() && state.status != QrLoginStatus.LOADING) latestRefresh()
+                if (state.qrUrl.isBlank() && state.status == QrLoginStatus.IDLE) latestRefresh()
             UiLoginMethod.LAN_COMPANION ->
-                if (lanCompanionUrl.isBlank() && !lanCompanionLoading) latestLanRefresh()
+                if (lanCompanionUrl.isBlank() && !lanCompanionLoading && state.status == QrLoginStatus.IDLE) latestLanRefresh()
             UiLoginMethod.WEB_LOGIN -> Unit
         }
     }

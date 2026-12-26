@@ -49,7 +49,7 @@ internal class VisualFixtures : BiliSpaceActions {
     var extra by mutableStateOf(
         UiV2BrowseExtra(
             settings = UiAppSettings(appearanceMode = UiAppearanceMode.LIGHT),
-            webLoginUrl = "about:blank", lanCompanionUrl = "http://192.0.2.1:8080",
+            webLoginUrl = "about:blank", lanCompanionUrl = "http://lan.test:8080",
         ),
     )
     val callbacks = UiV2Callbacks(

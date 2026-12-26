@@ -1,5 +1,7 @@
 package dev.lethewind.bilispace.ui
 
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.LinearEasing
@@ -40,6 +42,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,6 +54,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
@@ -64,6 +68,7 @@ import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.FollowedUploader
 import dev.lethewind.bilispace.model.LibrarySubTab
+import dev.lethewind.bilispace.model.LibraryViewMode
 import dev.lethewind.bilispace.model.MainBrowseUiState
 import dev.lethewind.bilispace.model.MainNavTab
 import dev.lethewind.bilispace.model.PlayerUiState
@@ -128,19 +133,32 @@ fun MainBrowseWindow(
         val palette = LocalBiliPalette.current
         val embeddedSurface = embeddedVideoSurface?.takeIf { state.player.isOpen && !settings.standaloneCinemaWindow }
         val embeddedPlayer = embeddedSurface != null
+        val overlayHost = remember { WindowOverlayHost() }
         BoxWithConstraints(modifier.fillMaxSize().background(palette.windowTint)) {
             val windowClass = BiliWindowClass.of(maxWidth, maxHeight)
-            CompositionLocalProvider(LocalBiliWindowClass provides windowClass) {
-                BrowseTree(
-                    short = windowClass.dropsPageHeader,
-                    state = browseState,
-                    actions = actions,
-                    v2 = browseExtra,
-                    v2Callbacks = v2Callbacks,
-                    settings = settings,
-                    onSettingsChange = updateSettings,
-                    hidden = embeddedPlayer,
-                )
+            CompositionLocalProvider(
+                LocalBiliWindowClass provides windowClass,
+                LocalWindowOverlayHost provides overlayHost,
+            ) {
+                SuppressBrowseTooltipsWhenCovered(
+                    overlayHost = overlayHost,
+                    covered = embeddedPlayer || state.qrLogin.visible,
+                    playerOpen = state.player.isOpen,
+                ) {
+                    BrowseTree(
+                        short = windowClass.dropsPageHeader,
+                        state = browseState,
+                        actions = actions,
+                        v2 = browseExtra,
+                        v2Callbacks = v2Callbacks,
+                        settings = settings,
+                        onSettingsChange = updateSettings,
+                        hidden = embeddedPlayer,
+                    )
+                }
+                if (!embeddedPlayer) {
+                    WindowOverlayLayer(overlayHost)
+                }
             }
             if (embeddedSurface != null) {
                 CompositionLocalProvider(LocalPlayerCovered provides state.qrLogin.visible) {
@@ -179,6 +197,35 @@ fun MainBrowseWindow(
 
 private val IdlePlayer = PlayerUiState()
 private val IdlePlayerExtra = UiV2PlayerExtra()
+
+internal val LocalBrowseBackSuppressed = compositionLocalOf { false }
+
+/**
+ * Isolated wrapper so reading [WindowOverlayHost.active] only updates the tooltip and back-handler
+ * suppression CompositionLocals for leaf readers without recomposing [BrowseTree].
+ */
+@Composable
+private fun SuppressBrowseTooltipsWhenCovered(
+    overlayHost: WindowOverlayHost,
+    covered: Boolean,
+    playerOpen: Boolean,
+    content: @Composable () -> Unit,
+) {
+    val suppressed = covered || overlayHost.active != null
+    CompositionLocalProvider(
+        LocalSpatialTooltipsSuppressed provides suppressed,
+        LocalBrowseBackSuppressed provides (suppressed || playerOpen),
+        content = content,
+    )
+}
+
+@Composable
+private fun WindowOverlayLayer(host: WindowOverlayHost) {
+    val active = host.active ?: return
+    Box(Modifier.fillMaxSize()) {
+        active.second()
+    }
+}
 
 /**
  * Navigation rail + active page. Takes no player data, so playback ticks skip it entirely.
@@ -240,6 +287,7 @@ private fun BrowseTree(
                     BrowseTopBar(
                         title = "设置",
                         subtitle = "外观 · 播放 · 弹幕 · 账号",
+                        compact = short,
                         loading = false,
                         showRefresh = false,
                         showAccount = state.user != null,
@@ -343,11 +391,31 @@ private fun BrowseTree(
                                     onRestoreEntry = actions::restoreLocalHistory,
                                 )
                             } else {
-                                var query by remember(state.librarySubTab, state.user.mid) { mutableStateOf("") }
-                                LibraryTabs(state, actions, query) { query = it }
+                                var query by remember(state.librarySubTab, state.selectedFavoriteFolderId, state.user.mid) {
+                                    mutableStateOf("")
+                                }
+                                var favViewMode by remember(state.user.mid) {
+                                    mutableStateOf(LibraryViewMode.GRID)
+                                }
+                                val focus = LocalFocusManager.current
+                                val browseBackSuppressed = LocalBrowseBackSuppressed.current
+                                if (LocalOnBackPressedDispatcherOwner.current != null) {
+                                    BackHandler(enabled = !browseBackSuppressed && query.isNotEmpty()) {
+                                        query = ""
+                                        focus.clearFocus()
+                                    }
+                                }
+                                LibraryTabs(
+                                    state = state,
+                                    actions = actions,
+                                    query = query,
+                                    onChange = { query = it },
+                                    favViewMode = favViewMode,
+                                    onFavViewModeChange = { favViewMode = it },
+                                )
                                 Box(Modifier.weight(1f).fillMaxWidth()) {
                                     BrowseContent(topRequest, grids, state, actions, settings.safeGridColumns, v2Callbacks.onOpenUploaderSpace,
-                                        libraryQuery = query, clearFilter = { query = "" })
+                                        libraryQuery = query, clearFilter = { query = "" }, favViewMode = favViewMode)
                                 }
                             }
                         }
@@ -584,7 +652,7 @@ private fun BrowseTopBar(
                 color = palette.secondaryInk,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(bottom = 3.dp),
+                modifier = Modifier.weight(1f, fill = false).padding(bottom = 3.dp),
             )
         }
         if (showRefresh) {
@@ -624,8 +692,11 @@ private fun AccountCapsule(user: UserProfile?, onLogin: () -> Unit, onLogout: ()
     val logoutTransition = remember(user.mid) { MutableTransitionState(false) }
     logoutTransition.targetState = expanded
     val logoutVisible = expanded || logoutTransition.currentState || !logoutTransition.isIdle
+    val windowClass = LocalBiliWindowClass.current
     // Beside "退出登录" a narrow bar has no room for the whole capsule. The avatar alone still folds it back.
-    val iconOnly = logoutVisible && LocalBiliWindowClass.current.foldsAccount
+    val iconOnly = logoutVisible && windowClass.foldsAccount
+    // In compact widths (< 760 dp), drop secondary level/VIP badges on the collapsed capsule so the page title stays whole.
+    val compactCapsule = windowClass.width == BiliWindowWidthClass.Compact
     Row(verticalAlignment = Alignment.CenterVertically) {
         Row(
             modifier = Modifier
@@ -649,13 +720,13 @@ private fun AccountCapsule(user: UserProfile?, onLogin: () -> Unit, onLogout: ()
                 color = palette.primaryInk,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 140.dp),
+                modifier = Modifier.widthIn(max = if (compactCapsule) 92.dp else 140.dp),
             )
-            if (user.level > 0) {
+            if (!compactCapsule && user.level > 0) {
                 Spacer(Modifier.width(8.dp))
                 BiliLevelBadge(user.level)
             }
-            if (user.isVip) {
+            if (!compactCapsule && user.isVip) {
                 Spacer(Modifier.width(6.dp))
                 BiliPill(text = user.vipLabel.ifBlank { "大会员" }, container = palette.pinkSoft, content = palette.pinkInk)
             }
@@ -768,6 +839,7 @@ private fun BrowseContent(
     keySuffix: String = "",
     libraryQuery: String = "",
     clearFilter: () -> Unit = {},
+    favViewMode: LibraryViewMode = LibraryViewMode.GRID,
 ) {
     val requiresLogin = state.user == null && (state.activeTab == MainNavTab.DYNAMIC || state.activeTab == MainNavTab.LIBRARY)
     if (requiresLogin) {
@@ -807,6 +879,18 @@ private fun BrowseContent(
                 actions.refreshCurrentTab()
             },
         )
+        state.activeTab == MainNavTab.LIBRARY &&
+            state.librarySubTab == LibrarySubTab.FAVORITES &&
+            favViewMode == LibraryViewMode.VINYL -> {
+            VinylRecordShelf(
+                items = videos,
+                loadingMore = content.loading,
+                onWatch = actions::openVideo,
+                onListenAudioOnly = actions::openVideoAudioOnly,
+                onOpenUploader = onOpenUploader,
+                onLoadMore = { if (!filtering) actions.loadMoreCurrentTab() },
+            )
+        }
         else -> {
             VideoGrid(
                 items = videos,

@@ -89,19 +89,32 @@ abstract class PlaybackControllerFixture {
 
     protected var episodeBvid = "BVepisode"
     protected var relatedBvid = "BVrelated"
+    /** Subtitle file body for the first part; null means the video has no subtitle track. */
+    protected var subtitleBody: String? = null
+    protected var subtitleHttpCode: Int = 200
+    protected var subtitleRequests = 0
 
     protected fun createController(warm: Boolean = false, signedIn: Boolean = false) {
         if (signedIn) BiliCookieStore(context).save(listOf("SESSDATA=fixture", "bili_jct=test"))
         val http = OkHttpClient.Builder().addInterceptor { chain ->
             val request = chain.request()
             val url = request.url
+            val subtitles = subtitleBody
+            if (url.pathSegments.last() == "cues.json" && subtitles != null) {
+                subtitleRequests++
+                return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(subtitleHttpCode)
+                    .message(if (subtitleHttpCode == 200) "OK" else "Error")
+                    .body(subtitles.toResponseBody()).build()
+            }
             val data = when (url.pathSegments.last()) {
                 "nav" -> """{"isLogin":$signedIn,"mid":7,"wbi_img":{"img_url":"${"1".repeat(32)}","sub_url":"${"2".repeat(32)}"}}"""
                 "toview" -> """{"list":[{"bvid":"BVseason","title":"series"},
                     {"bvid":"BVclip","title":"clip"},{"bvid":"BVnext","title":"next","cid":24,"aid":19},
                     {"bvid":"BVlast","title":"last","cid":24}]}"""
                 "related" -> """[{"bvid":"$relatedBvid","title":"related"}]"""
-                "v2" -> if (url.queryParameter("cid") == "23") """{"view_points":[
+                "v2" -> if (url.queryParameter("cid") == "23") """{${if (subtitles == null) "" else
+                    """"subtitle":{"subtitles":[{"lan":"zh-CN","subtitle_url":"https://i0.hdslb.com/cues.json"}]},"""}"view_points":[
                     {"from":40,"to":90,"content":"结尾"},{"from":5,"to":20,"content":"开场"},
                     {"from":20,"to":40,"content":"正文"}]}""" else "{}"
                 "view" -> """{"bvid":"${url.queryParameter("bvid")}","title":"clip","aid":18,

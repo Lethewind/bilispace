@@ -48,6 +48,7 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
@@ -61,7 +62,6 @@ import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.FollowedUploader
 import dev.lethewind.bilispace.model.VideoCard
 import kotlinx.coroutines.flow.distinctUntilChanged
-import kotlinx.coroutines.flow.filter
 
 // =====================================================================================
 // High-density video grid + card (3 / 4 / 5 columns, fewer when the window cannot hold them)
@@ -101,6 +101,21 @@ internal class BrowseGridStates {
 
 internal data class CardRemoval(val label: String, val remove: (Long, String) -> Unit)
 
+/**
+ * Produces stable LazyGrid keys from an item's natural ID without embedding list index, so removing
+ * or inserting an item never forces every remaining card to dispose/recreate. Duplicate IDs still
+ * stay unique (suffixed by per-ID occurrence) so LazyVerticalGrid never crashes.
+ */
+internal fun <T> stableUniqueKeys(items: List<T>, idOf: (T) -> Any): List<Any> {
+    val seen = HashMap<Any, Int>(items.size)
+    return items.map { item ->
+        val id = idOf(item)
+        val occurrence = seen.getOrDefault(id, 0)
+        seen[id] = occurrence + 1
+        if (occurrence == 0) id else "$id#$occurrence"
+    }
+}
+
 @Composable
 private fun LoadMoreOnScroll(
     gridState: LazyGridState,
@@ -108,16 +123,38 @@ private fun LoadMoreOnScroll(
     prefetchItems: Int,
     loadingMore: Boolean,
     onLoadMore: () -> Unit,
+    headKey: Any? = null,
 ) {
     val latestLoading by rememberUpdatedState(loadingMore)
     val latestLoadMore by rememberUpdatedState(onLoadMore)
-    // Re-arm when a longer page is laid out, even if it still fits in the viewport.
-    LaunchedEffect(gridState, count, prefetchItems) {
+    // Re-arm when a longer or replaced page is laid out, or when the user finishes another
+    // forward/at-bottom scroll after a failed or skipped attempt — without firing on programmatic
+    // scroll-to-top animations or auto-looping while idle on error.
+    LaunchedEffect(gridState, count, prefetchItems, headKey) {
+        var wasNearEnd = false
+        var wasScrolling = false
         snapshotFlow {
             val info = gridState.layoutInfo
             val last = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            info.totalItemsCount >= count && last >= count - 1 - prefetchItems
-        }.distinctUntilChanged().filter { it }.collect { if (!latestLoading) latestLoadMore() }
+            // Wait until layoutInfo matches the current item count (+ optional loading footer), so a
+            // previous longer list's layout frame cannot prematurely consume wasNearEnd before the new
+            // shorter list is laid out.
+            val layoutReady = info.totalItemsCount in count..(count + 1)
+            val nearEnd = layoutReady && last >= count - 1 - prefetchItems
+            // A short list that fits inside the viewport cannot be scrolled forward; ignore a stale
+            // backward scroll direction carried over from the previous page.
+            val shortList = !gridState.canScrollForward && !gridState.canScrollBackward
+            val backward = gridState.lastScrolledBackward && !shortList
+            Triple(nearEnd, gridState.isScrollInProgress, backward)
+        }.distinctUntilChanged().collect { (nearEnd, scrolling, scrolledBackward) ->
+            val enteredEnd = nearEnd && !wasNearEnd && !scrolledBackward
+            val finishedScrollAtEnd = nearEnd && wasScrolling && !scrolling && !scrolledBackward
+            wasNearEnd = nearEnd
+            wasScrolling = scrolling
+            if ((enteredEnd || finishedScrollAtEnd) && !latestLoading) {
+                latestLoadMore()
+            }
+        }
     }
 }
 
@@ -168,10 +205,18 @@ internal fun VideoGrid(
     removal: CardRemoval? = null,
 ) {
     val savedIds = remember(watchLaterItems) { watchLaterItems.mapTo(hashSetOf()) { it.bvid } }
+    val itemKeys = remember(items) { stableUniqueKeys(items) { it.bvid } }
     var lastOpen by remember { mutableStateOf<Pair<String, Long>?>(null) }
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val grid = VideoGridLayout(maxWidth, maxHeight, columns)
-        LoadMoreOnScroll(gridState, items.size + 1, grid.columns * 2, loadingMore, onLoadMore) // Includes the footer.
+        LoadMoreOnScroll(
+            gridState = gridState,
+            count = items.size + 1,
+            prefetchItems = grid.columns * 2,
+            loadingMore = loadingMore,
+            onLoadMore = onLoadMore,
+            headKey = items.firstOrNull()?.bvid,
+        ) // Includes the footer.
         LazyVerticalGrid(
             columns = GridCells.Fixed(grid.columns),
             state = gridState,
@@ -180,7 +225,7 @@ internal fun VideoGrid(
             horizontalArrangement = Arrangement.spacedBy(grid.gap),
             verticalArrangement = Arrangement.spacedBy(grid.rowGap),
         ) {
-            itemsIndexed(items, key = { index, card -> "$index-${card.bvid}" }) { _, card ->
+            itemsIndexed(items, key = { index, _ -> itemKeys[index] }) { _, card ->
                 VideoCardTile(
                     card = card, grid = grid, showProgress = showProgress,
                     onOpenUploader = onOpenUploader, removal = removal,
@@ -236,6 +281,7 @@ private fun VideoCardTile(
             .clip(shape)
             .drawBehind { drawRect(lerp(palette.cardSurface, palette.cardSurfaceHover, lift.value.coerceIn(0f, 1f))) }
             .biliRimHighlight(palette.rimLight, grid.radius, strength = { 0.45f + 0.55f * lift.value })
+            .semantics { contentDescription = "打开视频" }
             .biliClickable(radius = grid.radius, interactionSource = source, onClick = onClick),
     ) {
         Box(Modifier.fillMaxWidth().aspectRatio(grid.coverRatio)) {
@@ -457,7 +503,8 @@ internal fun FollowingGrid(
     actions: BiliSpaceActions,
 ) {
     val palette = LocalBiliPalette.current
-    LoadMoreOnScroll(gridState, creators.size, 0, loading, actions::loadMoreCurrentTab)
+    val creatorKeys = remember(creators) { stableUniqueKeys(creators) { it.mid } }
+    LoadMoreOnScroll(gridState, creators.size, 0, loading, actions::loadMoreCurrentTab, headKey = creators.firstOrNull()?.mid)
     LazyVerticalGrid(
         columns = GridCells.Adaptive(312.dp),
         state = gridState,
@@ -466,7 +513,7 @@ internal fun FollowingGrid(
         horizontalArrangement = Arrangement.spacedBy(BiliTokens.GridGapH),
         verticalArrangement = Arrangement.spacedBy(BiliTokens.GridGapV),
     ) {
-        itemsIndexed(creators, key = { _, up -> up.mid }) { _, up ->
+        itemsIndexed(creators, key = { index, _ -> creatorKeys[index] }) { _, up ->
             Row(
                 Modifier.fillMaxWidth()
                     .background(palette.cardSurface, RoundedCornerShape(BiliTokens.CardRadius))

@@ -154,7 +154,14 @@ internal fun EmbeddedDetails(
     val detail = state.detail
     // Not tied to the video: the next episode opens on the tab it was picked from.
     var intro by remember {
-        mutableStateOf(state.activeCommentThread == null && state.companionTab != CompanionTab.DANMAKU)
+        mutableStateOf(
+            state.activeCommentThread == null &&
+                state.companionTab != CompanionTab.DANMAKU &&
+                state.companionTab != CompanionTab.NOTES,
+        )
+    }
+    LaunchedEffect(state.companionTab) {
+        if (state.companionTab == CompanionTab.NOTES) intro = false
     }
     val threadOpen = state.activeCommentThread != null
     val gap = if (compact) 6.dp else 12.dp
@@ -184,6 +191,7 @@ internal fun EmbeddedDetails(
                 }
                 state.companionTab == CompanionTab.DANMAKU -> DanmakuListTab(state, actions)
                 state.companionTab == CompanionTab.PARTS -> PartsTab(state, actions)
+                state.companionTab == CompanionTab.NOTES -> SubtitleNotesPanel(state, actions)
                 else -> RelatedTab(state, actions, callbacks.onOpenUploaderSpace)
             }
         }
@@ -242,14 +250,14 @@ private fun EmbeddedDetailsHeader(
             DetailAction("选收藏夹", "收藏夹", R.drawable.ic_bili_list, false, actions::openFavoritePicker)
         }
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
         val tabs = listOf(
             null to "简介", CompanionTab.PARTS to "选集", CompanionTab.DANMAKU to "弹幕",
-            CompanionTab.COMMENTS to "热评", CompanionTab.RELATED to "相关推荐",
+            CompanionTab.COMMENTS to "热评", CompanionTab.RELATED to "相关推荐", CompanionTab.NOTES to "笔记",
         )
         tabs.forEach { (tab, label) ->
             val active = if (intro) tab == null else state.companionTab == tab
-            SpatialTooltipBox(label, Modifier.weight(if (tab == CompanionTab.RELATED) 1.8f else 1f)) {
+            SpatialTooltipBox(label, Modifier.weight(if (tab == CompanionTab.RELATED) 1.55f else 1f)) {
                 Box(
                     Modifier.fillMaxWidth().height(height).clip(CircleShape)
                         .background(if (active) palette.pinkSoft else palette.controlFill)
@@ -260,7 +268,7 @@ private fun EmbeddedDetailsHeader(
                         },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(label, style = BiliType.meta(), color = if (active) palette.pinkInk else palette.secondaryInk, maxLines = 1)
+                    Text(label, style = BiliType.meta(), color = if (active) palette.pinkInk else palette.secondaryInk, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 }
             }
         }
@@ -448,6 +456,7 @@ private fun CompanionTab.displayLabel(): String = when (this) {
     CompanionTab.DANMAKU -> "弹幕列表"
     CompanionTab.COMMENTS -> "评论热评"
     CompanionTab.RELATED -> "相关推荐"
+    CompanionTab.NOTES -> "字幕笔记"
 }
 
 @DrawableRes
@@ -456,6 +465,7 @@ private fun CompanionTab.icon(): Int = when (this) {
     CompanionTab.DANMAKU -> R.drawable.ic_bili_danmaku
     CompanionTab.COMMENTS -> R.drawable.ic_bili_comment
     CompanionTab.RELATED -> R.drawable.ic_bili_recommend
+    CompanionTab.NOTES -> R.drawable.ic_bili_note
 }
 
 @Composable
@@ -467,50 +477,51 @@ internal fun BoxScope.CompanionPanel(state: PlayerUiState, actions: BiliSpaceAct
             .biliThemedGlass(fill = palette.railGlass, radius = BiliTokens.WindowRadius, clipContent = false)
             .padding(16.dp),
     ) {
-        if (state.activeCommentThread != null) {
-            CommentsTab(state, actions)
-            return@Column
-        }
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                CompanionTab.entries.forEach { tab ->
-                    CompanionTabChip(
-                        tab = tab,
-                        selected = state.companionTab == tab,
-                        onClick = { if (state.companionTab != tab) actions.toggleCompanion(tab) },
-                        modifier = Modifier.weight(1f),
-                    )
+        val threadOpen = state.activeCommentThread != null
+        if (!threadOpen) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CompanionTab.entries.forEach { tab ->
+                        CompanionTabChip(
+                            tab = tab,
+                            selected = state.companionTab == tab,
+                            onClick = { if (state.companionTab != tab) actions.toggleCompanion(tab) },
+                            modifier = Modifier.weight(1f),
+                        )
+                    }
                 }
-            }
-            Spacer(Modifier.width(BiliTokens.GapCozy))
-            SpatialTooltipIconButton(
-                label = "收起伴随栏",
-                icon = R.drawable.ic_bili_close,
-                onClick = { actions.toggleCompanion(null) },
-                cue = BiliCue.Close,
-                container = Color.Transparent,
-                placement = SpatialTooltipPlacement.Above,
-            )
-        }
-        Spacer(Modifier.height(BiliTokens.GapCozy))
-        if (state.detail != null) {
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                BiliTextButton("选收藏夹", actions::openFavoritePicker, Modifier.weight(1f), R.drawable.ic_bili_star, primary = false)
-                SpatialTooltipIconButton(state.watchLaterLabel, R.drawable.ic_bili_watch_later,
-                    actions::toggleWatchLater, active = state.isInWatchLater, accent = palette.blue)
+                Spacer(Modifier.width(BiliTokens.GapCozy))
+                SpatialTooltipIconButton(
+                    label = "收起伴随栏",
+                    icon = R.drawable.ic_bili_close,
+                    onClick = { actions.toggleCompanion(null) },
+                    cue = BiliCue.Close,
+                    container = Color.Transparent,
+                    placement = SpatialTooltipPlacement.Above,
+                )
             }
             Spacer(Modifier.height(BiliTokens.GapCozy))
+            if (state.detail != null) {
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    BiliTextButton("选收藏夹", actions::openFavoritePicker, Modifier.weight(1f), R.drawable.ic_bili_star, primary = false)
+                    SpatialTooltipIconButton(state.watchLaterLabel, R.drawable.ic_bili_watch_later,
+                        actions::toggleWatchLater, active = state.isInWatchLater, accent = palette.blue)
+                }
+                Spacer(Modifier.height(BiliTokens.GapCozy))
+            }
+            if (state.chapters.isNotEmpty() && state.companionTab.showsChapters) {
+                ChapterList(state, actions)
+                Spacer(Modifier.height(BiliTokens.GapCozy))
+            }
         }
-        if (state.chapters.isNotEmpty() && state.companionTab.showsChapters) {
-            ChapterList(state, actions)
-            Spacer(Modifier.height(BiliTokens.GapCozy))
-        }
+        // One call site for the comments, so the hot list keeps its place behind a reply thread.
         Box(Modifier.weight(1f).fillMaxWidth()) {
-            when (state.companionTab) {
-                CompanionTab.PARTS -> PartsTab(state, actions, v2Callbacks.onOpenUploaderSpace)
-                CompanionTab.DANMAKU -> DanmakuListTab(state, actions)
-                CompanionTab.COMMENTS -> CommentsTab(state, actions)
-                CompanionTab.RELATED -> RelatedTab(state, actions, v2Callbacks.onOpenUploaderSpace)
+            when {
+                threadOpen || state.companionTab == CompanionTab.COMMENTS -> CommentsTab(state, actions)
+                state.companionTab == CompanionTab.PARTS -> PartsTab(state, actions, v2Callbacks.onOpenUploaderSpace)
+                state.companionTab == CompanionTab.DANMAKU -> DanmakuListTab(state, actions)
+                state.companionTab == CompanionTab.NOTES -> SubtitleNotesPanel(state, actions)
+                else -> RelatedTab(state, actions, v2Callbacks.onOpenUploaderSpace)
             }
         }
     }
@@ -537,6 +548,7 @@ private fun CompanionTabChip(tab: CompanionTab, selected: Boolean, onClick: () -
                 style = BiliType.caption(),
                 color = if (selected) palette.primaryInk else palette.secondaryInk,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
         }
     }

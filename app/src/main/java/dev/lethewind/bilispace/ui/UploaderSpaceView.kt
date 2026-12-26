@@ -28,6 +28,8 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -54,9 +56,13 @@ internal fun UploaderSpaceView(
 ) {
     val palette = LocalBiliPalette.current
     val focus = remember { FocusRequester() }
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     var query by remember(space.mid, space.searchQuery) { mutableStateOf(space.searchQuery) }
     var submitted by remember(space.mid, space.searchQuery) { mutableStateOf(space.searchQuery) }
     val submit = {
+        keyboard?.hide()
+        focusManager.clearFocus()
         submitted = query.trim()
         onSearch(submitted)
     }
@@ -96,21 +102,34 @@ internal fun UploaderSpaceView(
                         )
                     }
                 }
-                if (narrow) ChipStrip(Modifier.weight(1f)) { orders(it) } else {
+                if (narrow) {
+                    ChipStrip(Modifier.weight(1f)) { orders(it) }
+                    CenteredSearchField(
+                        value = query,
+                        onValueChange = { query = it },
+                        onSubmit = submit,
+                        onClear = clear,
+                        placeholder = "搜索 TA 的投稿…",
+                        modifier = Modifier.width(fieldWidth),
+                        fieldModifier = Modifier.focusRequester(focus),
+                        // The button beside a narrow field already shows the same icon.
+                        leadingIcon = false,
+                    )
+                } else {
                     orders(null)
-                    Spacer(Modifier.weight(1f))
+                    Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
+                        CenteredSearchField(
+                            value = query,
+                            onValueChange = { query = it },
+                            onSubmit = submit,
+                            onClear = clear,
+                            placeholder = "搜索 TA 的投稿…",
+                            modifier = Modifier.widthIn(max = 424.dp).fillMaxWidth(),
+                            fieldModifier = Modifier.focusRequester(focus),
+                            leadingIcon = true,
+                        )
+                    }
                 }
-                CenteredSearchField(
-                    value = query,
-                    onValueChange = { query = it },
-                    onSubmit = submit,
-                    onClear = clear,
-                    placeholder = "搜索 TA 的投稿…",
-                    modifier = if (narrow) Modifier.width(fieldWidth) else Modifier.widthIn(max = 424.dp).weight(1.6f),
-                    fieldModifier = Modifier.focusRequester(focus),
-                    // The button beside a narrow field already shows the same icon.
-                    leadingIcon = !narrow,
-                )
                 SpatialTooltipIconButton(
                     label = "搜索 TA 的投稿",
                     icon = R.drawable.ic_bili_search,
@@ -128,7 +147,13 @@ internal fun UploaderSpaceView(
                         title = "暂时无法加载投稿列表",
                         hint = state.errorBanner,
                         actionLabel = "重试",
-                        onAction = submit,
+                        onAction = {
+                            if (submitted != space.searchQuery) {
+                                onSearch(submitted)
+                            } else {
+                                actions.refreshCurrentTab()
+                            }
+                        },
                     )
                     videos.isEmpty() && submitted.isNotBlank() -> EmptyState(
                         icon = R.drawable.ic_bili_search,

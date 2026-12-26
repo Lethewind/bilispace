@@ -319,12 +319,12 @@ class V20CinemaVisualTest : VisualWindowTest() {
             tap(icon("更多功能").boundsInRoot.center)
             val density = view.resources.displayMetrics.density
             val common = listOf("发弹幕", "弹幕 · 开", "弹幕设置", if (dense) "字幕 · 开" else "字幕",
-                "点赞", "三连", "投币", "收藏", "稍后再看", "上一章", "下一章") +
+                "记一句", "点赞", "三连", "投币", "收藏", "稍后再看", "摊开看", "上一章", "下一章") +
                 (if (shortcuts) listOf("后退 10 秒", "前进 10 秒") else emptyList()) +
                 (if (width == 720) listOf("静音") else emptyList())
             val tools = listOf("连播", "适应", "A-B", "镜像") +
                 (if (BuildConfig.FLAVOR == "compat3d") emptyList() else listOf("3D · 2D")) +
-                listOf("影院调暗", "跳过片头", "跳过片尾", "跳过恰饭",
+                listOf("影院调暗", "躺平听播", "跳过片头", "跳过片尾", "跳过恰饭",
                 "定时", "统计", "扫码接力", "手势指南") + (if (shortcuts) listOf("全屏影院") else emptyList()) +
                 (if (BuildConfig.FLAVOR == "compat3d") emptyList() else listOf("独立窗口"))
             fun header() = listOf(text("常用"), text("画面与工具"), icon("关闭更多功能")).map { it.boundsInRoot }

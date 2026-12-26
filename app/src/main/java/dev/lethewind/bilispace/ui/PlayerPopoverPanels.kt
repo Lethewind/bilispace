@@ -44,7 +44,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Switch
 import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
@@ -308,7 +307,7 @@ internal fun DanmakuSettingsPanel(
                 Text(if (settings.enabled) "已开启" else "已关闭", style = BiliType.meta(), color = palette.tertiaryInk)
                 Spacer(Modifier.width(12.dp))
                 SpatialTooltipBox(if (settings.enabled) "关闭弹幕" else "开启弹幕") {
-                    Switch(checked = settings.enabled, onCheckedChange = { on -> onChange { it.copy(enabled = on) } })
+                    BiliSwitch(checked = settings.enabled, onCheckedChange = { on -> onChange { it.copy(enabled = on) } })
                 }
             }
             if (wide) {

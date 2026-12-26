@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -63,6 +64,13 @@ object SpatialTooltipDefaults {
 enum class SpatialTooltipPlacement { Above, Below }
 
 /**
+ * Suppresses gaze tooltip popups inside an occluded or unplaced subtree (e.g. browse window hidden
+ * behind an embedded player or covered by a login modal), preventing floating Popup windows from
+ * staying stranded over the active layer when hover-exit events are no longer dispatched.
+ */
+internal val LocalSpatialTooltipsSuppressed = compositionLocalOf { false }
+
+/**
  * Wraps any gaze target and shows [label] above it after [delayMillis] of continuous hover.
  * The wrapper adopts the size of [content]; the bubble is placed outside it and does not affect layout.
  */
@@ -75,13 +83,15 @@ fun SpatialTooltipBox(
     placement: SpatialTooltipPlacement = SpatialTooltipPlacement.Above,
     interactionSource: MutableInteractionSource? = null,
     highlightRadius: Dp = BiliTokens.PillRadius,
+    highlightEnabled: Boolean = enabled,
     content: @Composable () -> Unit,
 ) {
+    val suppressedByHost = LocalSpatialTooltipsSuppressed.current
     val source = interactionSource ?: remember { MutableInteractionSource() }
     val hovered by source.collectIsHoveredAsState()
     var suppressed by remember { mutableStateOf(false) }
     var armed by remember { mutableStateOf(false) }
-    val wanted = hovered && enabled && label.isNotBlank() && !suppressed
+    val wanted = hovered && enabled && !suppressedByHost && label.isNotBlank() && !suppressed
 
     LaunchedEffect(wanted, delayMillis) {
         if (wanted) {
@@ -99,11 +109,11 @@ fun SpatialTooltipBox(
         animationSpec = tween(if (armed) SpatialTooltipDefaults.FadeInMillis else SpatialTooltipDefaults.FadeOutMillis),
         label = "spatial-tooltip",
     )
-    val showBubble = armed || progress > 0.01f
+    val showBubble = !suppressedByHost && !suppressed && (armed || progress > 0.01f)
     val palette = LocalBiliPalette.current
     val shape = RoundedCornerShape(highlightRadius)
     // Flat windows already get a rim that follows the target's own shape. Never outline it twice.
-    val highlight = if (enabled && hovered && palette.isLight && usesSystemHover()) {
+    val highlight = if (highlightEnabled && !suppressedByHost && hovered && palette.isLight && usesSystemHover()) {
         Modifier.shadow(5.dp, shape, clip = false)
             .background(Color.White, shape)
             .border(1.5.dp, palette.hoverRing, shape)
@@ -215,7 +225,12 @@ fun SpatialTooltipIconButton(
     contentColor: Color? = null,
     placement: SpatialTooltipPlacement = SpatialTooltipPlacement.Above,
 ) {
-    SpatialTooltipBox(label = label, modifier = modifier, placement = placement) {
+    SpatialTooltipBox(
+        label = label,
+        modifier = modifier,
+        placement = placement,
+        highlightEnabled = enabled,
+    ) {
         BiliIconButton(
             icon = icon,
             contentDescription = label,

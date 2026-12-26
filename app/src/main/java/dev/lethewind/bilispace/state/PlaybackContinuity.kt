@@ -82,12 +82,12 @@ internal class PlaybackContinuity(
         return 0L
     }
 
-    fun loaded(startMs: Long, isRetry: Boolean = false) {
+    fun loaded(startMs: Long, isRetry: Boolean = false, showStartBanner: Boolean = true) {
         // A retry at the current playhead bypasses startPosition and its intro reset.
         if (isRetry) startedWithIntroSkipSec = null
         // Opening a part may resolve metadata before playback starts. Only restart explicitly writes zero.
         onProgress(startMs.takeIf { it > 0 }, snapshot()?.durationMs ?: 0L, true)
-        if (startMs > 0) showBanner(startMs, startedWithIntroSkipSec)
+        if (startMs > 0 && showStartBanner) showBanner(startMs, startedWithIntroSkipSec)
         snapshot()?.let(::onPlayback)
     }
 

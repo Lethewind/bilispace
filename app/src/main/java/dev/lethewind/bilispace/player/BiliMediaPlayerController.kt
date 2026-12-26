@@ -159,14 +159,20 @@ class BiliMediaPlayerController internal constructor(
                     publish()
                 }
             }
-            is ErrorRecoveryAction.SwitchSource -> retryWith(action.nextIndex)
-            is ErrorRecoveryAction.RefreshExpiredStream ->
+            is ErrorRecoveryAction.SwitchSource -> {
+                diagnostic("playback source switch")
+                retryWith(action.nextIndex)
+            }
+            is ErrorRecoveryAction.RefreshExpiredStream -> {
+                diagnostic("stream refresh")
                 refreshExpiredStream(action.request, sourceGen, loadGen, error)
+            }
             ErrorRecoveryAction.RestartRenderers -> {
                 diagnostic("HEVC decoder retry")
                 restartRenderers(player.currentPosition, player.playWhenReady)
             }
             is ErrorRecoveryAction.Fail -> {
+                diagnostic("playback failed")
                 recovery.setPlaybackError(action.message)
                 publish()
             }
@@ -226,10 +232,18 @@ class BiliMediaPlayerController internal constructor(
         val sample = statsCollector.collect(player, recovery.currentSource, recovery.errorMessage)
         when (val decision = recovery.evaluateStall(sample, player, SystemClock.elapsedRealtime(), tick, avcFallbacks)) {
             StallDecision.None -> mutablePlayback.value = sample
-            is StallDecision.ReportStallError -> mutablePlayback.value = sample.copy(error = decision.message)
+            is StallDecision.ReportStallError -> {
+                diagnostic("playback stall exhausted")
+                mutablePlayback.value = sample.copy(error = decision.message)
+            }
             is StallDecision.SwitchSource -> {
                 diagnostic("playback stall positionMs=${sample.positionMs} aheadMs=${sample.bufferedMs - sample.positionMs} " +
                     "codec=${decision.codec} attempt=${decision.attempt} rebuild=false")
+                prepare(sample.positionMs, true)
+            }
+            is StallDecision.Reprepare -> {
+                diagnostic("playback low-buffer stall positionMs=${sample.positionMs} aheadMs=${sample.bufferedMs - sample.positionMs} " +
+                    "codec=${decision.codec} attempt=${decision.attempt} reprepare=true")
                 prepare(sample.positionMs, true)
             }
             is StallDecision.RestartRenderers -> {
@@ -313,6 +327,16 @@ class BiliMediaPlayerController internal constructor(
         if (released || !recovery.isLoadCurrent(id)) throw CancellationException("Playback load expired")
     }
 
+    private suspend fun awaitWarmReady(
+        next: ExoPlayer, old: ExoPlayer, id: Long, timeoutMs: Long,
+    ): Boolean = withTimeoutOrNull(timeoutMs) {
+        while (player === old && next.playerError == null && next.playbackState == Player.STATE_BUFFERING) {
+            delay(16)
+            ensureLoading(id)
+        }
+        player === old && next.playerError == null && next.playbackState == Player.STATE_READY
+    } ?: false
+
     private suspend fun warmSwitch(
         source: DashStreamSelector.Source, id: Long, onError: (PlaybackException) -> Unit,
     ): Boolean {
@@ -325,26 +349,34 @@ class BiliMediaPlayerController internal constructor(
         val old = player
         var restorePlay: Boolean? = null
         try {
-            val ahead = if (old.isPlaying) (600 * old.playbackParameters.speed).toLong() else 0L
-            val target = (old.currentPosition + ahead).coerceAtMost(old.duration.takeIf { it > 0 } ?: Long.MAX_VALUE)
+            val initialSpeed = old.playbackParameters.speed.takeIf { it.isFinite() && it > 0f } ?: 1f
+            val ahead = if (old.isPlaying) (WARM_SWITCH_AHEAD_MS * initialSpeed).toLong() else 0L
+            val durationCap = old.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+            val target = (old.currentPosition + ahead).coerceAtMost(durationCap)
             next.playbackParameters = old.playbackParameters
             next.setMediaSource(sourceBuilder.createMediaSource(source), target)
             next.prepare()
-            val ready = withTimeoutOrNull(8_000) {
-                while (player === old && next.playerError == null && next.playbackState == Player.STATE_BUFFERING) {
-                    delay(16)
-                    ensureLoading(id)
-                }
-                next.playbackState == Player.STATE_READY
-            } ?: false
+            val ready = awaitWarmReady(next, old, id, WARM_SWITCH_PREPARE_TIMEOUT_MS)
             ensureLoading(id)
             // A codec flush failure can replace and release old while next buffers.
             if (player !== old) return false
             next.playerError?.let { onError(it); return false }
             if (!ready) return false
-            // Bound the handoff wait even if the user seeks backwards during preparation.
-            withTimeoutOrNull(800) {
-                while (player === old && old.isPlaying && old.currentPosition + 16 < target) {
+            // Compute catchup wall-clock timeout from remaining media distance / speed so slow
+            // playback speeds (e.g. 0.5x) do not time out prematurely before catching up.
+            val catchupSpeed = old.playbackParameters.speed.takeIf { it.isFinite() && it > 0f } ?: 1f
+            val remainingAheadMs = (target - old.currentPosition).coerceIn(0L, ahead + 500L)
+            val expectedCatchupWallMs = (maxOf(ahead, remainingAheadMs) / catchupSpeed).toLong()
+            val catchupTimeoutMs = (expectedCatchupWallMs + WARM_SWITCH_CATCHUP_MARGIN_MS)
+                .coerceIn(WARM_SWITCH_MIN_CATCHUP_MS, WARM_SWITCH_MAX_CATCHUP_MS)
+            withTimeoutOrNull(catchupTimeoutMs) {
+                while (player === old &&
+                    next.playerError == null &&
+                    next.playbackState == Player.STATE_READY &&
+                    old.isPlaying &&
+                    old.currentPosition + 16 < target &&
+                    target - old.currentPosition <= ahead + 500L
+                ) {
                     delay(16)
                     ensureLoading(id)
                 }
@@ -352,12 +384,62 @@ class BiliMediaPlayerController internal constructor(
             ensureLoading(id)
             if (player !== old) return false
             next.playerError?.let { onError(it); return false }
-            val play = old.playWhenReady
+            if (next.playbackState != Player.STATE_READY) return false
             val livePosition = old.currentPosition
             val handoffTarget = if (abs(target - livePosition) > 40) {
+                val seekStartMs = SystemClock.elapsedRealtime()
                 next.seekTo(livePosition)
-                livePosition
+                val seekReady = awaitWarmReady(next, old, id, WARM_SWITCH_SEEK_READY_TIMEOUT_MS)
+                ensureLoading(id)
+                if (player !== old) return false
+                next.playerError?.let { onError(it); return false }
+                if (!seekReady) return false
+
+                val oldNow = old.currentPosition
+                val nextNow = next.currentPosition
+                val seekElapsedMs = (SystemClock.elapsedRealtime() - seekStartMs).coerceAtLeast(0L)
+                val currentSpeed = old.playbackParameters.speed.takeIf { it.isFinite() && it > 0f } ?: 1f
+                if (isAbnormalPositionJump(livePosition, oldNow, seekElapsedMs, old.isPlaying, currentSpeed)) {
+                    return false
+                }
+
+                val driftMs = oldNow - nextNow
+                if (abs(driftMs) > WARM_SWITCH_HANDOFF_DRIFT_TOLERANCE_MS) {
+                    val calibrationLeadMs = if (old.isPlaying) {
+                        (WARM_SWITCH_CALIBRATION_LEAD_MS * currentSpeed).toLong()
+                            .coerceIn(0L, WARM_SWITCH_MAX_CALIBRATION_LEAD_MS)
+                    } else 0L
+                    val calibrationDurationCap = old.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
+                    val calibrationTarget = (oldNow + calibrationLeadMs).coerceAtMost(calibrationDurationCap)
+                    val calibrationStartMs = SystemClock.elapsedRealtime()
+                    next.seekTo(calibrationTarget)
+                    val calibratedReady = awaitWarmReady(next, old, id, WARM_SWITCH_SEEK_READY_TIMEOUT_MS)
+                    ensureLoading(id)
+                    if (player !== old) return false
+                    next.playerError?.let { onError(it); return false }
+                    if (!calibratedReady) return false
+
+                    val oldAfter = old.currentPosition
+                    val nextAfter = next.currentPosition
+                    val calibrationElapsedMs = (SystemClock.elapsedRealtime() - calibrationStartMs).coerceAtLeast(0L)
+                    val afterSpeed = old.playbackParameters.speed.takeIf { it.isFinite() && it > 0f } ?: 1f
+                    if (isAbnormalPositionJump(oldNow, oldAfter, calibrationElapsedMs, old.isPlaying, afterSpeed)) {
+                        return false
+                    }
+                    val forwardToleranceMs = maxOf(WARM_SWITCH_HANDOFF_DRIFT_TOLERANCE_MS, calibrationLeadMs)
+                    if (oldAfter - nextAfter > WARM_SWITCH_HANDOFF_DRIFT_TOLERANCE_MS ||
+                        nextAfter - oldAfter > forwardToleranceMs
+                    ) {
+                        return false
+                    }
+                    nextAfter.coerceAtLeast(0L)
+                } else {
+                    nextNow.coerceAtLeast(0L)
+                }
             } else target
+            // Never swap surface or release old unless candidate is genuinely READY at handoff time.
+            if (player !== old || next.playerError != null || next.playbackState != Player.STATE_READY) return false
+            val play = old.playWhenReady
             next.playbackParameters = old.playbackParameters
             // Commit ownership only after all fallible binding steps. On failure,
             // release next before rebinding the old TextureView or Stage surface.
@@ -372,7 +454,10 @@ class BiliMediaPlayerController internal constructor(
             val nextListener = attachListener(next)
             player = next
             recovery.awaitFirstProgress(handoffTarget)
-            nextListener.onVideoSizeChanged(next.videoSize)
+            val nextSize = next.videoSize
+            if (nextSize.width > 0 && nextSize.height > 0) {
+                nextListener.onVideoSizeChanged(nextSize)
+            }
             return true
         } catch (e: CancellationException) {
             throw e
@@ -522,5 +607,41 @@ class BiliMediaPlayerController internal constructor(
         } finally {
             player.releaseSafely()
         }
+    }
+
+    private fun isAbnormalPositionJump(
+        beforeMs: Long,
+        afterMs: Long,
+        elapsedWallMs: Long,
+        playing: Boolean,
+        speed: Float,
+    ): Boolean {
+        if (afterMs < beforeMs - WARM_SWITCH_BACKWARD_SEEK_TOLERANCE_MS) return true
+        val forwardDeltaMs = afterMs - beforeMs
+        if (forwardDeltaMs <= WARM_SWITCH_LARGE_JUMP_THRESHOLD_MS) return false
+        val maxNormalForwardMs = if (playing) {
+            maxOf(
+                WARM_SWITCH_LARGE_JUMP_THRESHOLD_MS,
+                (elapsedWallMs * speed).toLong() + WARM_SWITCH_NORMAL_ADVANCE_SLACK_MS,
+            )
+        } else {
+            WARM_SWITCH_LARGE_JUMP_THRESHOLD_MS
+        }
+        return forwardDeltaMs > maxNormalForwardMs
+    }
+
+    private companion object {
+        const val WARM_SWITCH_AHEAD_MS = 1_500L
+        const val WARM_SWITCH_PREPARE_TIMEOUT_MS = 8_000L
+        const val WARM_SWITCH_MIN_CATCHUP_MS = 800L
+        const val WARM_SWITCH_MAX_CATCHUP_MS = 4_000L
+        const val WARM_SWITCH_CATCHUP_MARGIN_MS = 400L
+        const val WARM_SWITCH_SEEK_READY_TIMEOUT_MS = 4_000L
+        const val WARM_SWITCH_BACKWARD_SEEK_TOLERANCE_MS = 200L
+        const val WARM_SWITCH_LARGE_JUMP_THRESHOLD_MS = 2_500L
+        const val WARM_SWITCH_NORMAL_ADVANCE_SLACK_MS = 500L
+        const val WARM_SWITCH_HANDOFF_DRIFT_TOLERANCE_MS = 400L
+        const val WARM_SWITCH_CALIBRATION_LEAD_MS = 300L
+        const val WARM_SWITCH_MAX_CALIBRATION_LEAD_MS = 600L
     }
 }

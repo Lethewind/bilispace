@@ -17,14 +17,8 @@ class LaunchActivity : SpatialLaunchActivity() {
         controller.backLayers.attach(this)
     }
 
-    override fun onStart() {
-        super.onStart()
-        controller.onStart()
-    }
-
     override fun onStop() {
         keys.clear()
-        controller.onStop()
         super.onStop()
     }
 

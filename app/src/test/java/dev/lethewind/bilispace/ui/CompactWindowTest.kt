@@ -8,8 +8,10 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.text.TextLayoutResult
 import dev.lethewind.bilispace.model.BiliSpaceActions
+import dev.lethewind.bilispace.model.FavoriteFolder
 import dev.lethewind.bilispace.model.LibrarySubTab
 import dev.lethewind.bilispace.model.MainNavTab
+import dev.lethewind.bilispace.model.SubtitleCue
 import dev.lethewind.bilispace.model.UserProfile
 import dev.lethewind.bilispace.model.VideoCard
 import org.junit.Assert.assertEquals
@@ -25,6 +27,8 @@ private const val SHORT = "zh-rCN-w698dp-h393dp-land-220dpi"
 private const val NARROW = "zh-rCN-w600dp-h500dp-land-hdpi"
 private const val SPLIT = "zh-rCN-w960dp-h540dp-land-hdpi"
 private const val DESK = "zh-rCN-w1080dp-h680dp-land-hdpi"
+private const val SPLIT_1180 = "zh-rCN-w1180dp-h720dp-land-mdpi"
+private const val DEFAULT_1320 = "zh-rCN-w1320dp-h800dp-land-mdpi"
 // The floor set by windowConstraints in BiliSpaceApp.
 private const val SPATIAL_MIN = "zh-rCN-w720dp-h480dp-land-hdpi"
 
@@ -220,4 +224,107 @@ class CompactWindowTest : VisualWindowTest() {
     @Test @Config(qualifiers = SPATIAL_MIN) fun skeletonMatchesAtSpatialMinimum() = skeletonMatchesLoadedTiles()
     @Test @Config(qualifiers = DESK) fun skeletonMatchesInDeskWindow() = skeletonMatchesLoadedTiles()
     @Test @Config(qualifiers = SPLIT) fun skeletonMatchesInSplitWindow() = skeletonMatchesLoadedTiles()
+
+    private fun assertSplitControlBarHasNoOverflow() {
+        data.player = data.player.copy(
+            isOpen = true,
+            isPlaying = false,
+            inMainWindow = true,
+            companionOpen = true,
+        )
+        window({
+            MainBrowseWindow(
+                data.browse.copy(player = data.player),
+                browseActions,
+                v2 = data.extra,
+                v2Callbacks = data.callbacks,
+                embeddedVideoSurface = {},
+            )
+        }) {
+            val moreBtn = button(icon("更多功能"))
+            assertWhole(moreBtn, "更多功能")
+            assertTrue(
+                "更多功能 width must be >= 48dp, actual=${moreBtn.boundsInRoot.width.dp()}dp",
+                moreBtn.boundsInRoot.width.dp() >= 48f,
+            )
+            assertTrue(
+                "更多功能 height must be >= 48dp, actual=${moreBtn.boundsInRoot.height.dp()}dp",
+                moreBtn.boundsInRoot.height.dp() >= 48f,
+            )
+            assertWhole(button(icon("返回列表")), "返回列表")
+            // Verify every button in the same control row stays non-overlapping and within window bounds.
+            val rowY = moreBtn.boundsInRoot.center.y
+            val rowButtons = nodes.filter {
+                it.config.contains(SemanticsActions.OnClick) && it.boundsInRoot.let { b ->
+                    !b.isEmpty && rowY in b.top..b.bottom && b.right <= moreBtn.boundsInRoot.right + 2f
+                }
+            }.map { it.boundsInRoot }.distinct().sortedBy { it.left }
+            assertTrue(rowButtons.isNotEmpty())
+            assertTrue(rowButtons.zipWithNext().all { (a, b) -> a.right <= b.left + 1f })
+        }
+    }
+
+    @Test @Config(qualifiers = DESK) fun splitPlayerControlBarDoesNotSqueezeMoreAt1080dp() =
+        assertSplitControlBarHasNoOverflow()
+
+    @Test @Config(qualifiers = SPLIT_1180) fun splitPlayerControlBarDoesNotSqueezeMoreAt1180dp() =
+        assertSplitControlBarHasNoOverflow()
+
+    @Test @Config(qualifiers = DEFAULT_1320) fun splitPlayerControlBarDoesNotSqueezeMoreAt1320dp() =
+        assertSplitControlBarHasNoOverflow()
+
+    @Test @Config(qualifiers = SPATIAL_MIN) fun ambientAudioAndVinylShelfSurviveSpatialMinimum720x480() {
+        // 1. Ambient audio stage at 720x480 with details closed AND details open (narrow icon top bar).
+        data.player = data.player.copy(
+            isOpen = true,
+            isPlaying = false,
+            inMainWindow = true,
+            audioOnlyMode = true,
+            companionOpen = false,
+            subtitleCues = listOf(SubtitleCue(0L, 10_000L, "最小窗口护眼字幕")),
+        )
+        window({
+            MainBrowseWindow(
+                data.browse.copy(player = data.player),
+                browseActions,
+                v2 = data.extra,
+                v2Callbacks = data.callbacks,
+                embeddedVideoSurface = {},
+            )
+        }) {
+            assertWhole(button(icon("返回列表")), "Ambient back (full 720)")
+            assertWhole(button(icon("恢复看画面")), "Ambient restore (full 720)")
+
+            // Open details drawer -> ambient canvas narrows to 440dp -> compact icon top bar prevents squeezing.
+            data.player = data.player.copy(companionOpen = true)
+            settle()
+            for (desc in listOf("返回列表", "打开画面墙", "展开字幕与笔记", "恢复看画面")) {
+                val btn = button(icon(desc))
+                assertWhole(btn, "Ambient compact $desc")
+                assertTrue(
+                    "Ambient compact $desc width >= 48dp, got ${btn.boundsInRoot.width.dp()}dp",
+                    btn.boundsInRoot.width.dp() >= 48f,
+                )
+            }
+        }
+
+        // 2. Vinyl Record Shelf in Favorites at 720x480.
+        data.browse = data.browse.copy(
+            user = user,
+            activeTab = MainNavTab.LIBRARY,
+            librarySubTab = LibrarySubTab.FAVORITES,
+            favFolders = listOf(FavoriteFolder(101L, "默认收藏夹", 2)),
+            selectedFavFolderId = 101L,
+            favItems = data.cards.take(3),
+            player = data.player.copy(isOpen = false, audioOnlyMode = false),
+        )
+        window({
+            MainBrowseWindow(data.browse, browseActions, v2 = data.extra, v2Callbacks = data.callbacks)
+        }) {
+            tap("黑胶架")
+            settle(200)
+            assertWhole(button(text("直接观看")), "Vinyl watch button at 720x480")
+            assertWhole(button(text("躺平听播")), "Vinyl ambient button at 720x480")
+        }
+    }
 }

@@ -118,11 +118,19 @@ internal fun CommentsTab(state: PlayerUiState, actions: BiliSpaceActions, compac
                 }
             }
         }
+        // A half typed hot comment outlives a visit to a reply thread. Replies start empty.
+        val mainDraft = remember(state.detail?.bvid) { MessageDraft() }
         key(state.detail?.bvid, root?.rpid) {
-            val draft = remember { MessageDraft() }
+            val draft = if (root == null) mainDraft else remember { MessageDraft() }
             DraftDelivery(draft, state.commentsSent)
             MessageInput(if (root == null) "发一条友善的评论…" else "回复 @${root.authorName}…", state.commentSending,
                 draft, state.commentsSent) {
+                if (root != null) {
+                    // Sending is only possible once the hot comment's request has ended. Settle it, then
+                    // cancel any pending delivery expectation so this reply cannot erase a rejected hot comment.
+                    mainDraft.onDelivered(state.commentsSent)
+                    mainDraft.cancelPending()
+                }
                 actions.postComment(it, root?.rpid)
             }
         }

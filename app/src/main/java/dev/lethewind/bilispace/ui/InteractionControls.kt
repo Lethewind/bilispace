@@ -53,9 +53,16 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.focus.FocusDirection
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusTarget
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -69,6 +76,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -138,6 +146,11 @@ internal class MessageDraft {
     fun submit(sentCount: Int): String? = text.trim().ifEmpty { null }?.also {
         submitted = it
         sentBefore = sentCount
+    }
+
+    /** Clears any pending delivery expectation without erasing the user's draft text. */
+    fun cancelPending() {
+        submitted = null
     }
 
     /** True once per accepted message. */
@@ -303,7 +316,9 @@ internal fun FavoritePicker(state: PlayerUiState, actions: BiliSpaceActions) {
         contentAlignment = Alignment.Center,
     ) {
         Column(
-            Modifier.width(488.dp).biliThemedGlass(palette.floatingGlass, BiliTokens.WindowRadius)
+            Modifier.widthIn(max = 488.dp).fillMaxWidth()
+                .modalFocusAndEscape(onDismiss = actions::dismissFavoritePicker)
+                .biliThemedGlass(palette.floatingGlass, BiliTokens.WindowRadius)
                 .pointerInput(Unit) { detectTapGestures {} }.padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(18.dp),
         ) {
@@ -459,39 +474,161 @@ private fun ColumnScope.ModalBody(
     )
 }
 
+/**
+ * Window-level modal host so dialogs triggered from child panes (Settings, LocalHistory) can cover
+ * the navigation rail and top bar instead of leaving them clickable behind a partial scrim.
+ */
+@Stable
+internal class WindowOverlayHost {
+    internal var active by mutableStateOf<Pair<String, @Composable () -> Unit>?>(null)
+        private set
+
+    fun show(key: String, content: @Composable () -> Unit) {
+        active = key to content
+    }
+
+    fun clear(key: String) {
+        if (active?.first == key) active = null
+    }
+}
+
+internal val LocalWindowOverlayHost = staticCompositionLocalOf<WindowOverlayHost?> { null }
+
+/**
+ * Renders [content] in the enclosing [WindowOverlayHost] when present, or inline when a pane is
+ * mounted standalone (e.g. unit tests or previews).
+ */
+@Composable
+internal fun WindowOverlayPortal(key: String, content: @Composable () -> Unit) {
+    val host = LocalWindowOverlayHost.current
+    if (host == null) {
+        content()
+        return
+    }
+    val contentState = remember { mutableStateOf(content) }
+    contentState.value = content
+    DisposableEffect(host, key) {
+        host.show(key) { contentState.value() }
+        onDispose { host.clear(key) }
+    }
+}
+
+private val ModalKeyboardDirections = setOf(
+    FocusDirection.Left, FocusDirection.Right, FocusDirection.Up, FocusDirection.Down,
+    FocusDirection.Next, FocusDirection.Previous,
+)
+
+/**
+ * Acquires focus when a modal opens (even after [rememberOverlayBackHandler] cleared focus), traps
+ * keyboard traversal inside the modal, closes on Escape release, forwards nested Back presses to
+ * [LocalOnBackPressedDispatcherOwner] before Compose's FocusDirection.Exit can swallow them, and
+ * optionally scrolls [scroll] on D-pad Up/Down and Page Up/Down.
+ */
+@Composable
+internal fun Modifier.modalFocusAndEscape(
+    onDismiss: () -> Unit,
+    scroll: ScrollState? = null,
+    stepDp: Dp = 180.dp,
+    pageDp: Dp = 360.dp,
+    requester: FocusRequester = remember { FocusRequester() },
+): Modifier {
+    val backOwner = LocalOnBackPressedDispatcherOwner.current
+    val latestDismiss by rememberUpdatedState(onDismiss)
+    val latestScroll by rememberUpdatedState(scroll)
+    val scope = rememberCoroutineScope()
+    val density = LocalDensity.current
+    val stepPx = remember(density, stepDp) { with(density) { stepDp.toPx() } }
+    val pagePx = remember(density, pageDp) { with(density) { pageDp.toPx() } }
+    var hasFocus by remember { mutableStateOf(false) }
+    var escapeDown by remember { mutableStateOf(false) }
+    var backDown by remember { mutableStateOf(false) }
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+
+    LaunchedEffect(windowFocused) {
+        if (!windowFocused) {
+            escapeDown = false
+            backDown = false
+            return@LaunchedEffect
+        }
+        if (!hasFocus) runCatching { requester.requestFocus() }
+    }
+
+    return onPreviewKeyEvent { event ->
+        val native = event.nativeKeyEvent
+        when (native.keyCode) {
+            KeyEvent.KEYCODE_ESCAPE -> {
+                if (native.action == KeyEvent.ACTION_DOWN) {
+                    if (native.repeatCount == 0) escapeDown = true
+                } else if (native.action == KeyEvent.ACTION_UP) {
+                    val shouldDismiss = escapeDown && !native.isCanceled
+                    escapeDown = false
+                    if (shouldDismiss) latestDismiss()
+                }
+                true
+            }
+            KeyEvent.KEYCODE_BACK -> {
+                // Compose maps KEYCODE_BACK on a nested focusTarget to FocusDirection.Exit and
+                // consumes it to move focus up to an enclosing focusTarget (e.g. PlayerKeyShortcuts).
+                // Dispatch through the host back stack directly so system Back always closes the modal.
+                if (native.action == KeyEvent.ACTION_DOWN) {
+                    if (native.repeatCount == 0) backDown = true
+                } else if (native.action == KeyEvent.ACTION_UP) {
+                    val shouldDispatch = backDown && !native.isCanceled
+                    backDown = false
+                    if (shouldDispatch) {
+                        val dispatcher = backOwner?.onBackPressedDispatcher
+                        if (dispatcher != null && dispatcher.hasEnabledCallbacks()) {
+                            dispatcher.onBackPressed()
+                        } else {
+                            latestDismiss()
+                        }
+                    }
+                }
+                true
+            }
+            KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_UP,
+            KeyEvent.KEYCODE_PAGE_DOWN, KeyEvent.KEYCODE_PAGE_UP -> {
+                if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                val targetScroll = latestScroll ?: return@onPreviewKeyEvent false
+                val delta = when (native.keyCode) {
+                    KeyEvent.KEYCODE_DPAD_DOWN -> if (targetScroll.canScrollForward) stepPx else 0f
+                    KeyEvent.KEYCODE_DPAD_UP -> if (targetScroll.canScrollBackward) -stepPx else 0f
+                    KeyEvent.KEYCODE_PAGE_DOWN -> if (targetScroll.canScrollForward) pagePx else 0f
+                    KeyEvent.KEYCODE_PAGE_UP -> if (targetScroll.canScrollBackward) -pagePx else 0f
+                    else -> 0f
+                }
+                if (delta == 0f) false else {
+                    scope.launch { targetScroll.animateScrollBy(delta) }
+                    true
+                }
+            }
+            else -> false
+        }
+    }.focusRequester(requester).onFocusChanged {
+        hasFocus = it.hasFocus
+    }.focusProperties {
+        onExit = { if (requestedFocusDirection in ModalKeyboardDirections) cancelFocusChange() }
+    }.focusTarget()
+}
+
 @Composable
 internal fun GestureGuideModal(onDismiss: () -> Unit) {
     val palette = LocalBiliPalette.current
     val scroll = rememberScrollState()
-    val scope = rememberCoroutineScope()
-    val density = LocalDensity.current
-    val stepPx = remember(density) { with(density) { 180.dp.toPx() } }
-    val pagePx = remember(density) { with(density) { 360.dp.toPx() } }
-    Box(
+    BoxWithConstraints(
         Modifier.fillMaxSize().background(Color.Black.copy(alpha = .48f))
             .pointerInput(onDismiss) { detectTapGestures { onDismiss() } }
             .padding(24.dp),
         contentAlignment = Alignment.Center,
     ) {
+        val singleColumn = maxWidth < 680.dp
+        val cardPadding = if (singleColumn) 18.dp else 26.dp
         Column(
             Modifier.widthIn(max = 900.dp).fillMaxWidth()
+                .modalFocusAndEscape(onDismiss = onDismiss, scroll = scroll)
                 .biliThemedGlass(palette.floatingGlass, BiliTokens.WindowRadius, elevation = 18.dp)
                 .pointerInput(Unit) { detectTapGestures {} }
-                .onPreviewKeyEvent { event ->
-                    if (event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-                    val delta = when (event.nativeKeyEvent.keyCode) {
-                        KeyEvent.KEYCODE_DPAD_DOWN -> if (scroll.canScrollForward) stepPx else 0f
-                        KeyEvent.KEYCODE_DPAD_UP -> if (scroll.canScrollBackward) -stepPx else 0f
-                        KeyEvent.KEYCODE_PAGE_DOWN -> if (scroll.canScrollForward) pagePx else 0f
-                        KeyEvent.KEYCODE_PAGE_UP -> if (scroll.canScrollBackward) -pagePx else 0f
-                        else -> 0f
-                    }
-                    if (delta == 0f) false else {
-                        scope.launch { scroll.animateScrollBy(delta) }
-                        true
-                    }
-                }
-                .padding(26.dp),
+                .padding(cardPadding),
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -501,35 +638,42 @@ internal fun GestureGuideModal(onDismiss: () -> Unit) {
                 SpatialTooltipIconButton("关闭指南", R.drawable.ic_bili_close, onDismiss, cue = BiliCue.Close)
             }
             ModalBody(scroll = scroll) {
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    GuideCard(Modifier.weight(1f), R.drawable.ic_bili_pause, "画布双击", "左区后退 10 秒，右区快进 10 秒。\n双击中区播放或暂停。")
-                    GuideCard(Modifier.weight(1f), R.drawable.ic_bili_speed, "画布长按", "按住临时加速至 2.0x，松手即恢复原速。\n当前已达 2.0x 时，加速至 3.0x。")
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    GuideCard(Modifier.weight(1f), R.drawable.ic_bili_forward, "横向拖动", "拖动精准定位，查看雪碧图帧预览。\n上滑松手，回到原进度。")
-                    GuideCard(Modifier.weight(1f), R.drawable.ic_bili_tune, "纵向拖动", "左侧调节画面亮度，右侧调节系统音量。\n上滑提高，下滑降低。")
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    GuideCard(Modifier.weight(1f), R.drawable.ic_bili_like, "长按点赞", "按住点赞按钮，一键三连。\n同时点赞、投币并收藏。")
-                    GuideCard(Modifier.weight(1f), R.drawable.ic_bili_cinema, "影院双手捏合", "双手捏合，无级缩放弧形巨幕。\n在影院切换极夜、星河或现实氛围。")
-                }
-                Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                    GuideCard(Modifier.weight(1f), R.drawable.ic_bili_qr, "手机扫码接力", "点底栏「更多」里的扫码接力，手机扫码续播。\n关闭携带进度即可分享整集。")
-                    GuideCard(Modifier.weight(1f), R.drawable.ic_bili_ab_loop, "A-B 区间复读", "在「更多」里点 A-B 标记起点，再点设 B 循环。\n再次点击即可关闭复读。")
+                val guideItems = listOf(
+                    Triple(R.drawable.ic_bili_pause, "画布双击", "左区后退 10 秒，右区快进 10 秒。\n双击中区播放或暂停。"),
+                    Triple(R.drawable.ic_bili_speed, "画布长按", "按住临时加速至 2.0x，松手即恢复原速。\n当前已达 2.0x 时，加速至 3.0x。"),
+                    Triple(R.drawable.ic_bili_forward, "横向拖动", "拖动精准定位，查看雪碧图帧预览。\n上滑松手，回到原进度。"),
+                    Triple(R.drawable.ic_bili_tune, "纵向拖动", "左侧调节画面亮度，右侧调节系统音量。\n上滑提高，下滑降低。"),
+                    Triple(R.drawable.ic_bili_like, "长按点赞", "按住点赞按钮，一键三连。\n同时点赞、投币并收藏。"),
+                    Triple(R.drawable.ic_bili_cinema, "影院双手捏合", "双手捏合，无级缩放弧形巨幕。\n在影院切换极夜、星河或现实氛围。"),
+                    Triple(R.drawable.ic_bili_qr, "手机扫码接力", "点底栏「更多」里的扫码接力，手机扫码续播。\n关闭携带进度即可分享整集。"),
+                    Triple(R.drawable.ic_bili_ab_loop, "A-B 区间复读", "在「更多」里点 A-B 标记起点，再点设 B 循环。\n再次点击即可关闭复读。"),
+                )
+                if (singleColumn) {
+                    guideItems.forEach { (icon, title, hint) ->
+                        GuideCard(Modifier.fillMaxWidth(), icon, title, hint)
+                    }
+                } else {
+                    guideItems.chunked(2).forEach { pair ->
+                        Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            pair.forEach { (icon, title, hint) ->
+                                GuideCard(Modifier.weight(1f), icon, title, hint)
+                            }
+                        }
+                    }
                 }
                 GuideCard(
                     Modifier.fillMaxWidth(), R.drawable.ic_bili_3d, "双版本说明",
                     "空间版享独立 3D 影院。3D 兼容版可在 PICO 6.4 底部菜单开启实时转 3D。",
                     highlight = true,
                 )
-                ShortcutGuide()
+                ShortcutGuide(singleColumn = singleColumn)
             }
         }
     }
 }
 
 @Composable
-private fun ShortcutGuide() {
+private fun ShortcutGuide(singleColumn: Boolean = false) {
     val palette = LocalBiliPalette.current
     Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
         Column(Modifier.padding(start = 4.dp, top = 6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -541,10 +685,14 @@ private fun ShortcutGuide() {
             )
             Text("在视频播放窗中使用", style = BiliType.meta(), color = palette.secondaryInk)
         }
-        playerShortcutHints.chunked(2).forEach { pair ->
-            Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                pair.forEach { ShortcutCard(it, Modifier.weight(1f).fillMaxHeight()) }
-                if (pair.size == 1) Spacer(Modifier.weight(1f))
+        if (singleColumn) {
+            playerShortcutHints.forEach { ShortcutCard(it, Modifier.fillMaxWidth()) }
+        } else {
+            playerShortcutHints.chunked(2).forEach { pair ->
+                Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    pair.forEach { ShortcutCard(it, Modifier.weight(1f).fillMaxHeight()) }
+                    if (pair.size == 1) Spacer(Modifier.weight(1f))
+                }
             }
         }
         Text(PlayerShortcutNote, style = BiliType.meta(), color = palette.secondaryInk,
@@ -630,7 +778,8 @@ internal fun ShareVideoModal(
 ) {
     val palette = LocalBiliPalette.current
     val context = LocalContext.current
-    var includeTime by remember { mutableStateOf(snapshotPositionMs >= 1_000L) }
+    val scroll = rememberScrollState()
+    var includeTime by remember(bvid, page, snapshotPositionMs) { mutableStateOf(snapshotPositionMs >= 1_000L) }
     val url = buildBiliShareUrl(bvid, page, totalPages, includeTime, snapshotPositionMs)
     var copied by remember(url) { mutableStateOf(false) }
     Box(
@@ -640,6 +789,7 @@ internal fun ShareVideoModal(
     ) {
         Column(
             Modifier.widthIn(max = 520.dp).fillMaxWidth()
+                .modalFocusAndEscape(onDismiss = onDismiss, scroll = scroll)
                 .biliThemedGlass(palette.floatingGlass, BiliTokens.WindowRadius, elevation = 18.dp)
                 .pointerInput(Unit) { detectTapGestures {} }
                 .padding(24.dp),
@@ -655,7 +805,7 @@ internal fun ShareVideoModal(
                 }
                 SpatialTooltipIconButton("关闭分享", R.drawable.ic_bili_close, onDismiss, cue = BiliCue.Close)
             }
-            ModalBody {
+            ModalBody(scroll = scroll) {
                 // Never leave the old QR scannable while the timestamp choice is changing.
                 key(url) { ShareQrCode(url) }
                 Text(if (totalPages > 1) "$bvid  ·  P$page" else bvid, style = BiliType.mono(), color = palette.secondaryInk)

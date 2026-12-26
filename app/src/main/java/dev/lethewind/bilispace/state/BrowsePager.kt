@@ -33,7 +33,14 @@ internal class BrowsePager(
 ) {
     val libraryActions = LibraryActions(scope, api, state, notify)
     private val jobs = mutableMapOf<MainNavTab, Job>()
-    private data class Feed(val tab: MainNavTab, val library: LibrarySubTab?, val folderId: Long? = null)
+    private data class Feed(
+        val tab: MainNavTab,
+        val library: LibrarySubTab?,
+        val folderId: Long? = null,
+        val category: VideoCategory? = null,
+        val searchOrder: SearchOrder? = null,
+        val searchDuration: SearchDuration? = null,
+    )
     private val folderItems = mutableMapOf<Long, List<VideoCard>>()
     private var allDynamics = emptyList<VideoCard>()
     private val pages = mutableMapOf<Feed, Int>()
@@ -242,7 +249,14 @@ internal class BrowsePager(
         if (skipGuestTab(current)) return
         val tab = current.activeTab
         val library = current.librarySubTab.takeIf { tab == MainNavTab.LIBRARY }
-        var feed = Feed(tab, library, current.selectedFavoriteFolderId.takeIf { library == LibrarySubTab.FAVORITES })
+        var feed = Feed(
+            tab = tab,
+            library = library,
+            folderId = current.selectedFavoriteFolderId.takeIf { library == LibrarySubTab.FAVORITES },
+            category = current.selectedCategory.takeIf { tab == MainNavTab.POPULAR },
+            searchOrder = current.searchOrder.takeIf { tab == MainNavTab.SEARCH },
+            searchDuration = current.searchDuration.takeIf { tab == MainNavTab.SEARCH },
+        )
         // An append must never fall back to replacing page one.
         if (append && (jobs[tab]?.isActive == true || feed in exhausted ||
                 feed !in pages || current.items().isEmpty())) return

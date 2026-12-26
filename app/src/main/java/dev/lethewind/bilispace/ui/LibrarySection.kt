@@ -46,6 +46,7 @@ import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.FavoriteFolder
 import dev.lethewind.bilispace.model.LibrarySubTab
+import dev.lethewind.bilispace.model.LibraryViewMode
 import dev.lethewind.bilispace.model.MainBrowseUiState
 import dev.lethewind.bilispace.model.VideoCard
 
@@ -146,6 +147,8 @@ internal fun LibraryTabs(
     actions: BiliSpaceActions,
     query: String,
     onChange: (String) -> Unit,
+    favViewMode: LibraryViewMode = LibraryViewMode.GRID,
+    onFavViewModeChange: (LibraryViewMode) -> Unit = {},
 ) {
     Column(Modifier.fillMaxWidth().padding(bottom = BiliTokens.GapCozy)) {
         BoxWithConstraints(Modifier.fillMaxWidth()) {
@@ -191,21 +194,38 @@ internal fun LibraryTabs(
                 }
             }
         }
-        if (state.librarySubTab == LibrarySubTab.FAVORITES && state.favoriteFolders.isNotEmpty()) {
+        if (state.librarySubTab == LibrarySubTab.FAVORITES) {
             Spacer(Modifier.height(10.dp))
-            FavFolderRow(
-                folders = state.favoriteFolders,
-                selectedId = state.selectedFavoriteFolderId ?: state.favoriteFolders.first().id,
-                onSelect = actions::selectFavoriteFolder,
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                if (state.favoriteFolders.isNotEmpty()) {
+                    FavFolderRow(
+                        folders = state.favoriteFolders,
+                        selectedId = state.selectedFavoriteFolderId ?: state.favoriteFolders.first().id,
+                        onSelect = actions::selectFavoriteFolder,
+                        modifier = Modifier.weight(1f),
+                    )
+                } else {
+                    Spacer(Modifier.weight(1f))
+                }
+                LibraryViewModeToggle(mode = favViewMode, onChange = onFavViewModeChange)
+            }
         }
     }
 }
 
 @Composable
-private fun FavFolderRow(folders: List<FavoriteFolder>, selectedId: Long, onSelect: (Long) -> Unit) {
+private fun FavFolderRow(
+    folders: List<FavoriteFolder>,
+    selectedId: Long,
+    onSelect: (Long) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     LazyRow(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
         contentPadding = PaddingValues(horizontal = 2.dp),
     ) {

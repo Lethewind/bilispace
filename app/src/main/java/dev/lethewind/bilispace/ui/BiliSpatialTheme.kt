@@ -36,6 +36,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -69,6 +70,8 @@ import com.pico.spatial.ui.design.IconButton
 import com.pico.spatial.ui.design.IconButtonDefaults
 import com.pico.spatial.ui.design.LocalContentColor
 import com.pico.spatial.ui.design.PicoTheme
+import com.pico.spatial.ui.design.Switch
+import com.pico.spatial.ui.design.SwitchDefaults
 import com.pico.spatial.ui.design.Text
 import com.pico.spatial.ui.design.defaultColorScheme
 import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
@@ -161,6 +164,11 @@ data class BiliSpatialPalette(
     /** High-energy curve above the scrubber: the outline of the played part, then the rest. */
     internal val wavePlayed: Color get() = if (isLight) Color(0xFFD63773) else Color(0xFFFFB4CE)
     internal val wavePending: Color get() = if (isLight) Color(0xFF506486) else Color(0xFFDBE9FF)
+    /** Unchecked switch track & border: enhanced contrast on white light-mode cards; dark mode unchanged. */
+    internal val switchUncheckedTrack: Color
+        get() = if (isLight) Color(0xFF838EA0) else picoColorScheme.fillTertiary
+    internal val switchUncheckedBorder: Color
+        get() = if (isLight) Color(0xFF6B7689) else Color.Transparent
 
     // Some callers pass pink explicitly. Only solid buttons need the darker fill for white content.
     internal fun buttonFill(accent: Color): Color =
@@ -878,6 +886,51 @@ fun BiliIconButton(
             tint = glyph,
         )
     }
+}
+
+/**
+ * Theme-aware PICO [Switch]. In Cloud Light, strengthens the unchecked track fill and draws a
+ * crisp 1 dp outline on the 32×20 dp pill track so off-state switches stay legible on white cards,
+ * while leaving Obsidian Dark and checked/brand styling completely unchanged.
+ */
+@Composable
+internal fun BiliSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true,
+) {
+    val palette = LocalBiliPalette.current
+    val colors = if (palette.isLight) {
+        SwitchDefaults.switchColors(uncheckedTrackColor = palette.switchUncheckedTrack)
+    } else {
+        SwitchDefaults.switchColors()
+    }
+    val trackBorder = if (palette.isLight && !checked) {
+        Modifier.drawWithContent {
+            drawContent()
+            val trackW = 32.dp.toPx()
+            val trackH = 20.dp.toPx()
+            val strokePx = 1.dp.toPx()
+            val left = (size.width - trackW) / 2f + strokePx / 2f
+            val top = (size.height - trackH) / 2f + strokePx / 2f
+            val radius = (trackH - strokePx) / 2f
+            drawRoundRect(
+                color = palette.switchUncheckedBorder,
+                topLeft = Offset(left, top),
+                size = Size((trackW - strokePx).coerceAtLeast(0f), (trackH - strokePx).coerceAtLeast(0f)),
+                cornerRadius = CornerRadius(radius, radius),
+                style = Stroke(strokePx),
+            )
+        }
+    } else Modifier
+    Switch(
+        checked = checked,
+        onCheckedChange = onCheckedChange,
+        modifier = modifier.then(trackBorder),
+        enabled = enabled,
+        colors = colors,
+    )
 }
 
 /** Primary / secondary text button on top of PICO `Button`, min 60 dp tall. */

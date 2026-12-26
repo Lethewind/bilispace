@@ -836,4 +836,161 @@ class MediaPlayerHandoffTest {
             media.release()
         }
     }
+
+    @Test fun closePlayerWhileInCinemaStageDetachesPanelsBeforeReleasingMediaAndClosingStage() {
+        val events = mutableListOf<String>()
+        val decoder = Decoder().apply { reportPlaying = true }
+        val trackedPlayer = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, args ->
+            if (method.name == "release") events.add("mediaRelease")
+            method.invoke(decoder.player, *(args ?: emptyArray()))
+        } as ExoPlayer
+        val offline = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
+        lateinit var stageHost: dev.lethewind.bilispace.cinema.CinemaStageHost
+        val controller = BiliSpaceController(
+            context = RuntimeEnvironment.getApplication(),
+            mediaFactory = { _, store, ended -> BiliMediaPlayerController(store, { trackedPlayer }, false, ended) },
+            stageFactory = { _, sc, finished ->
+                dev.lethewind.bilispace.cinema.CinemaStageHost(
+                    scope = sc,
+                    finished = finished,
+                    open = { mixed -> events.add("openStage:$mixed"); true },
+                    close = {
+                        events.add("closeStage")
+                        stageHost.onDisposed()
+                    },
+                ).also { stageHost = it }
+            },
+        ) { BiliApiClient(it, offline) }
+        try {
+            controller.openVideo(VideoCard("BVstage", title = "cinema", coverUrl = "", authorName = ""))
+            assertTrue(controller.state.value.player.isOpen)
+            assertTrue(controller.state.value.player.inMainWindow)
+
+            controller.enterCinemaStage()
+            val session = checkNotNull(dev.lethewind.bilispace.cinema.CinemaStageHost.sceneSession(false))
+            session.retirePanels = {
+                events.add("retirePanels")
+                session.onPanelsDetached()
+            }
+            session.onReady()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(controller.state.value.player.theaterStageActive)
+
+            // Directly click "返回列表" (closePlayer) without exiting full-screen cinema first.
+            controller.closePlayer()
+            shadowOf(Looper.getMainLooper()).idle()
+
+            assertFalse(controller.state.value.player.isOpen)
+            assertFalse(controller.state.value.player.theaterStageActive)
+            assertNull(controller.state.value.player.toastMessage)
+            assertEquals(listOf("openStage:false", "retirePanels", "closeStage", "mediaRelease"), events)
+        } finally {
+            controller.closePlayer()
+        }
+    }
+
+    @Test fun launchActivityStoppingWhileCinemaStageIsForegroundDoesNotPauseOrLockControls() {
+        val decoder = Decoder().apply { reportPlaying = true }
+        val offline = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
+        val controller = BiliSpaceController(
+            context = RuntimeEnvironment.getApplication(),
+            mediaFactory = { _, store, ended -> BiliMediaPlayerController(store, { decoder.player }, false, ended) },
+        ) { BiliApiClient(it, offline) }
+        try {
+            val launchToken = Any()
+            val stageToken = Any()
+            controller.onForegroundTokenStarted(launchToken)
+            controller.openVideo(VideoCard("BVstage", title = "cinema", coverUrl = "", authorName = ""))
+            assertTrue(decoder.play)
+
+            // Entering StageStyle.Full starts the Stage token and stops LaunchActivity.
+            controller.onForegroundTokenStarted(stageToken)
+            controller.onForegroundTokenStopped(launchToken)
+            assertTrue("Playback must continue uninterrupted in 3D Stage", decoder.play)
+            assertEquals(0, decoder.pauses)
+
+            // Controls (play/pause) inside 3D Stage must remain responsive.
+            controller.togglePlayPause()
+            assertFalse(decoder.play)
+            controller.togglePlayPause()
+            assertTrue(decoder.play)
+
+            // Backgrounding the whole app (Stage stops too) pauses and later resumes cleanly.
+            controller.onForegroundTokenStopped(stageToken)
+            assertFalse(decoder.play)
+            controller.onForegroundTokenStarted(stageToken)
+            assertTrue(decoder.play)
+        } finally {
+            controller.closePlayer()
+        }
+    }
+
+    @Test fun openVideoWhileInCinemaStageKeepsStageActiveWithoutExiting() {
+        val events = mutableListOf<String>()
+        val decoders = mutableListOf<Decoder>()
+        val offline = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
+        lateinit var stageHost: dev.lethewind.bilispace.cinema.CinemaStageHost
+        val controller = BiliSpaceController(
+            context = RuntimeEnvironment.getApplication(),
+            mediaFactory = { _, store, ended ->
+                val d = Decoder().apply { reportPlaying = true }.also(decoders::add)
+                BiliMediaPlayerController(store, { d.player }, false, ended)
+            },
+            stageFactory = { _, sc, finished ->
+                dev.lethewind.bilispace.cinema.CinemaStageHost(
+                    scope = sc,
+                    finished = finished,
+                    open = { mixed -> events.add("openStage:$mixed"); true },
+                    close = {
+                        events.add("closeStage")
+                        stageHost.onDisposed()
+                    },
+                ).also { stageHost = it }
+            },
+        ) { BiliApiClient(it, offline) }
+        try {
+            controller.openVideo(VideoCard("BVep1", title = "ep1", coverUrl = "", authorName = ""))
+            controller.enterCinemaStage()
+            val session = checkNotNull(dev.lethewind.bilispace.cinema.CinemaStageHost.sceneSession(false))
+            session.onReady()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(controller.state.value.player.theaterStageActive)
+
+            // Auto-playing next episode keeps the 3D Cinema Stage open and replaces media cleanly.
+            val firstMedia = controller.media
+            controller.openVideo(VideoCard("BVep2", title = "ep2", coverUrl = "", authorName = ""))
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue("Stage must stay active across episode switch", controller.state.value.player.theaterStageActive)
+            assertNotSame(firstMedia, controller.media)
+            assertEquals(1, decoders.first().releases)
+            assertEquals(listOf("openStage:false"), events)
+
+            // Explicit exit closes the Stage cleanly afterwards.
+            controller.exitCinemaStage()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(controller.state.value.player.theaterStageActive)
+            assertEquals(listOf("openStage:false", "closeStage"), events)
+        } finally {
+            controller.closePlayer()
+        }
+    }
+
+    @Test fun warmSwitchWithUnknownCandidateSizeRetainsPreviousVideoSize() = runTest {
+        val old = Decoder().apply { size = VideoSize(1080, 1920) }
+        val next = Decoder().apply { size = VideoSize.UNKNOWN }
+        val players = listOf(old, next).iterator()
+        val media = BiliMediaPlayerController(cookies, { players.next().player }, true) {}
+        try {
+            checkNotNull(old.listener).onVideoSizeChanged(VideoSize(1080, 1920))
+            assertEquals(VideoSize(1080, 1920), media.videoSize.value)
+            media.load(info, 80, switching = true)
+            assertEquals(
+                "Unknown 0x0 candidate size must not clobber portrait aspect ratio during warm switch",
+                VideoSize(1080, 1920),
+                media.videoSize.value,
+            )
+        } finally {
+            media.release()
+        }
+    }
 }

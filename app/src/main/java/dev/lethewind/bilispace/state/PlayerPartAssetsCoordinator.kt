@@ -28,6 +28,9 @@ internal class PlayerPartAssetsCoordinator(
     private var shotJob: Job? = null
     private var danmakuJob: Job? = null
     private var graphJob: Job? = null
+    private var cuesRequested = false
+    private var metadataFailed = false
+    private var subtitleLoadFailed = false
 
     private val settings get() = state.value.settings
     private val current get() = state.value.player
@@ -45,6 +48,9 @@ internal class PlayerPartAssetsCoordinator(
         sponsorJob?.cancel()
         shotJob?.cancel()
         rawDanmaku = emptyList()
+        cuesRequested = false
+        metadataFailed = false
+        subtitleLoadFailed = false
     }
 
     fun resetVideo() {
@@ -55,19 +61,25 @@ internal class PlayerPartAssetsCoordinator(
         shotJob = null
         danmakuJob = null
         graphJob = null
+        cuesRequested = false
+        metadataFailed = false
+        subtitleLoadFailed = false
     }
 
     fun startMetadata(detail: VideoDetail, part: VideoPart) {
+        metadataFailed = false
         // Fetch chapters and history even when subtitles are disabled.
         metadata = windowScope()?.async {
             try {
                 val result = api.fetchPlayerMetadata(detail.bvid, part.cid)
+                metadataFailed = false
                 // Known tracks keep the subtitle switch usable even while subtitles are turned off.
                 player { copy(chapters = result.chapters, subtitleAvailable = result.subtitleUrls.isNotEmpty()) }
                 result
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
+                metadataFailed = true
                 diagnostic("player metadata", e)
                 PlayerMetadata()
             }
@@ -134,27 +146,61 @@ internal class PlayerPartAssetsCoordinator(
         }
     }
 
+    fun requestSubtitleCues() {
+        cuesRequested = true
+        if (timeline.cues.isNotEmpty()) {
+            subtitleLoadFailed = false
+            player { copy(subtitleCues = timeline.cues, subtitleLoadFailed = false) }
+        } else {
+            loadExtras()
+        }
+    }
+
     fun loadExtras() {
         val video = current.detail ?: return
         val cid = video.parts.getOrNull(current.currentPartIndex)?.cid ?: return
         val scope = windowScope()
-        if (!settings.subtitlesEnabled) subtitleJob?.cancel()
-        else if (timeline.cues.isEmpty() && subtitleJob?.isActive != true) {
+        val needSubtitles = settings.subtitlesEnabled || cuesRequested || current.audioOnlyMode ||
+            (current.companionOpen && current.companionTab == CompanionTab.NOTES)
+        if (!needSubtitles) subtitleJob?.cancel()
+        else if ((current.subtitleCues == null || subtitleLoadFailed) && timeline.cues.isEmpty() && subtitleJob?.isActive != true) {
+            subtitleLoadFailed = false
+            player { copy(subtitleLoadFailed = false) }
             subtitleJob = scope?.launch {
                 try {
-                    val tracks = metadata?.await()?.subtitleUrls.orEmpty()
-                    timeline.cues = api.fetchSubtitles(tracks)
-                    diagnostic("subtitles count=${timeline.cues.size}")
+                    val meta = if (metadataFailed || metadata == null) {
+                        api.fetchPlayerMetadata(video.bvid, cid).also { result ->
+                            metadataFailed = false
+                            player {
+                                copy(
+                                    chapters = result.chapters,
+                                    subtitleAvailable = result.subtitleUrls.isNotEmpty(),
+                                )
+                            }
+                        }
+                    } else {
+                        metadata?.await() ?: PlayerMetadata()
+                    }
+                    val tracks = meta.subtitleUrls
+                    val cues = api.fetchSubtitles(tracks)
+                    timeline.cues = cues
+                    subtitleLoadFailed = false
+                    diagnostic("subtitles count=${cues.size}")
                     player {
                         copy(
                             subtitleText = timeline.text(playbackPositionMs.value, subtitlesEnabled),
-                            subtitleAvailable = timeline.cues.isNotEmpty(),
+                            subtitleAvailable = cues.isNotEmpty(),
+                            subtitleCues = cues,
+                            subtitleLoadFailed = false,
                         )
                     }
                 } catch (e: CancellationException) {
                     throw e
                 } catch (e: Exception) {
                     diagnostic("subtitles", e)
+                    subtitleLoadFailed = true
+                    // Distinguish download failure from "genuinely no subtitles" so retry remains possible.
+                    player { copy(subtitleCues = null, subtitleLoadFailed = true) }
                 }
             }
         }

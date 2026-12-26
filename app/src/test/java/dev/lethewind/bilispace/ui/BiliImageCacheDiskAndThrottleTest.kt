@@ -7,6 +7,7 @@ import android.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import com.sun.net.httpserver.HttpServer
 import dev.lethewind.bilispace.api.BiliApiClient
+import dev.lethewind.bilispace.loopbackV4
 import dev.lethewind.bilispace.state.BiliSpaceController
 import dev.lethewind.bilispace.state.trimImageCache
 import dev.lethewind.bilispace.toUiV2Extra
@@ -89,7 +90,7 @@ class BiliImageCacheDiskAndThrottleTest {
         hitCounter: AtomicInteger,
         onBeforeResponse: (() -> Unit)? = null,
     ): String {
-        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        val server = HttpServer.create(InetSocketAddress(loopbackV4, 0), 0)
         server.executor = Executors.newCachedThreadPool()
         server.createContext("/img") { exchange ->
             hitCounter.incrementAndGet()
@@ -103,7 +104,7 @@ class BiliImageCacheDiskAndThrottleTest {
         }
         server.start()
         servers += server
-        return "http://127.0.0.1:${server.address.port}/img"
+        return "http://${server.address.address.hostAddress}:${server.address.port}/img"
     }
 
     @Test

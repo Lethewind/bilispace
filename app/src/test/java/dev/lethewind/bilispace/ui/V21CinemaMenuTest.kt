@@ -82,14 +82,14 @@ class V21CinemaMenuTest : VisualWindowTest() {
         capture("v21_scroll", view.height, view.width) // Placement-only relayouts need a draw.
     }
 
-    private fun common(controls: String) = listOf("发弹幕", "弹幕 · 开", "弹幕设置", "字幕 · 开", "点赞", "三连", "投币",
-        "收藏", "稍后再看", "上一章", "下一章") +
+    private fun common(controls: String) = listOf("发弹幕", "弹幕 · 开", "弹幕设置", "字幕 · 开", "记一句", "点赞", "三连", "投币",
+        "收藏", "稍后再看", "摊开看", "上一章", "下一章") +
         (if (controls == "wide") emptyList() else listOf("后退 10 秒", "前进 10 秒")) +
         (if (controls == "narrow") listOf("静音") else emptyList())
 
     private fun tools(controls: String) = listOf("连播", "适应", "A-B", "镜像") +
         (if (spatial) listOf("3D · 2D") else emptyList()) +
-        listOf("影院调暗", "跳过片头", "跳过片尾", "跳过恰饭", "定时", "统计", "扫码接力", "手势指南") +
+        listOf("影院调暗", "躺平听播", "跳过片头", "跳过片尾", "跳过恰饭", "定时", "统计", "扫码接力", "手势指南") +
         (if (controls == "wide") emptyList() else listOf("全屏影院")) + (if (spatial) listOf("独立窗口") else emptyList())
 
     private fun menuTargets(controls: String, split: Boolean = false, scrolls: Boolean = false) {
@@ -200,6 +200,10 @@ class V21CinemaMenuTest : VisualWindowTest() {
             override fun setAbLoopPoint() { events += "ab" }
             override fun toggleMirror() { events += "mirror" }
             override fun toggleTheaterDimming() { events += "dim" }
+            override fun toggleAudioOnlyMode() { events += "audio" }
+            override fun captureSubtitleNote(remark: String, positionMsOverride: Long?, subtitleOverride: String?) {
+                events += "note"
+            }
             override fun toggleStatsOverlay() { events += "stats" }
             override fun updateSettings(transform: (AppSettings) -> AppSettings) {
                 settings = transform(settings)
@@ -222,7 +226,7 @@ class V21CinemaMenuTest : VisualWindowTest() {
                 if (texts("常用").isEmpty()) tap(icon("更多功能").boundsInRoot.center)
                 tap(page)
             }
-            for ((label, event) in listOf("弹幕 · 开" to "danmaku false", "字幕 · 开" to "subtitle", "点赞" to "like",
+            for ((label, event) in listOf("弹幕 · 开" to "danmaku false", "字幕 · 开" to "subtitle", "记一句" to "note", "点赞" to "like",
                 "三连" to "triple", "投币" to "coin", "收藏" to "favorite", "稍后再看" to "later", "上一章" to "chapter -1",
                 "下一章" to "chapter 1", "后退 10 秒" to "seek -10000", "前进 10 秒" to "seek 10000", "静音" to "mute")) {
                 open("常用")
@@ -231,7 +235,7 @@ class V21CinemaMenuTest : VisualWindowTest() {
                 events.clear()
             }
             for ((label, event) in listOf("连播" to "loop", "适应" to "aspect", "A-B" to "ab", "镜像" to "mirror",
-                "影院调暗" to "dim", "跳过片头" to "settings", "跳过片尾" to "settings", "跳过恰饭" to "sponsor",
+                "影院调暗" to "dim", "躺平听播" to "audio", "跳过片头" to "settings", "跳过片尾" to "settings", "跳过恰饭" to "sponsor",
                 "统计" to "stats", "全屏影院" to "stage") + (if (spatial) listOf("独立窗口" to "settings") else emptyList())) {
                 open("画面与工具")
                 tap(label)

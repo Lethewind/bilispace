@@ -39,6 +39,8 @@ class PlayerKeyShortcutsTest {
         KEYCODE_LEFT_BRACKET to PlayerShortcut.SlowDown,
         KEYCODE_RIGHT_BRACKET to PlayerShortcut.SpeedUp,
         KEYCODE_C to PlayerShortcut.ToggleDetails,
+        KEYCODE_G to PlayerShortcut.Storyboard,
+        KEYCODE_A to PlayerShortcut.ToggleAudioOnly,
     )
     private val confirm = listOf(KEYCODE_ENTER, KEYCODE_NUMPAD_ENTER, KEYCODE_DPAD_CENTER)
 

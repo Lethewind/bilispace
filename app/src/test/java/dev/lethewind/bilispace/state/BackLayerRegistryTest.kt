@@ -1,6 +1,8 @@
 package dev.lethewind.bilispace.state
 
 import android.app.Application
+import android.window.OnBackInvokedCallback
+import android.window.OnBackInvokedDispatcher
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.OnBackPressedDispatcherOwner
@@ -236,5 +238,128 @@ class BackLayerRegistryTest : PlaybackControllerFixture() {
             assertEquals(1, host.exits)
         }
         host.lifecycle.currentState = Lifecycle.State.DESTROYED
+    }
+
+    @Test fun backExitsCinemaStageBeforeClosingCompanionOrPlayer() {
+        val events = mutableListOf<String>()
+        val backing = kotlinx.coroutines.flow.MutableStateFlow(
+            dev.lethewind.bilispace.model.MainBrowseUiState(
+                player = dev.lethewind.bilispace.model.PlayerUiState(
+                    isOpen = true,
+                    companionOpen = true,
+                    theaterStageActive = true,
+                ),
+            ),
+        )
+        val actions = object : dev.lethewind.bilispace.model.BiliSpaceActions {
+            override fun exitCinemaStage() {
+                events += "exitCinemaStage"
+                backing.value = backing.value.copy(player = backing.value.player.copy(theaterStageActive = false))
+            }
+            override fun toggleCompanion(tab: dev.lethewind.bilispace.model.CompanionTab?) {
+                events += "toggleCompanion"
+                backing.value = backing.value.copy(player = backing.value.player.copy(companionOpen = false))
+            }
+            override fun closePlayer() {
+                events += "closePlayer"
+                backing.value = backing.value.copy(player = backing.value.player.copy(isOpen = false))
+            }
+            override fun selectMainTab(tab: dev.lethewind.bilispace.model.MainNavTab) = Unit
+            override fun refreshCurrentTab() = Unit
+            override fun loadMoreCurrentTab() = Unit
+            override fun updateSearchQuery(query: String) = Unit
+            override fun submitSearch(query: String) = Unit
+            override fun selectLibrarySubTab(tab: dev.lethewind.bilispace.model.LibrarySubTab) = Unit
+            override fun selectFavFolder(folderId: Long) = Unit
+            override fun openQrLogin() = Unit
+            override fun dismissQrLogin() = Unit
+            override fun refreshQrCode() = Unit
+            override fun logout() = Unit
+            override fun openVideo(card: dev.lethewind.bilispace.model.VideoCard) = Unit
+            override fun selectPart(index: Int) = Unit
+            override fun selectQuality(qn: Int) = Unit
+            override fun setPlaybackSpeed(speed: Float) = Unit
+            override fun togglePlayPause() = Unit
+            override fun seekTo(positionMs: Long) = Unit
+            override fun seekRelative(deltaMs: Long) = Unit
+            override fun toggleTheaterDimming() = Unit
+            override fun updateDanmakuSettings(transform: (dev.lethewind.bilispace.model.DanmakuSettings) -> dev.lethewind.bilispace.model.DanmakuSettings) = Unit
+            override fun toggleLike() = Unit
+            override fun giveCoin() = Unit
+            override fun addToWatchLater() = Unit
+            override fun dismissToast(sequence: Long?) = Unit
+            override fun dismissErrorBanner() = Unit
+        }
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate)
+        val registry = BackLayerRegistry(scope, backing, actions)
+        val host = Host().also {
+            registry.attach(it)
+            it.lifecycle.currentState = Lifecycle.State.RESUMED
+        }
+        try {
+            host.back()
+            assertEquals(listOf("exitCinemaStage"), events)
+            assertTrue("Exiting 3D cinema must keep the player open", backing.value.player.isOpen)
+            assertTrue("Exiting 3D cinema must leave companion state intact", backing.value.player.companionOpen)
+
+            host.back()
+            assertEquals(listOf("exitCinemaStage", "toggleCompanion"), events)
+
+            host.back()
+            assertEquals(listOf("exitCinemaStage", "toggleCompanion", "closePlayer"), events)
+        } finally {
+            host.lifecycle.currentState = Lifecycle.State.DESTROYED
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
+    }
+
+    @Test fun scopedAttachRefCountsAndOnBackInvokedDispatcherForwardsToSharedBackStack() {
+        createController()
+        val host = Host().also { it.lifecycle.currentState = Lifecycle.State.RESUMED }
+        val unbindA = controller.backLayers.attachScoped(host)
+        val unbindB = controller.backLayers.attachScoped(host)
+
+        val registered = mutableListOf<OnBackInvokedCallback>()
+        val fakeInvoked = object : OnBackInvokedDispatcher {
+            override fun registerOnBackInvokedCallback(priority: Int, callback: OnBackInvokedCallback) {
+                registered += callback
+            }
+            override fun unregisterOnBackInvokedCallback(callback: OnBackInvokedCallback) {
+                registered.remove(callback)
+            }
+        }
+        val scope = kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.Main.immediate)
+        val detachInvoked = bindOnBackInvokedDispatcher(fakeInvoked, controller.backLayers, scope)
+        try {
+            // Initially no back layer enabled -> not registered.
+            assertTrue(registered.isEmpty())
+
+            // Opening settings enables back layers -> registers OnBackInvokedCallback.
+            controller.openSettings()
+            assertEquals(1, registered.size)
+
+            // Unbinding first ref keeps host attached while second ref lives.
+            unbindA()
+            assertTrue(host.onBackPressedDispatcher.hasEnabledCallbacks())
+
+            // Invoking OnBackInvokedCallback forwards into shared BackLayerRegistry and closes settings.
+            registered.single().onBackInvoked()
+            assertFalse(controller.state.value.settingsOpen)
+            assertTrue("Callback unregisters when stack becomes empty", registered.isEmpty())
+
+            // Re-enable and verify unbinding last ref cleanly detaches from host Activity.
+            controller.openSettings()
+            assertEquals(1, registered.size)
+            unbindB()
+            assertFalse("Host bridge removed when last scoped binding exits", host.onBackPressedDispatcher.hasEnabledCallbacks())
+            detachInvoked()
+            assertTrue("OnBackInvokedCallback unregistered cleanly on exit", registered.isEmpty())
+        } finally {
+            detachInvoked()
+            unbindA()
+            unbindB()
+            host.lifecycle.currentState = Lifecycle.State.DESTROYED
+            scope.coroutineContext[kotlinx.coroutines.Job]?.cancel()
+        }
     }
 }

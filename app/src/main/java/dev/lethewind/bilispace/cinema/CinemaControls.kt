@@ -1,11 +1,15 @@
 package dev.lethewind.bilispace.cinema
 
+import android.view.KeyEvent
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -13,14 +17,22 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusTarget
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.pico.spatial.ui.design.Text
@@ -28,6 +40,7 @@ import dev.lethewind.bilispace.model.*
 import dev.lethewind.bilispace.state.LocalPlaybackPositionMs
 import dev.lethewind.bilispace.ui.*
 import kotlinx.coroutines.delay
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 // The panel floats 2.8 m away instead of 1.75 m. The larger steps of the shared type ladder
@@ -103,14 +116,22 @@ internal fun CinemaDanmaku(
     modifier: Modifier = Modifier,
     width: Dp = CinemaDanmakuDefaultWidth,
     height: Dp = CinemaDanmakuDefaultHeight,
+    active: Boolean = true,
 ) {
     Box(modifier.width(width).height(height)) {
-        if (p.danmakuSettings.enabled && p.danmakuList.isNotEmpty()) {
+        if (active && p.danmakuSettings.enabled && p.danmakuList.isNotEmpty()) {
             // The overlay follows the live clock by itself. The snapshot only serves hosts without one.
             DanmakuOverlay(p.danmakuList, p.positionMs, p.isPlaying && !p.isBuffering,
                 p.playbackSpeed, p.cinemaDanmaku(), Modifier.fillMaxSize())
         }
     }
+}
+
+@Stable
+private class CinemaBackFocusState {
+    val requester = FocusRequester()
+    var hasFocus by mutableStateOf(false)
+    var pressedKeyCode: Int? = null
 }
 
 @Composable
@@ -121,48 +142,175 @@ internal fun CinemaControls(
     wake: MutableIntState,
     scaleGesture: CinemaScaleGesture = remember { CinemaScaleGesture() },
     canAdjust: Boolean = true,
+    onRecenter: (() -> Unit)? = null,
 ) {
     val palette = LocalBiliPalette.current
     var visible by remember { mutableStateOf(true) }
+    var qualityOpen by remember(p.detail?.bvid, p.currentPartIndex) { mutableStateOf(false) }
+    var pressing by remember { mutableStateOf(false) }
+    val barSource = remember { MutableInteractionSource() }
+    val barHovered by barSource.collectIsHoveredAsState()
     // The dragged fraction belongs to one video. Moving on to the next one drops it, along with the gesture.
     val scrub = remember(p.detail?.bvid, p.currentPartIndex) { mutableStateOf<Float?>(null) }
     val scrubbing by remember(scrub) { derivedStateOf { scrub.value != null } }
     val adjusting = scaleGesture.adjusting
     val saved = scaleGesture.savedPercent
+    val backFocus = remember { CinemaBackFocusState() }
+    val windowFocused = LocalWindowInfo.current.isWindowFocused
+    val backOwner = LocalOnBackPressedDispatcherOwner.current
     fun interact(action: () -> Unit) {
         if (!scaleGesture.canTap()) return
         wake.intValue++
         action()
     }
+    val dispatchBack by rememberUpdatedState {
+        val dispatcher = backOwner?.onBackPressedDispatcher
+        if (dispatcher != null && dispatcher.hasEnabledCallbacks()) {
+            dispatcher.onBackPressed()
+        } else {
+            when {
+                qualityOpen -> {
+                    qualityOpen = false
+                    wake.intValue++
+                }
+                adjusting -> {
+                    scaleGesture.setAdjustmentMode(false)
+                    wake.intValue++
+                }
+                else -> controller.exitCinemaStage()
+            }
+        }
+    }
 
+    BackHandler(enabled = qualityOpen || adjusting) {
+        when {
+            qualityOpen -> qualityOpen = false
+            adjusting -> scaleGesture.setAdjustmentMode(false)
+        }
+        wake.intValue++
+    }
+
+    // Keep focus on the root key listener even after transport buttons auto-hide or while pinned.
+    LaunchedEffect(backFocus, windowFocused, visible) {
+        if (!windowFocused) {
+            backFocus.pressedKeyCode = null
+            return@LaunchedEffect
+        }
+        snapshotFlow { backFocus.hasFocus }.collect { held ->
+            if (!held) runCatching { backFocus.requester.requestFocus() }
+        }
+    }
+
+    LaunchedEffect(p.canSeek, p.durationMs) {
+        if (!p.canSeek || p.durationMs <= 0L) scrub.value = null
+    }
     LaunchedEffect(saved) {
         if (saved != null) {
             delay(1_200)
             scaleGesture.clearHint()
         }
     }
-    LaunchedEffect(wake.intValue, pinned, p.playbackActive, adjusting, scrubbing) {
+    LaunchedEffect(wake.intValue, pinned, p.playbackActive, adjusting, scrubbing, qualityOpen, barHovered, pressing) {
         visible = true
-        if (!pinned && p.playbackActive && !adjusting && !scrubbing) {
+        if (!pinned && p.playbackActive && !adjusting && !scrubbing && !qualityOpen && !barHovered && !pressing) {
             delay(4_000)
             visible = false
         }
     }
 
-    // Keep the subtitle baseline fixed even when the transport controls fold away.
-    Column(Modifier.width(1280.dp).height(348.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    // Keep the subtitle baseline and a focusable back-key host mounted even when controls fold away.
+    Column(
+        Modifier
+            .width(1280.dp)
+            .height(348.dp)
+            .onPreviewKeyEvent { event ->
+                val native = event.nativeKeyEvent
+                val code = native.keyCode
+                if (code != KeyEvent.KEYCODE_BACK && code != KeyEvent.KEYCODE_BUTTON_B) return@onPreviewKeyEvent false
+                when (native.action) {
+                    KeyEvent.ACTION_DOWN -> {
+                        if (native.repeatCount == 0) backFocus.pressedKeyCode = code
+                        true
+                    }
+                    KeyEvent.ACTION_UP -> {
+                        val owned = backFocus.pressedKeyCode == code
+                        backFocus.pressedKeyCode = null
+                        if (owned && !native.isCanceled) dispatchBack()
+                        true
+                    }
+                    else -> true
+                }
+            }
+            .focusRequester(backFocus.requester)
+            .onFocusChanged { backFocus.hasFocus = it.hasFocus }
+            .focusTarget(),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
         Box(Modifier.height(100.dp), contentAlignment = Alignment.Center) {
             val cue = p.error ?: p.subtitleText.takeIf { p.subtitlesEnabled }.orEmpty()
-            if (cue.isNotBlank()) Text(cue, color = Color.White, style = BiliType.hero(), maxLines = 2,
-                // Subtitles sit on the film, so they stay white on black in both themes.
-                modifier = Modifier.background(palette.theaterBackdrop.copy(alpha = 0.7f),
-                    RoundedCornerShape(BiliTokens.ControlRadius)).padding(16.dp, 6.dp))
+            val upNext = p.upNextVideo
+            val countdown = p.upNextCountdownSec
+            when {
+                saved != null || adjusting -> {
+                    val percent = ((scaleGesture.preview ?: p.cinemaScreenScale) * 100).roundToInt()
+                    Text(
+                        if (saved != null) "已保存 · $saved%" else "双手捏合幕布 · $percent%",
+                        style = BiliType.title(),
+                        color = palette.blueInk,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .background(palette.blueSoft, RoundedCornerShape(BiliTokens.PillRadius))
+                            .padding(18.dp, 8.dp),
+                    )
+                }
+                cue.isNotBlank() -> Text(
+                    cue,
+                    color = Color.White,
+                    style = BiliType.hero(),
+                    maxLines = 2,
+                    // Subtitles sit on the film, so they stay white on black in both themes.
+                    modifier = Modifier
+                        .background(palette.theaterBackdrop.copy(alpha = 0.7f), RoundedCornerShape(BiliTokens.ControlRadius))
+                        .padding(16.dp, 6.dp),
+                )
+                upNext != null && countdown != null -> Row(
+                    modifier = Modifier
+                        .background(palette.theaterBackdrop.copy(alpha = 0.82f), RoundedCornerShape(BiliTokens.PillRadius))
+                        .padding(horizontal = 18.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        "$countdown 秒后即将播放：${upNext.title}",
+                        color = Color.White,
+                        style = BiliType.title(),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 760.dp),
+                    )
+                    Key("立即播放", style = KeyStyle.Primary) { interact(controller::playUpNextNow) }
+                    Key("取消") { interact(controller::cancelUpNext) }
+                }
+            }
         }
         if (!visible) {
             Box(Modifier.fillMaxSize().pointerInput(Unit) { detectTapGestures { wake.intValue++ } })
             return@Column
         }
         Column(Modifier.fillMaxWidth()
+            .hoverable(barSource)
+            .pointerInput(Unit) {
+                try {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            pressing = event.changes.any { it.pressed }
+                        }
+                    }
+                } finally {
+                    pressing = false
+                }
+            }
             .biliThemedGlass(palette.floatingGlass, BiliTokens.WindowRadius, clipContent = false)
             .padding(BiliTokens.GapSection, BiliTokens.CardInset),
             verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -170,47 +318,82 @@ internal fun CinemaControls(
             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy),
                 verticalAlignment = Alignment.CenterVertically) {
                 Key("−10 秒") { interact { controller.seekRelative(-10_000) } }
-                Key(if (p.playbackActive) "暂停" else "播放", style = KeyStyle.Primary) { interact(controller::togglePlayPause) }
+                Key(
+                    label = when {
+                        p.error != null -> "重试"
+                        p.playbackActive -> "暂停"
+                        else -> "播放"
+                    },
+                    style = KeyStyle.Primary,
+                ) {
+                    interact {
+                        if (p.error != null) controller.retryPlayback() else controller.togglePlayPause()
+                    }
+                }
                 Key("+10 秒") { interact { controller.seekRelative(10_000) } }
                 Spacer(Modifier.weight(1f))
                 Video3dMode.entries.forEach { mode ->
                     OptionKey(mode.label, mode == p.video3dMode) { interact { controller.setVideo3dMode(mode) } }
                 }
                 Spacer(Modifier.weight(1f))
-                if (saved != null || adjusting) {
-                    val percent = ((scaleGesture.preview ?: p.cinemaScreenScale) * 100).roundToInt()
-                    Text(if (saved != null) "已保存 · $saved%" else "双手捏合幕布 · $percent%",
-                        style = BiliType.title(), color = palette.blueInk, maxLines = 1,
-                        modifier = Modifier.background(palette.blueSoft, RoundedCornerShape(BiliTokens.PillRadius))
-                            .padding(14.dp, 8.dp))
+                OptionKey("弹幕", p.danmakuSettings.enabled) {
+                    interact { controller.updateDanmakuSettings { it.copy(enabled = !it.enabled) } }
+                }
+                OptionKey(formatControlBarQualityLabel(p.qualityLabel(), p.selectedQn, compact = true), qualityOpen) {
+                    interact { qualityOpen = !qualityOpen }
                 }
                 Key("退出影院", style = KeyStyle.Exit, cue = BiliCue.Close) {
+                    qualityOpen = false
                     scaleGesture.setAdjustmentMode(false)
                     controller.exitCinemaStage()
                 }
             }
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy)) {
-                CinemaEnvironment.entries.forEach { env ->
-                    OptionKey(env.label, env == p.cinemaEnvironment) { interact { controller.setCinemaEnvironment(env) } }
-                }
-                Spacer(Modifier.weight(1f))
-                if (canAdjust) {
-                    OptionKey(if (adjusting) "完成调整" else "调整幕布", adjusting) {
-                        scaleGesture.setAdjustmentMode(!adjusting)
-                        wake.intValue++
-                    }
-                }
-                sizes.forEach { (label, scale) ->
-                    OptionKey(label, scale == (scaleGesture.preview ?: p.cinemaScreenScale)) {
-                        interact {
-                            scaleGesture.clearHint()
-                            controller.setCinemaScreenScale(scale)
+            if (qualityOpen) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    p.qualityOptions().take(6).forEach { option ->
+                        val chipLabel = formatControlBarQualityLabel(option.label, option.qn, compact = true)
+                        OptionKey(chipLabel, option.qn == p.selectedQn) {
+                            interact {
+                                qualityOpen = false
+                                controller.selectQuality(option.qn)
+                            }
                         }
                     }
+                    Spacer(Modifier.weight(1f))
+                    Key("返回") { interact { qualityOpen = false } }
                 }
-                Spacer(Modifier.weight(1f))
-                OptionKey("常驻播控", pinned) {
-                    interact { controller.updateSettings { it.copy(alwaysShowPlayerControls = !it.alwaysShowPlayerControls) } }
+            } else {
+                val activeScale = scaleGesture.preview ?: p.cinemaScreenScale
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy)) {
+                    CinemaEnvironment.entries.forEach { env ->
+                        OptionKey(env.label, env == p.cinemaEnvironment) { interact { controller.setCinemaEnvironment(env) } }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    if (canAdjust) {
+                        OptionKey(if (adjusting) "完成调整" else "调整幕布", adjusting) {
+                            scaleGesture.setAdjustmentMode(!adjusting)
+                            wake.intValue++
+                        }
+                    }
+                    sizes.forEach { (label, scale) ->
+                        OptionKey(label, abs(scale - activeScale) < 0.01f) {
+                            interact {
+                                scaleGesture.clearHint()
+                                controller.setCinemaScreenScale(scale)
+                            }
+                        }
+                    }
+                    if (onRecenter != null) {
+                        Key("回中") { interact(onRecenter) }
+                    }
+                    Spacer(Modifier.weight(1f))
+                    OptionKey("常驻播控", pinned) {
+                        interact { controller.updateSettings { it.copy(alwaysShowPlayerControls = !it.alwaysShowPlayerControls) } }
+                    }
                 }
             }
         }
@@ -227,15 +410,17 @@ private fun CinemaProgress(p: PlayerUiState, scrub: MutableState<Float?>, onSeek
     val live = p.cinemaPosition()
     val feedback = rememberBiliFeedback()
     val duration by rememberUpdatedState(p.durationMs)
+    val seekableDuration by rememberUpdatedState(if (p.canSeek) p.durationMs else 0L)
     val buffered by rememberUpdatedState(p.bufferedMs)
     val seek by rememberUpdatedState(onSeek)
     val source = remember { MutableInteractionSource() }
     val lift = rememberHoverLift(source)
     fun played() = scrub.value ?: if (duration > 0) (live.value.toFloat() / duration).coerceIn(0f, 1f) else 0f
     fun seekToFraction(fraction: Float) {
-        if (duration <= 0) return
+        val targetDuration = seekableDuration
+        if (targetDuration <= 0) return
         feedback(BiliCue.Click)
-        seek((fraction.toDouble() * duration).toLong())
+        seek((fraction.toDouble() * targetDuration).toLong())
     }
     val seconds = remember(live, scrub) {
         derivedStateOf { (scrub.value?.let { (it.toDouble() * duration).toLong() } ?: live.value) / 1000L }
@@ -250,8 +435,8 @@ private fun CinemaProgress(p: PlayerUiState, scrub: MutableState<Float?>, onSeek
                 .semantics {
                     contentDescription = "播放进度条"
                     progressBarRangeInfo = ProgressBarRangeInfo(played(), 0f..1f)
-                    if (p.durationMs > 0) setProgress { fraction ->
-                        if (!fraction.isFinite() || duration <= 0) return@setProgress false
+                    if (p.canSeek && p.durationMs > 0) setProgress { fraction ->
+                        if (!fraction.isFinite() || seekableDuration <= 0) return@setProgress false
                         seekToFraction(fraction.coerceIn(0f, 1f))
                         true
                     }
@@ -262,7 +447,7 @@ private fun CinemaProgress(p: PlayerUiState, scrub: MutableState<Float?>, onSeek
                 }
                 .pointerInput(scrub) {
                     fun move(x: Float) {
-                        if (duration > 0) scrub.value = trackFraction(x, size.width, TrackInset.toPx())
+                        if (seekableDuration > 0) scrub.value = trackFraction(x, size.width, TrackInset.toPx())
                     }
                     detectHorizontalDragGestures(
                         onDragStart = { move(it.x) },
@@ -319,8 +504,10 @@ private fun ScrubBubble(scrub: State<Float?>, seconds: State<Long>) {
                 val inset = TrackInset.toPx()
                 val thumb = inset + (constraints.maxWidth - 2 * inset) * (scrub.value ?: 0f)
                 val bottom = constraints.maxHeight / 2f - 18.dp.toPx()
+                val clampedX = (thumb - bubble.width / 2f).roundToInt()
+                    .coerceIn(0, (constraints.maxWidth - bubble.width).coerceAtLeast(0))
                 layout(constraints.maxWidth, constraints.maxHeight) {
-                    bubble.place((thumb - bubble.width / 2f).roundToInt(), (bottom - bubble.height).roundToInt())
+                    bubble.place(clampedX, (bottom - bubble.height).roundToInt())
                 }
             }
             .background(palette.tooltipFill, RoundedCornerShape(BiliTokens.PillRadius))

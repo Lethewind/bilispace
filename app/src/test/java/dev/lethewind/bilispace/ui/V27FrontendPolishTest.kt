@@ -358,7 +358,7 @@ class V27FrontendPolishTest : VisualWindowTest() {
         fun codes(match: (Int) -> Boolean) = handled.keys.filter(match).toSet()
         fun bound(vararg first: String) = playerShortcutHints.filter { it.keys.first() in first }.flatMap { it.bindings.keys }.toSet()
         assertEquals("Only these need nothing selected", bound("Enter"), codes { playerShortcut(it, false) == null })
-        assertEquals("These give way to controls", bound("空格", "←", "Enter", "[", "M", "D", "C"), codes { playerShortcut(it, true) == null })
+        assertEquals("These give way to controls", bound("空格", "←", "Enter", "[", "M", "D", "C", "G", "A"), codes { playerShortcut(it, true) == null })
     }
 
     private fun guide() {

@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -20,8 +21,10 @@ import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -62,9 +65,10 @@ fun LocalHistorySection(
         if (keyword.isEmpty()) history else history.filter { it.matches(keyword) }
     }
     val focus = LocalFocusManager.current
+    val browseBackSuppressed = LocalBrowseBackSuppressed.current
     // Register first so the confirmation also wins before the next frame.
     if (LocalOnBackPressedDispatcherOwner.current != null) {
-        BackHandler(enabled = !confirming && query.isNotEmpty()) {
+        BackHandler(enabled = !browseBackSuppressed && !confirming && query.isNotEmpty()) {
             query = ""
             focus.clearFocus()
         }
@@ -103,6 +107,10 @@ fun LocalHistorySection(
         }
         restoreBvid = null
     }
+
+    // Only actionable notices resume after the dialog.
+    val showNotice = !confirming && (onRestoreEntry != null || pausedRemainingMs == null)
+    val noticeEntry = pendingUndoStack.lastOrNull()?.takeIf { showNotice }
 
     BoxWithConstraints(modifier.fillMaxSize()) {
         val compact = maxHeight < 500.dp
@@ -145,6 +153,7 @@ fun LocalHistorySection(
                     columns = GridCells.Adaptive(440.dp),
                     state = gridState,
                     modifier = Modifier.weight(1f).fillMaxWidth(),
+                    contentPadding = PaddingValues(bottom = if (noticeEntry != null) 88.dp else 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(if (compact) BiliTokens.GapCozy else 18.dp),
                     verticalArrangement = Arrangement.spacedBy(if (compact) BiliTokens.GapCozy else 18.dp),
                 ) {
@@ -167,9 +176,7 @@ fun LocalHistorySection(
                 }
             }
         }
-        // Only actionable notices resume after the dialog.
-        val showNotice = !confirming && (onRestoreEntry != null || pausedRemainingMs == null)
-        pendingUndoStack.lastOrNull()?.takeIf { showNotice }?.let { entry ->
+        noticeEntry?.let { entry ->
             Row(
                 Modifier.align(Alignment.BottomCenter).padding(bottom = 8.dp)
                     .widthIn(max = 520.dp).fillMaxWidth()
@@ -205,17 +212,19 @@ fun LocalHistorySection(
             }
         }
         if (confirming) {
-            ClearLocalHistoryDialog(
-                count = history.size,
-                onDismiss = { confirming = false },
-                onConfirm = {
-                    pendingUndoStack = emptyList()
-                    undoOverflowed = false
-                    restoreBvid = null
-                    confirming = false
-                    actions.clearLocalHistory()
-                },
-            )
+            WindowOverlayPortal("clear-local-history") {
+                ClearLocalHistoryDialog(
+                    count = history.size,
+                    onDismiss = { confirming = false },
+                    onConfirm = {
+                        pendingUndoStack = emptyList()
+                        undoOverflowed = false
+                        restoreBvid = null
+                        confirming = false
+                        actions.clearLocalHistory()
+                    },
+                )
+            }
         }
     }
 }
@@ -317,15 +326,19 @@ private fun LocalHistoryEmpty(filtered: Boolean, onReset: () -> Unit) {
 @Composable
 private fun ClearLocalHistoryDialog(count: Int, onDismiss: () -> Unit, onConfirm: () -> Unit) {
     val palette = LocalBiliPalette.current
+    val scroll = rememberScrollState()
     Box(
         Modifier.fillMaxSize().background(palette.scrim)
-            .pointerInput(Unit) { detectTapGestures { onDismiss() } }.padding(BiliTokens.GapSection),
+            .pointerInput(onDismiss) { detectTapGestures { onDismiss() } }.padding(BiliTokens.GapSection),
         contentAlignment = Alignment.Center,
     ) {
         Column(
             Modifier.widthIn(max = 480.dp).fillMaxWidth()
+                .modalFocusAndEscape(onDismiss = onDismiss, scroll = scroll)
                 .biliThemedGlass(palette.floatingGlass, BiliTokens.WindowRadius, elevation = 18.dp)
-                .pointerInput(Unit) { detectTapGestures {} }.padding(BiliTokens.GapSection),
+                .pointerInput(Unit) { detectTapGestures {} }
+                .verticalScroll(scroll)
+                .padding(BiliTokens.GapSection),
             verticalArrangement = Arrangement.spacedBy(BiliTokens.GapMin),
         ) {
             Text("清空本机历史？", style = BiliType.title(), color = palette.primaryInk)

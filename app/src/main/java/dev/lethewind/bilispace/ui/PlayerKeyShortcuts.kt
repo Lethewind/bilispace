@@ -29,7 +29,7 @@ import dev.lethewind.bilispace.model.PlayerUiState
 // =====================================================================================
 
 internal enum class PlayerShortcut {
-    TogglePlay, Play, Pause, Rewind, Forward, Back, ToggleMute, ToggleDanmaku, SlowDown, SpeedUp, ToggleDetails,
+    TogglePlay, Play, Pause, Rewind, Forward, Back, ToggleMute, ToggleDanmaku, SlowDown, SpeedUp, ToggleDetails, Storyboard, ToggleAudioOnly,
 }
 
 private const val SeekStepMs = 10_000L
@@ -56,6 +56,8 @@ internal fun playerShortcut(keyCode: Int, navigationReserved: Boolean, nothingSe
             KeyEvent.KEYCODE_LEFT_BRACKET -> PlayerShortcut.SlowDown
             KeyEvent.KEYCODE_RIGHT_BRACKET -> PlayerShortcut.SpeedUp
             KeyEvent.KEYCODE_C -> PlayerShortcut.ToggleDetails
+            KeyEvent.KEYCODE_G -> PlayerShortcut.Storyboard
+            KeyEvent.KEYCODE_A -> PlayerShortcut.ToggleAudioOnly
             KeyEvent.KEYCODE_ENTER, KeyEvent.KEYCODE_NUMPAD_ENTER, KeyEvent.KEYCODE_DPAD_CENTER ->
                 PlayerShortcut.TogglePlay.takeIf { nothingSelected }
             else -> null
@@ -89,6 +91,8 @@ internal val playerShortcutHints: List<PlayerShortcutHint> = listOf(
     PlayerShortcutHint(listOf("M"), "静音或取消静音", mapOf(KeyEvent.KEYCODE_M to PlayerShortcut.ToggleMute)),
     PlayerShortcutHint(listOf("D"), "开启或关闭弹幕", mapOf(KeyEvent.KEYCODE_D to PlayerShortcut.ToggleDanmaku)),
     PlayerShortcutHint(listOf("C"), "展开或收起详情栏", mapOf(KeyEvent.KEYCODE_C to PlayerShortcut.ToggleDetails)),
+    PlayerShortcutHint(listOf("G"), "摊开看画面墙，再按收起", mapOf(KeyEvent.KEYCODE_G to PlayerShortcut.Storyboard)),
+    PlayerShortcutHint(listOf("A"), "开启或退出躺平听播", mapOf(KeyEvent.KEYCODE_A to PlayerShortcut.ToggleAudioOnly)),
     PlayerShortcutHint(listOf("手柄 B"), "返回上一层", mapOf(KeyEvent.KEYCODE_BUTTON_B to PlayerShortcut.Back)),
     PlayerShortcutHint(listOf("播放/暂停", "播放", "暂停"), "媒体键，控制播放与暂停", mapOf(
         KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE to PlayerShortcut.TogglePlay,
@@ -114,7 +118,12 @@ internal fun hostShortcut(keyCode: Int, state: MainBrowseUiState): PlayerShortcu
     else -> playerShortcut(keyCode, navigationReserved = true)
 }
 
-private fun BiliSpaceActions.perform(shortcut: PlayerShortcut, player: PlayerUiState, back: () -> Unit) {
+private fun BiliSpaceActions.perform(
+    shortcut: PlayerShortcut,
+    player: PlayerUiState,
+    back: () -> Unit,
+    storyboard: () -> Unit = {},
+) {
     when (shortcut) {
         PlayerShortcut.TogglePlay -> togglePlayPause()
         PlayerShortcut.Play -> if (!player.playbackActive) togglePlayPause()
@@ -128,6 +137,9 @@ private fun BiliSpaceActions.perform(shortcut: PlayerShortcut, player: PlayerUiS
         PlayerShortcut.SlowDown -> adjacentSpeed(player.playbackSpeed, faster = false)?.let(::setPlaybackSpeed)
         PlayerShortcut.SpeedUp -> adjacentSpeed(player.playbackSpeed, faster = true)?.let(::setPlaybackSpeed)
         PlayerShortcut.ToggleDetails -> toggleCompanion(null)
+        // The wall belongs to the player window that has the focus.
+        PlayerShortcut.Storyboard -> storyboard()
+        PlayerShortcut.ToggleAudioOnly -> toggleAudioOnlyMode()
     }
 }
 
@@ -195,6 +207,7 @@ internal fun Modifier.playerKeyShortcuts(
     navigationReserved: () -> Boolean,
     onBack: () -> Unit,
     onHandled: () -> Unit,
+    onStoryboard: () -> Unit = {},
 ): Modifier {
     val enabled = !LocalPlayerCovered.current
     val windowFocused = LocalWindowInfo.current.isWindowFocused
@@ -206,7 +219,7 @@ internal fun Modifier.playerKeyShortcuts(
     }
     val perform by rememberUpdatedState<(PlayerShortcut) -> Unit> { shortcut ->
         onHandled()
-        actions.perform(shortcut, player, onBack)
+        actions.perform(shortcut, player, onBack, onStoryboard)
     }
     return onPreviewKeyEvent { event ->
         val native = event.nativeKeyEvent

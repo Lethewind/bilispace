@@ -183,14 +183,27 @@ object BiliImageCache {
     @Volatile
     private var customCoverDecoder: ((String) -> ImageBitmap?)? = null
 
+    @Volatile
+    private var customSheetDecoder: ((String) -> ImageBitmap?)? = null
+
     internal var coverDecoder: (String) -> ImageBitmap?
         get() = customCoverDecoder ?: { fetchAndDecode(it, expectedToken = generation.get()) }
         set(value) {
             customCoverDecoder = value
         }
 
+    internal var sheetDecoder: ((String) -> ImageBitmap?)?
+        get() = customSheetDecoder
+        set(value) {
+            customSheetDecoder = value
+        }
+
     internal fun resetCoverDecoder() {
         customCoverDecoder = null
+    }
+
+    internal fun resetSheetDecoder() {
+        customSheetDecoder = null
     }
 
     /**
@@ -302,7 +315,8 @@ object BiliImageCache {
         if (url.startsWith("//")) url = "https:$url"
         if (url.startsWith("http://")) url = "https://" + url.removePrefix("http://")
         val isBiliCdn = url.contains("hdslb.com") || url.contains("biliimg.com")
-        if (isBiliCdn && !url.contains('@') && targetWidthPx > 0) {
+        // Never append a resize suffix after query/fragment parameters (e.g. signed auth_key URLs).
+        if (isBiliCdn && !url.contains('@') && !url.contains('?') && !url.contains('#') && targetWidthPx > 0) {
             val w = bucket(targetWidthPx)
             url += if (targetHeightPx > 0) {
                 val h = (targetHeightPx.toLong() * w / targetWidthPx.coerceAtLeast(1)).toInt().coerceAtLeast(1)
@@ -414,7 +428,12 @@ object BiliImageCache {
 
     suspend fun loadSheet(url: String): ImageBitmap? {
         val key = normalizeSheetUrl(url)
-        return loadRemote(key, sheet = true, maxEdge = SHEET_MAX_EDGE_PX, config = Bitmap.Config.RGB_565)
+        val custom = customSheetDecoder
+        return if (custom != null) {
+            loadDecoded(key, sheet = true) { custom(key) }
+        } else {
+            loadRemote(key, sheet = true, maxEdge = SHEET_MAX_EDGE_PX, config = Bitmap.Config.RGB_565)
+        }
     }
 
     /**

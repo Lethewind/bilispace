@@ -57,7 +57,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Switch
 import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.R
@@ -194,7 +193,11 @@ fun SettingsView(
         } else {
             SettingsColumn(singleList) { appearance(); playback(); account() }
         }
-        if (showGuide) GestureGuideModal { showGuide = false }
+        if (showGuide) {
+            WindowOverlayPortal("gesture-guide") {
+                GestureGuideModal { showGuide = false }
+            }
+        }
     }
 }
 
@@ -562,6 +565,7 @@ private fun AccountStorageGroup(
                 }
                 Spacer(Modifier.width(14.dp))
                 SettingLabel(title = "尚未登录", description = "推荐网页登录：短信验证码即可，全程不用摘头显", modifier = Modifier.weight(1f))
+                Spacer(Modifier.width(BiliTokens.GapCozy))
                 BiliTextButton(text = "登录", icon = R.drawable.ic_bili_qr, onClick = onLogin)
             }
         }
@@ -577,6 +581,7 @@ private fun AccountStorageGroup(
                 description = "当前占用 ${formatBytes(cacheBytes)} · 封面与头像会按需重新加载",
                 modifier = Modifier.weight(1f),
             )
+            Spacer(Modifier.width(BiliTokens.GapCozy))
             BiliTextButton(
                 text = "清理缓存",
                 icon = R.drawable.ic_bili_storage,
@@ -595,27 +600,57 @@ private fun AccountStorageGroup(
                 onReset()
             } else onConfirmingResetChange(true)
         }
-        Row(
-            Modifier.fillMaxWidth().heightIn(min = BiliTokens.HitMin)
-                .background(if (confirming) palette.pinkSoft else Color.Transparent, RoundedCornerShape(16.dp))
-                .padding(start = if (confirming) 14.dp else 0.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SettingLabel(
-                title = "恢复默认设置",
-                description = "仅重置外观、播放与弹幕偏好，保留账号登录、断点续播与搜索历史",
-                modifier = Modifier.weight(1f).biliClickable(onClick = requestReset),
-            )
-            if (confirming) {
-                Text("5 秒内再次点击", style = BiliType.meta(), color = palette.pinkInk)
-                Spacer(Modifier.width(14.dp))
+        val stackReset = LocalSettingRows.current == SettingRows.Stacked && confirming
+        if (stackReset) {
+            Column(
+                Modifier.fillMaxWidth()
+                    .background(palette.pinkSoft, RoundedCornerShape(16.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                SettingLabel(
+                    title = "恢复默认设置",
+                    description = "仅重置外观、播放与弹幕偏好，保留账号登录、断点续播与搜索历史",
+                    modifier = Modifier.fillMaxWidth().biliClickable(onClick = requestReset),
+                )
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy, Alignment.End),
+                ) {
+                    Text("5 秒内再次点击", style = BiliType.meta(), color = palette.pinkInk)
+                    BiliTextButton(
+                        text = "确认恢复",
+                        icon = R.drawable.ic_bili_warning,
+                        primary = true,
+                        onClick = requestReset,
+                    )
+                }
             }
-            BiliTextButton(
-                text = if (confirming) "确认恢复" else "恢复默认",
-                icon = if (confirming) R.drawable.ic_bili_warning else R.drawable.ic_bili_refresh,
-                primary = confirming,
-                onClick = requestReset,
-            )
+        } else {
+            Row(
+                Modifier.fillMaxWidth().heightIn(min = BiliTokens.HitMin)
+                    .background(if (confirming) palette.pinkSoft else Color.Transparent, RoundedCornerShape(16.dp))
+                    .padding(start = if (confirming) 14.dp else 0.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                SettingLabel(
+                    title = "恢复默认设置",
+                    description = "仅重置外观、播放与弹幕偏好，保留账号登录、断点续播与搜索历史",
+                    modifier = Modifier.weight(1f).biliClickable(onClick = requestReset),
+                )
+                Spacer(Modifier.width(BiliTokens.GapCozy))
+                if (confirming) {
+                    Text("5 秒内再次点击", style = BiliType.meta(), color = palette.pinkInk)
+                    Spacer(Modifier.width(BiliTokens.GapCozy))
+                }
+                BiliTextButton(
+                    text = if (confirming) "确认恢复" else "恢复默认",
+                    icon = if (confirming) R.drawable.ic_bili_warning else R.drawable.ic_bili_refresh,
+                    primary = confirming,
+                    onClick = requestReset,
+                )
+            }
         }
         SettingDivider()
         Row(
@@ -644,6 +679,7 @@ private fun AccountStorageGroup(
                 description = "为 PICO Space Pro 打造的空间版哔哩哔哩 · 非官方第三方客户端",
                 modifier = Modifier.weight(1f),
             )
+            Spacer(Modifier.width(BiliTokens.GapCozy))
             BiliPill("旗舰版", container = palette.pinkSoft, content = palette.pinkInk, style = BiliType.tooltip())
         }
     }
@@ -746,7 +782,7 @@ private fun SettingSwitchRow(
     ) {
         SettingLabel(title = title, description = description, modifier = Modifier.weight(1f))
         Spacer(Modifier.width(BiliTokens.GapMin))
-        Switch(checked = checked, onCheckedChange = onCheckedChange)
+        BiliSwitch(checked = checked, onCheckedChange = onCheckedChange)
     }
 }
 

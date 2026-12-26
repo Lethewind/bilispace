@@ -345,4 +345,205 @@ class CinemaStageTest {
             assertNull(CinemaStageHost.sceneSession(false))
         }
     }
+
+    @Test fun stageCloseDetachesPanelsSynchronouslyAndAwaitsPanelDisposalBeforeCloseStage() = runTest {
+        val events = mutableListOf<String>()
+        lateinit var host: CinemaStageHost
+        host = CinemaStageHost(this, { events.add("finish $it") }, { true }, {
+            events.add("closeStage")
+            host.onDisposed()
+        })
+        host.show(false)
+        val session = checkNotNull(CinemaStageHost.sceneSession(false))
+        session.retirePanels = { events.add("retirePanels") }
+        session.onReady()
+        runCurrent()
+
+        // Calling exit() retires the AttachmentPanels immediately on Main, before closeStage().
+        host.exit()
+        assertEquals(listOf("retirePanels"), events)
+        runCurrent()
+        // closeStage() waits until the Compose release pass acknowledges panel detachment.
+        assertEquals(listOf("retirePanels"), events)
+
+        session.onPanelsDetached()
+        advanceUntilIdle()
+        assertEquals(listOf("retirePanels", "closeStage", "finish false"), events)
+        assertFalse(host.active)
+    }
+
+    @Test fun environmentSwitchDetachesOldPanelsBeforeClosingAndReopeningStage() = runTest {
+        val events = mutableListOf<String>()
+        lateinit var host: CinemaStageHost
+        host = CinemaStageHost(this, { events.add("finish $it") }, { mixed ->
+            events.add("open:$mixed")
+            true
+        }, {
+            events.add("closeStage")
+            host.onDisposed()
+        })
+        host.show(false)
+        val first = checkNotNull(CinemaStageHost.sceneSession(false))
+        first.retirePanels = {
+            events.add("retire:false")
+            first.onPanelsDetached()
+        }
+        first.onReady()
+        runCurrent()
+
+        // Switch from full theater to passthrough mixed mode.
+        host.show(true)
+        runCurrent()
+        val second = checkNotNull(CinemaStageHost.sceneSession(true))
+        second.retirePanels = {
+            events.add("retire:true")
+            second.onPanelsDetached()
+        }
+        second.onReady()
+        runCurrent()
+        host.exit()
+        advanceUntilIdle()
+
+        assertEquals(
+            listOf("open:false", "retire:false", "closeStage", "open:true", "retire:true", "closeStage", "finish false"),
+            events,
+        )
+        assertFalse(host.active)
+    }
+
+    @Test fun earlyExitDuringOpeningDoesNotLatchAndRetiresPanelsOnMount() = runTest {
+        val events = mutableListOf<String>()
+        val openGate = CompletableDeferred<Boolean>()
+        lateinit var host: CinemaStageHost
+        host = CinemaStageHost(this, { events.add("finish $it") }, { openGate.await() }, {
+            events.add("closeStage")
+            host.onDisposed()
+        })
+
+        host.show(false)
+        val session = checkNotNull(CinemaStageHost.sceneSession(false))
+
+        // Exit while stage is still opening and before CinemaStageScene has registered retirePanels.
+        host.exit()
+        assertTrue(session.exitRequested)
+        assertFalse(session.panelsDetached.isCompleted)
+
+        // Stage finishes opening and scene mounts; registering callbacks must immediately retire panels.
+        openGate.complete(true)
+        session.releaseScene = { events.add("releaseScene") }
+        session.retirePanels = { events.add("retirePanels") }
+        assertEquals(listOf("retirePanels"), events)
+
+        // closeAndAwait must still wait for panelsDetached before destroying scene root or calling closeStage.
+        runCurrent()
+        assertEquals(listOf("retirePanels"), events)
+
+        session.onPanelsDetached()
+        advanceUntilIdle()
+        assertEquals(listOf("retirePanels", "releaseScene", "closeStage", "finish false"), events)
+        assertFalse(host.active)
+    }
+
+    @Test fun stageCloseDetachesPanelsBeforeDestroyingSceneRootAndClosingStage() = runTest {
+        val events = mutableListOf<String>()
+        lateinit var host: CinemaStageHost
+        host = CinemaStageHost(this, { events.add("finish $it") }, { true }, {
+            events.add("closeStage")
+            host.onDisposed()
+        })
+
+        host.show(false)
+        val session = checkNotNull(CinemaStageHost.sceneSession(false))
+        session.releaseScene = { events.add("releaseScene") }
+        session.retirePanels = { events.add("retirePanels") }
+        session.onReady()
+        runCurrent()
+
+        host.exit()
+        runCurrent()
+        // Only panel retirement has run; scene root destroy and closeStage wait for panelsDetached.
+        assertEquals(listOf("retirePanels"), events)
+
+        session.onPanelsDetached()
+        advanceUntilIdle()
+        assertEquals(listOf("retirePanels", "releaseScene", "closeStage", "finish false"), events)
+        assertFalse(host.active)
+    }
+
+    @Test fun activeOpeningFailureExitsImmediatelyWithoutWaitingForOpeningTimeout() = runTest {
+        var closes = 0
+        val results = mutableListOf<Boolean>()
+        lateinit var host: CinemaStageHost
+        host = CinemaStageHost(this, { results.add(it) }, { true }, {
+            closes++
+            host.onDisposed()
+        })
+
+        host.show(false)
+        val session = checkNotNull(CinemaStageHost.sceneSession(false))
+        // Simulate active opening encountering null media and calling onFailed() immediately.
+        assertFalse(session.exitRequested)
+        session.onFailed()
+        advanceUntilIdle()
+
+        assertTrue("Failure must abort opening immediately without hitting 15s timeout", currentTime < 15_000L)
+        assertEquals(1, closes)
+        assertEquals(listOf(true), results)
+        assertFalse(host.active)
+    }
+
+    @Test fun controlsPoseStaysAboveTheaterFloorAcrossAllPresetsAndAspects() {
+        val scales = listOf(0.75f, 1.0f, 1.2f, 1.4f, 1.45f, Float.NaN, -2f, 9f)
+        val aspects = listOf(9f / 16f, 4f / 3f, DEFAULT_ASPECT, 21f / 9f, 0.2f, 5.0f, Float.NaN)
+        for (scale in scales) {
+            for (aspect in aspects) {
+                val pose = computeCinemaControlsPose(scale, aspect)
+                assertTrue("positionY must be finite for scale=$scale aspect=$aspect", pose.positionY.isFinite())
+                assertTrue("pitchHalfRad must be finite", pose.pitchHalfRad.isFinite())
+                assertTrue("Controls must tilt upward toward viewer", pose.pitchHalfRad < 0f)
+                val panelBottomY = pose.positionY - CINEMA_CONTROLS_HALF_HEIGHT_M
+                assertTrue(
+                    "Controls panel bottom ($panelBottomY) clipped into/below theater floor ($CINEMA_FLOOR_Y) at scale=$scale aspect=$aspect",
+                    panelBottomY > CINEMA_FLOOR_Y + 0.15f,
+                )
+            }
+        }
+    }
+
+    @Test fun screenAspectHonorsForcedVideoAspectModes() {
+        assertEquals(16f / 9f, screenAspect(1080, 1920, 1f, Video3dMode.MONO, VideoAspectMode.RATIO_16_9), 1e-5f)
+        assertEquals(21f / 9f, screenAspect(1920, 1080, 1f, Video3dMode.MONO, VideoAspectMode.RATIO_21_9), 1e-5f)
+        assertEquals(9f / 16f, screenAspect(1080, 1920, 1f, Video3dMode.MONO, VideoAspectMode.FIT), 1e-5f)
+        assertEquals(9f / 16f, screenAspect(1080, 1920, 1f, Video3dMode.MONO, VideoAspectMode.FILL), 1e-5f)
+    }
+
+    @Test fun disposedSessionIsNeverReturnedBySceneSessionAndSwitchStyleRespectsExit() = runTest {
+        val events = mutableListOf<String>()
+        lateinit var host: CinemaStageHost
+        host = CinemaStageHost(
+            this,
+            { events.add("finish $it") },
+            { mixed -> events.add("open:$mixed"); true },
+            { events.add("close"); host.onDisposed() },
+        )
+        host.show(false)
+        val session = checkNotNull(CinemaStageHost.sceneSession(false))
+        session.retirePanels = { events.add("retire") }
+        session.onReady()
+        runCurrent()
+
+        // Begin exit while panel detach is still pending, then receive a late style switch.
+        host.exit()
+        assertTrue(host.isExiting)
+        host.switchStyle(true)
+        assertTrue("switchStyle must not abort an in-flight exit", host.isExiting)
+        runCurrent()
+
+        session.onPanelsDetached()
+        advanceUntilIdle()
+
+        assertFalse(host.active)
+        assertNull("Disposed session must not be exposed via sceneSession", CinemaStageHost.sceneSession(false))
+        assertEquals(listOf("open:false", "retire", "close", "finish false"), events)
+    }
 }
