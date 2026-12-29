@@ -33,7 +33,6 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.MainBrowseUiState
@@ -85,7 +84,9 @@ internal fun UploaderSpaceView(
         val narrow = maxWidth < BiliBreakpoints.LibraryBarInline
         val fieldWidth = compactFieldWidth(maxWidth)
         Column(Modifier.fillMaxSize()) {
-            UploaderHeader(space, compact = short || narrow, onBack = onBack, onFollow = actions::toggleFollowUpSpace)
+            UploaderHeader(space, compact = short || narrow, onBack = onBack,
+                profileFailed = state.upProfileFailed,
+                onFollow = if (state.upProfileFailed) actions::retryUpProfile else actions::toggleFollowUpSpace)
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = if (short) 8.dp else 14.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -178,6 +179,7 @@ internal fun UploaderSpaceView(
                             showProgress = false,
                             gridState = gridState,
                             watchLaterItems = state.watchLaterItems,
+                            watchLaterSynced = state.user == null || state.watchLaterSynced,
                             actions = actions,
                             onOpenUploader = onOpenUploader,
                             onLoadMore = { if (submitted == space.searchQuery) onLoadMore() },
@@ -190,12 +192,13 @@ internal fun UploaderSpaceView(
 }
 
 @Composable
-private fun UploaderHeader(space: UiUploaderSpace, compact: Boolean, onBack: () -> Unit, onFollow: () -> Unit) {
+private fun UploaderHeader(
+    space: UiUploaderSpace, compact: Boolean, onBack: () -> Unit, profileFailed: Boolean, onFollow: () -> Unit,
+) {
     val palette = LocalBiliPalette.current
     Row(
         modifier = Modifier.fillMaxWidth()
-            .biliThemedGlass(palette.cardSurface, BiliTokens.WindowRadius)
-            .background(Brush.horizontalGradient(listOf(palette.blueSoft, Color.Transparent, palette.pinkSoft)))
+            .biliThemedGlass(palette.railGlass, BiliTokens.WindowRadius)
             .padding(
                 start = if (compact) 8.dp else 14.dp, end = if (compact) 12.dp else 24.dp,
                 top = if (compact) 6.dp else 18.dp, bottom = if (compact) 6.dp else 18.dp,
@@ -216,19 +219,24 @@ private fun UploaderHeader(space: UiUploaderSpace, compact: Boolean, onBack: () 
             Row(horizontalArrangement = Arrangement.spacedBy(if (compact) 12.dp else 18.dp)) {
                 val style = if (compact) BiliType.caption() else BiliType.tooltip()
                 if (space.followerCount > 0) {
-                    Text("粉丝 ${formatBiliCount(space.followerCount)}", style = style, color = palette.pinkInk, maxLines = 1)
+                    Text("粉丝 ${formatBiliCount(space.followerCount)}", style = style, color = palette.primaryInk, maxLines = 1)
                 }
-                Text("投稿 ${space.videoCount}", style = style, color = palette.blueInk, maxLines = 1)
+                Text("投稿 ${space.videoCount}", style = style, color = palette.secondaryInk, maxLines = 1)
             }
             if (!compact && space.sign.isNotBlank()) {
                 Text(space.sign, style = BiliType.meta(), color = palette.secondaryInk, maxLines = 2, overflow = TextOverflow.Ellipsis)
             }
         }
         BiliTextButton(
-            text = if (space.isFollowing) "已关注" else "+ 关注",
+            text = when {
+                profileFailed -> "资料失败 · 重试"
+                !space.profileLoaded -> "资料加载中"
+                space.isFollowing -> "已关注"
+                else -> "+ 关注"
+            },
             icon = if (space.isFollowing) R.drawable.ic_bili_check else null,
             primary = !space.isFollowing,
-            enabled = space.profileLoaded,
+            enabled = space.profileLoaded || profileFailed,
             onClick = onFollow,
         )
     }

@@ -48,7 +48,8 @@ internal class CurvedScreenMesh(aspect: Float, scale: Float) {
                 normals[offset] = -sinAngle.toFloat()
                 normals[offset + 2] = cosAngle.toFloat()
                 uv[vertex * 2] = u
-                uv[vertex * 2 + 1] = row.toFloat()
+                // The video material samples a bottom-origin Surface in each eye.
+                uv[vertex * 2 + 1] = if (row == 0) 1f else 0f
             }
 
             if (column == SEGMENTS) break

@@ -49,10 +49,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.windows.Subwindow
-import com.pico.spatial.ui.design.windows.SubwindowPlacement
-import com.pico.spatial.ui.platform.ViewPoint
-import dev.lethewind.bilispace.BiliSpaceApp
+import dev.lethewind.bilispace.PlayerHost
 import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.model.AppSettings
 import dev.lethewind.bilispace.model.BiliSpaceActions
@@ -87,23 +84,13 @@ internal object CinemaTokens {
     val PreviewHeight = 135.dp
 }
 
-// Both hosts hand the player a wrapper around the controller, not the controller itself. The flat
-// Application class is absent from the spatial source set, so its getter is resolved by name.
 internal fun hostPlaybackClock(actions: BiliSpaceActions, application: Context): StateFlow<Long>? =
     hostController(actions, application)?.playbackPositionMs
 
 private fun hostController(actions: BiliSpaceActions, application: Context): BiliSpaceController? {
     if (actions is BiliSpaceController) return actions
-    if (application is BiliSpaceApp) return application.controller.takeIf { actions === it.windowActions }
-    if (BuildConfig.FLAVOR != "compat3d") return null
-    val getter = application.javaClass.methods.singleOrNull {
-        it.name.substringBefore('$') == "getController" && it.parameterCount == 0 &&
-            it.returnType == BiliSpaceController::class.java
-    } ?: return null
-    return try {
-        getter.invoke(application) as? BiliSpaceController
-    } catch (_: ReflectiveOperationException) {
-        null
+    return (application as? PlayerHost)?.controller?.takeIf {
+        actions === it.windowActions || BuildConfig.FLAVOR == "compat3d"
     }
 }
 
@@ -141,7 +128,7 @@ fun PlayerCinemaWindow(
 @Composable
 private fun CinemaContent(
     state: PlayerUiState,
-    actions: BiliSpaceActions,
+    playerActions: BiliSpaceActions,
     videoSurface: @Composable (Modifier) -> Unit,
     modifier: Modifier,
     v2: UiV2PlayerExtra,
@@ -156,12 +143,15 @@ private fun CinemaContent(
             (v2.hostMode == UiPlayerHostMode.STANDALONE && SpatialUiSession.alwaysShowPlayerControls)
         var idle by remember { mutableStateOf(false) }
         var interactionStamp by remember { mutableIntStateOf(0) }
-        var panel by remember(state.detail?.bvid, state.currentPartIndex) { mutableStateOf<CinemaPanel?>(null) }
+        var panel by remember(state.accountMid, state.detail?.bvid, state.currentPartIndex) { mutableStateOf<CinemaPanel?>(null) }
+        LaunchedEffect(state.cinemaSessionActive) {
+            if (state.cinemaSessionActive) panel = null
+        }
         if (panel == CinemaPanel.QuickJump) {
             // Resuming closes the panel. A step that makes the decoder rebuffer must not.
             var wasPlaying by remember { mutableStateOf(state.playbackActive) }
-            LaunchedEffect(state.canSeek, state.durationMs, state.upNextVideo, state.playbackActive) {
-                if (!state.canSeek || state.durationMs <= 0L || state.upNextVideo != null ||
+            LaunchedEffect(state.seekable, state.upNextVideo, state.playbackActive) {
+                if (!state.seekable || state.upNextVideo != null ||
                     (!wasPlaying && state.playbackActive)) {
                     panel = null
                 }
@@ -169,8 +159,8 @@ private fun CinemaContent(
             }
         }
         val playbackClock = LocalPlaybackPositionMs.current
-        val storyboard = remember(state.detail?.bvid, state.currentPartIndex) { StoryboardSession() }
-        var sharePosition by remember(state.detail?.bvid, state.currentPartIndex) { mutableStateOf<Long?>(null) }
+        val storyboard = remember(state.accountMid, state.detail?.bvid, state.currentPartIndex) { StoryboardSession() }
+        var sharePosition by remember(state.accountMid, state.detail?.bvid, state.currentPartIndex) { mutableStateOf<Long?>(null) }
         var showGuide by remember(state.detail?.bvid) { mutableStateOf(false) }
         var previewVisible by remember { mutableStateOf(false) }
         var pressing by remember { mutableStateOf(false) }
@@ -191,10 +181,20 @@ private fun CinemaContent(
         val keyFocus = remember { PlayerKeyFocus() }
         // Match paint order. Never unregister between the menu and its replacement modal.
         val inThread = state.companionOpen && state.activeCommentThread != null
-        val modalOpen = { showGuide || sharePosition != null || state.favoritePickerVisible || panel != null }
-        val overlayOpen = { modalOpen() || state.statsOverlayVisible || inThread }
+        val covered = LocalPlayerCovered.current
+        var confirmTriple by remember(state.gestureSession, state.detail?.bvid, state.currentPartIndex,
+            state.theaterStageActive, state.audioOnlyMode, covered, v2.hostMode) { mutableStateOf(false) }
+        val actions = remember(playerActions, state.gestureSession, state.detail?.bvid, state.currentPartIndex,
+            state.theaterStageActive, state.audioOnlyMode, covered, v2.hostMode) {
+            object : BiliSpaceActions by playerActions {
+                override fun tripleAction() { confirmTriple = true }
+            }
+        }
+        val modalOpen = { confirmTriple || showGuide || sharePosition != null || state.favoritePickerVisible || panel != null }
+        val overlayOpen = { !covered && (modalOpen() || state.statsOverlayVisible || inThread) }
         val dismissOverlay = {
             when {
+                confirmTriple -> confirmTriple = false
                 showGuide -> showGuide = false
                 sharePosition != null -> sharePosition = null
                 state.favoritePickerVisible -> actions.dismissFavoritePicker()
@@ -229,13 +229,13 @@ private fun CinemaContent(
         val keyBack = {
             when {
                 overlayOpen() -> dismissOverlay()
-                state.theaterStageActive -> actions.exitCinemaStage()
+                state.cinemaSessionActive -> actions.exitCinemaStage()
                 state.companionOpen -> actions.toggleCompanion(null)
                 state.audioOnlyMode -> actions.setAudioOnlyMode(false)
                 else -> actions.closePlayer()
             }
         }
-        val canHide = !pinned && !showGuide && sharePosition == null && !state.favoritePickerVisible &&
+        val canHide = !pinned && !confirmTriple && !showGuide && sharePosition == null && !state.favoritePickerVisible &&
             state.playbackActive && state.error == null && panel == null && (!pressing || idle) &&
             (!bottomHovered || transientHovered.value) && !barHovered && !infoHovered
         val chromeVisible = !canHide || !idle
@@ -315,6 +315,9 @@ private fun CinemaContent(
                     if (chromeVisible && !state.audioOnlyMode) overlayHeight else 0.dp, tween(CinemaTokens.MotionMs), label = "subtitle-clearance",
                 )
                 CinemaCanvas(
+                    gesturesBlocked = covered || confirmTriple || showGuide || sharePosition != null ||
+                        state.favoritePickerVisible,
+                    detailsFocused = detailsFocused,
                     state = state,
                     actions = actions,
                     v2 = v2,
@@ -415,10 +418,7 @@ private fun CinemaContent(
                 )
             }
             if (!embedded && state.companionOpen) {
-                Subwindow(
-                    followViewpoints = setOf(ViewPoint.Front, ViewPoint.Right),
-                    placement = SubwindowPlacement.Right,
-                ) {
+                CompanionWindow {
                     // A separate platform window with its own focus. Only media keys and B act on playback here.
                     Box(Modifier.playerKeyShortcuts(
                         remember { PlayerKeyFocus() }, state, actions,
@@ -436,6 +436,18 @@ private fun CinemaContent(
                     detail.parts.getOrNull(state.currentPartIndex)?.page ?: 1, detail.parts.size, snapshot,
                 ) { sharePosition = null; bump() }
             }
+            if (confirmTriple) ConfirmationDialog(
+                title = "确认一键三连？",
+                message = "将为《${state.detail?.title.orEmpty()}》点赞、投币并收藏。",
+                confirmLabel = "确认三连",
+                onDismiss = { confirmTriple = false },
+                onConfirm = {
+                    if (confirmTriple) {
+                        confirmTriple = false
+                        playerActions.tripleAction()
+                    }
+                },
+            )
             if (showGuide) GestureGuideModal { showGuide = false; bump() }
         }
     }

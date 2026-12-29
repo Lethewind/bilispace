@@ -4,6 +4,7 @@ import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.model.VideoCard
 
 // =====================================================================================
@@ -30,8 +31,8 @@ import dev.lethewind.bilispace.model.VideoCard
 /** Window appearance. Fully decoupled from cinema "theater dimming" (that only darkens the player backdrop). */
 enum class UiAppearanceMode(val label: String, val hint: String) {
     SYSTEM("跟随系统", "随 PICO 系统深浅色自动切换"),
-    LIGHT("浅色通透", "雾白冰透玻璃，明亮客厅透视下最清爽"),
-    DARK("深色影院", "深邃黑曜石玻璃，暗光环境沉浸观影"),
+    LIGHT("浅色通透", "珍珠雾面玻璃，明亮客厅透视下最清爽"),
+    DARK("深色影院", "烟熏影院玻璃，默认推荐，久看不刺眼"),
 }
 
 /** Login methods offered by the three-tab login modal (all "免摘头显" except none). */
@@ -164,7 +165,7 @@ val DefaultPopularCategories: List<UiPopularCategory> = listOf(
 @Immutable
 data class UiAppSettings(
     // 外观与显示
-    val appearanceMode: UiAppearanceMode = UiAppearanceMode.SYSTEM,
+    val appearanceMode: UiAppearanceMode = UiAppearanceMode.DARK,
     /** Browse grid density, clamped to 3..5 by the UI. */
     val gridColumns: Int = 4,
     // 播放与窗口
@@ -244,7 +245,7 @@ data class UiV2BrowseExtra(
     // Login
     val loginMethod: UiLoginMethod = UiLoginMethod.WEB_LOGIN,
     val webLoginUrl: String = "https://passport.bilibili.com/login",
-    /** The companion server's local URL, blank until the server starts. */
+    /** e.g. `http://192.168.1.23:8765`; blank = companion server not started yet. */
     val lanCompanionUrl: String = "",
     val lanCompanionLoading: Boolean = false,
     // Uploader space (null = hidden)
@@ -252,7 +253,7 @@ data class UiV2BrowseExtra(
     // Storage
     /** Persistent + memory image cache size; < 0 = let the UI read the in-memory LRU size itself. */
     val imageCacheBytes: Long = -1L,
-    val appVersionName: String = "1.2.0",
+    val appVersionName: String = BuildConfig.VERSION_NAME,
     // Embedded cinema
     val player: UiV2PlayerExtra = UiV2PlayerExtra(hostMode = UiPlayerHostMode.EMBEDDED),
 )
@@ -296,5 +297,5 @@ data class UiV2Callbacks(
  */
 object SpatialUiSession {
     var alwaysShowPlayerControls by mutableStateOf(false)
-    var appearanceMode: UiAppearanceMode by mutableStateOf(UiAppearanceMode.SYSTEM)
+    var appearanceMode: UiAppearanceMode by mutableStateOf(UiAppearanceMode.DARK)
 }

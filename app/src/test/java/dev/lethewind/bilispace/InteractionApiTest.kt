@@ -122,7 +122,7 @@ class InteractionApiTest {
     @Test fun folderMembershipAndOnlyNonEmptyDeltasAreSent() = runBlocking {
         respond = { """{"code":0,"data":{"list":[{"id":0},{"id":7,"fav_state":1,"media_count":3,"title":"A"},
             {"id":8,"fav_state":2},{"id":8}]}}""" }
-        assertEquals(listOf(FavoriteFolderOption(7, "A", 3, true), FavoriteFolderOption(8, "")),
+        assertEquals(listOf(FavoriteFolderOption(7, "A", 3, true), FavoriteFolderOption(8, "", membershipKnown = false)),
             api.fetchFavoritePickerFolders(19, 42))
         val url = requests.last().url
         assertEquals("/x/v3/fav/folder/created/list-all", url.encodedPath)

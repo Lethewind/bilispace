@@ -8,6 +8,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -25,8 +27,21 @@ class LocalHistoryControllerTest : PlaybackControllerFixture() {
         assertSame(opened, history)
         assertEquals(13_579L, LocalHistoryStore(context).entries.single().positionMs)
         assertEquals(24_680L, PlaybackResumeStore(context).get(card.bvid, 23)?.positionMs)
-        controller.selectPart(1)
-        assertEquals(24_680L, LocalHistoryStore(context).entries.single().positionMs)
+        // A fast mock can complete inline and replace this video's history with part 2.
+        // Observe the part 1 checkpoint before allowing the next stream to load.
+        val nextStream = CountDownLatch(1)
+        reply = {
+            if (it.url.pathSegments.last() == "playurl") nextStream.await(8, TimeUnit.SECONDS)
+            null
+        }
+        try {
+            controller.selectPart(1)
+            val checkpoint = LocalHistoryStore(context).entries.single()
+            assertEquals(23L, checkpoint.cid)
+            assertEquals(24_680L, checkpoint.positionMs)
+        } finally {
+            nextStream.countDown()
+        }
         awaitStream()
         assertEquals(24L, history.single().cid)
         decoder.sample(30_123)

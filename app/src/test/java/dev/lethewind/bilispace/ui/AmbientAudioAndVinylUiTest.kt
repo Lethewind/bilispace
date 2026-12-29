@@ -2,14 +2,20 @@ package dev.lethewind.bilispace.ui
 
 import android.app.Application
 import android.content.ClipboardManager
+import android.content.ContextWrapper
+import android.os.SystemClock
 import android.view.KeyEvent
+import android.view.MotionEvent
 import androidx.activity.ComponentActivity
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.unit.dp
 import dev.lethewind.bilispace.model.BiliSpaceActions
@@ -17,6 +23,7 @@ import dev.lethewind.bilispace.model.CompanionTab
 import dev.lethewind.bilispace.model.FavoriteFolder
 import dev.lethewind.bilispace.model.LibrarySubTab
 import dev.lethewind.bilispace.model.MainNavTab
+import dev.lethewind.bilispace.model.NoteSubmission
 import dev.lethewind.bilispace.model.SleepTimerOption
 import dev.lethewind.bilispace.model.SubtitleCue
 import dev.lethewind.bilispace.model.UserProfile
@@ -38,6 +45,65 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [35], application = Application::class, qualifiers = "zh-rCN-w1280dp-h800dp-land-mdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class AmbientAudioAndVinylUiTest : VisualWindowTest() {
+
+    private fun audioPlayer(verify: (List<Long>) -> Unit) {
+        val seeks = mutableListOf<Long>()
+        data.player = data.player.copy(audioOnlyMode = true, positionMs = 47_000L, durationMs = 600_000L)
+        val actions = object : BiliSpaceActions by data {
+            override fun seekTo(positionMs: Long) {
+                seeks += positionMs
+                data.player = data.player.copy(positionMs = positionMs)
+            }
+        }
+        window({
+            PlayerCinemaWindow(data.player, actions, videoSurface = { Box(it) }, v2 = data.cinema)
+        }) { verify(seeks) }
+    }
+
+    // The 12 dp thumb inset is in pixels on this mdpi fixture.
+    private fun Rect.at(fraction: Float) = Offset(left + 12f + (width - 24f) * fraction, center.y)
+
+    @Test fun audioTrackTapAndAccessibilityStepSeekOnceEach() = audioPlayer { seeks ->
+        text("00:47")
+        tap(icon("播放进度条").boundsInRoot.at(.25f))
+        assertEquals(listOf(150_000L), seeks)
+        text("02:30")
+        val track = icon("播放进度条").config
+        val progress = track[SemanticsProperties.ProgressBarRangeInfo]
+        assertEquals(0f..1f, progress.range)
+        assertEquals(.25f, progress.current, .001f)
+        val adjust = track[SemanticsActions.SetProgress].action!!
+        assertFalse(adjust(Float.NaN))
+        assertTrue(adjust(.5f))
+        assertEquals(listOf(150_000L, 300_000L), seeks)
+        data.player = data.player.copy(canSeek = false)
+        settle()
+        assertFalse(icon("播放进度条").config.contains(SemanticsActions.SetProgress))
+        tap(icon("播放进度条").boundsInRoot.at(.75f))
+        assertEquals(2, seeks.size)
+    }
+
+    @Test fun audioTrackPreviewsDuringDragAndCommitsOnlyOnRelease() = audioPlayer { seeks ->
+        val track = icon("播放进度条").boundsInRoot
+        val start = SystemClock.uptimeMillis()
+        touch(start, MotionEvent.ACTION_DOWN, track.at(47f / 600f))
+        touch(start, MotionEvent.ACTION_MOVE, track.at(.15f))
+        touch(start, MotionEvent.ACTION_MOVE, track.at(.25f))
+        data.player = data.player.copy(positionMs = 48_000L)
+        settle(64)
+        text("02:30")
+        assertEquals(.25f, icon("播放进度条").config[SemanticsProperties.ProgressBarRangeInfo].current, .001f)
+        assertTrue(seeks.isEmpty())
+        touch(start, MotionEvent.ACTION_UP, track.at(.25f))
+        assertEquals(listOf(150_000L), seeks)
+
+        val cancel = SystemClock.uptimeMillis()
+        touch(cancel, MotionEvent.ACTION_DOWN, track.at(.25f))
+        touch(cancel, MotionEvent.ACTION_MOVE, track.at(.5f))
+        touch(cancel, MotionEvent.ACTION_CANCEL, track.at(.5f))
+        assertTrue(texts("05:00").isEmpty())
+        assertEquals(listOf(150_000L), seeks)
+    }
 
     @Test
     fun resolveAmbientSubtitlesReturnsCurrentAndNextCue() {
@@ -176,6 +242,8 @@ class AmbientAudioAndVinylUiTest : VisualWindowTest() {
             ),
         )
         val actions = object : BiliSpaceActions by data {
+            override fun submitNote(submission: NoteSubmission) =
+                captureSubtitleNote(submission.text)
             override fun captureSubtitleNote(remark: String, positionMsOverride: Long?, subtitleOverride: String?) {
                 events += "capture:$remark:${positionMsOverride ?: -1L}"
             }
@@ -313,6 +381,86 @@ class AmbientAudioAndVinylUiTest : VisualWindowTest() {
         }
     }
 
+    @Test fun audioNotesWaitForDetailAndSubtitleErrorsOfferRetryInsteadOfEmptyCues() {
+        val ready = data.player.copy(audioOnlyMode = true, subtitleCues = null, subtitleText = "")
+        data.player = ready.copy(detail = null)
+        var retries = 0
+        val actions = object : BiliSpaceActions by data {
+            override fun requestSubtitleCues() {
+                retries++
+                data.player = ready.copy(subtitleCues = emptyList())
+            }
+        }
+        window({
+            AmbientAudioStage(data.player, actions, embedded = true, onOpenSpeed = {}, onInteraction = {})
+        }) {
+            text("等待视频信息")
+            assertTrue(texts("记一句笔记").isEmpty())
+            data.player = ready
+            settle()
+            text("正在加载字幕…")
+            text("记一句笔记")
+            data.player = ready.copy(subtitleLoadFailed = true)
+            settle()
+            tap("字幕加载失败，点击重试")
+            assertEquals(1, retries)
+            text("暂无字幕 · 可随时点「记一句笔记」标记当前时刻")
+        }
+    }
+
+    @Test fun missingOrDeniedClipboardIsNotReportedAsACopy() {
+        val base = org.robolectric.RuntimeEnvironment.getApplication()
+        val missing = object : ContextWrapper(base) {
+            override fun getSystemService(name: String): Any? = null
+        }
+        val denied = object : ContextWrapper(base) {
+            override fun getSystemService(name: String): Any? = throw SecurityException()
+        }
+        assertFalse(copyToClipboard(missing, "笔记", "导出"))
+        assertFalse(copyToClipboard(denied, "接力", "分享"))
+    }
+
+    @Test fun onlyMatchingNoteAcknowledgementCanEraseAnUneditedDraft() {
+        val requests = mutableListOf<NoteSubmission>()
+        val actions = object : BiliSpaceActions by data {
+            override fun submitNote(submission: NoteSubmission) {
+                requests += submission
+            }
+        }
+        data.player = data.player.copy(companionOpen = true, companionTab = CompanionTab.NOTES, subtitleCues = emptyList())
+        window({
+            BiliSpatialTheme(UiAppearanceMode.DARK) {
+                Box(Modifier.size(460.dp, 760.dp)) { CompanionPanel(data.player, actions, data.callbacks) }
+            }
+        }) {
+            fun typeDraft(value: String) {
+                assertTrue(field().config[SemanticsActions.SetText].action!!(AnnotatedString(value)))
+                settle()
+            }
+            fun draft() = field().config[androidx.compose.ui.semantics.SemanticsProperties.EditableText].text
+            typeDraft("第一条")
+            tap("记一句")
+            typeDraft("后写的草稿")
+            data.player = data.player.copy(savedSubmission = requests.single(), notesSaved = 1)
+            settle()
+            assertEquals("后写的草稿", draft())
+            tap("记一句")
+            data.player = data.player.copy(noteSaveError = "保存失败")
+            settle()
+            // A timeline capture has its own delivery and no typed submission.
+            data.player = data.player.copy(notesSaved = 2, noteSaveError = null)
+            settle()
+            assertEquals("后写的草稿", draft())
+            tap("记一句")
+            data.player = data.player.copy(savedSubmission = requests[1], notesSaved = 3)
+            settle()
+            assertEquals("后写的草稿", draft())
+            data.player = data.player.copy(savedSubmission = requests.last(), notesSaved = 4)
+            settle()
+            assertEquals("", draft())
+        }
+    }
+
     @Test
     fun multiPartNotesDisplayPartBadgesJumpWithNoteAndPreserveDraftOnSaveFailure() {
         val jumpedNotes = mutableListOf<VideoNote>()
@@ -334,11 +482,11 @@ class AmbientAudioAndVinylUiTest : VisualWindowTest() {
         )
         val actions = object : BiliSpaceActions by data {
             override fun jumpToNote(note: VideoNote) { jumpedNotes += note }
-            override fun captureSubtitleNote(remark: String, positionMsOverride: Long?, subtitleOverride: String?) {
+            override fun submitNote(submission: NoteSubmission) {
                 if (failNextSave) {
                     data.player = data.player.copy(noteSaveError = "笔记保存失败，请检查存储空间后重试")
                 } else {
-                    data.player = data.player.copy(notesSaved = data.player.notesSaved + 1, noteSaveError = null)
+                    data.player = data.player.copy(notesSaved = data.player.notesSaved + 1, noteSaveError = null, savedSubmission = submission)
                 }
             }
         }

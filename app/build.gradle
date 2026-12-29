@@ -2,7 +2,44 @@ apply plugin: 'com.android.application'
 apply plugin: 'org.jetbrains.kotlin.plugin.compose'
 apply plugin: 'org.jetbrains.kotlin.plugin.serialization'
 
+// Split the launcher manifests before the Android plugin builds its per-flavor source model.
+// This also keeps lint from resolving replaced classes against the other host's classpath.
+def spatialManifest = file('src/main/AndroidManifest.xml')
+def flatManifest = file('src/compat3d/AndroidManifest.xml')
+def manifestDir = layout.buildDirectory.dir('generated/hostManifests')
+def prepareHostManifests = tasks.register('prepareHostManifests') {
+    inputs.files(spatialManifest, flatManifest)
+    outputs.dir(manifestDir)
+    doLast {
+        def common = new groovy.xml.XmlParser(false, false).parse(spatialManifest)
+        def flat = new groovy.xml.XmlParser(false, false).parse(flatManifest)
+        def app = common.application.first()
+        app.attributes().remove('android:name')
+        // Apply the overlay's removals to the shared source, including the SDK-owned
+        // components that will only exist on the spatial classpath.
+        flat.depthFirst().findAll { it.'@tools:node' == 'remove' }.each { removed ->
+            def parent = removed.parent().name() == 'application' ? app : common
+            parent.children().removeAll {
+                it.name() == removed.name() && it.'@android:name' == removed.'@android:name'
+            }
+            removed.parent().remove(removed)
+        }
+        flat.application.first().attributes().remove('tools:replace')
+        [main: common, compat3d: flat].each { source, manifest ->
+            def output = manifestDir.get().file("${source}/AndroidManifest.xml").asFile
+            output.parentFile.mkdirs()
+            output.setText(groovy.xml.XmlUtil.serialize(manifest), 'UTF-8')
+        }
+    }
+}
+
 android {
+    sourceSets {
+        main.manifest.srcFile(manifestDir.map { it.file('main/AndroidManifest.xml') })
+        spatial.manifest.srcFile(spatialManifest)
+        compat3d.manifest.srcFile(manifestDir.map { it.file('compat3d/AndroidManifest.xml') })
+    }
+
     namespace 'dev.lethewind.bilispace'
     compileSdk 37
     buildToolsVersion "37.0.0"
@@ -11,8 +48,8 @@ android {
         applicationId 'dev.lethewind.bilispace'
         minSdk 35
         targetSdk 35
-        versionCode 35
-        versionName "1.1.0"
+        versionCode 43
+        versionName "1.5.2"
         ndk { abiFilters 'arm64-v8a' }
     }
 
@@ -49,6 +86,20 @@ android {
             inputs.dir(rootProject.file("qa")).withPathSensitivity(PathSensitivity.RELATIVE)
             systemProperty "bilispace.visualDir", screenshots.get().asFile.absolutePath
 
+            // Optional Linux JVM builds of libpico / libarcdanmaku_jni. Only Android arm64 builds enter the APK.
+            def hostJni = providers.gradleProperty("picoJniDir").orNull
+            if (hostJni) {
+                def directory = rootProject.file(hostJni)
+                systemProperty "java.library.path", directory.absolutePath
+                [libpico: "bilispace.testPicoJni", libarcdanmaku_jni: "bilispace.testArcJni"].each { name, flag ->
+                    def library = new File(directory, "${name}.so")
+                    if (library.exists()) {
+                        inputs.file(library).withPathSensitivity(PathSensitivity.NONE)
+                        systemProperty flag, "true"
+                    }
+                }
+            }
+
             // Robolectric resolves the platform jar separately from Gradle.
             if (gradle.startParameter.offline) {
                 def sdk = "org/robolectric/android-all-instrumented/15-robolectric-13954326-i7"
@@ -73,12 +124,15 @@ android {
 }
 
 dependencies {
-    implementation platform('com.pico.spatial:bom:6.3.4')
-    implementation 'com.pico.spatial.foundation:foundation'
-    implementation 'com.pico.spatial.core:core'
-    implementation 'com.pico.spatial.ui:platform'
-    implementation 'com.pico.spatial.ui:foundation'
-    implementation 'com.pico.spatial.ui:design'
+    spatialImplementation platform('com.pico.spatial:bom:6.3.4')
+    spatialImplementation 'com.pico.spatial.foundation:foundation'
+    spatialImplementation 'com.pico.spatial.core:core'
+    spatialImplementation 'com.pico.spatial.ui:platform'
+    spatialImplementation 'com.pico.spatial.ui:foundation'
+    spatialImplementation 'com.pico.spatial.ui:design'
+
+    compat3dImplementation 'androidx.compose.foundation:foundation:1.12.1'
+    compat3dImplementation 'androidx.lifecycle:lifecycle-runtime-compose:2.11.0'
 
     implementation 'androidx.activity:activity-compose:1.10.1'
     implementation 'androidx.core:core-ktx:1.15.0'
@@ -101,9 +155,17 @@ dependencies {
 }
 
 // Required by PICO Spatial BOM 6.3.4 so upstream Jetpack Compose UI does not collide with Spatial UI.
-configurations.configureEach {
+configurations.matching { it.name.toLowerCase(Locale.ROOT).contains('spatial') }.configureEach {
     exclude group: 'androidx.compose.ui', module: 'ui'
     exclude group: 'androidx.compose.ui', module: 'ui-graphics'
     exclude group: 'androidx.compose.ui', module: 'ui-text'
     exclude group: 'androidx.compose.foundation', module: 'foundation'
+}
+
+tasks.named('preBuild') { dependsOn prepareHostManifests }
+
+tasks.register('lintDebug') {
+    group = 'verification'
+    description = 'Run lint on both debug flavors.'
+    dependsOn 'lintCompat3dDebug', 'lintSpatialDebug'
 }

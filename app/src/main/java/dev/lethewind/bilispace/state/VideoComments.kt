@@ -103,6 +103,7 @@ internal class VideoComments(
     }
 
     fun like(rpid: Long) {
+        if (state.value.qrLogin.visible) return
         if (state.value.user == null) {
             update { withToast("请先登录再点赞") }
             return
@@ -134,6 +135,7 @@ internal class VideoComments(
     }
 
     fun post(message: String, root: Long?) {
+        if (state.value.qrLogin.visible) return
         val text = message.trim()
         if (current.commentSending) return
         if (state.value.user == null) {

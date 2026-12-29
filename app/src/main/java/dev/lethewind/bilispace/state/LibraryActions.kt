@@ -1,6 +1,7 @@
 package dev.lethewind.bilispace.state
 
 import dev.lethewind.bilispace.api.BiliApiClient
+import dev.lethewind.bilispace.api.HistorySearchPage
 import dev.lethewind.bilispace.model.*
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,6 +15,7 @@ internal class LibraryActions(
     private val api: BiliApiClient,
     private val state: MutableStateFlow<MainBrowseUiState>,
     private val notify: (String) -> Unit,
+    private val forgetProgress: (String) -> Unit = {},
 ) {
     private val watchLater = Mutex()
     private val history = Mutex()
@@ -39,6 +41,10 @@ internal class LibraryActions(
         api.fetchHistory(max, viewAt)
     }
 
+    suspend fun searchHistory(keyword: String, page: Int): HistorySearchPage = history.withLock {
+        api.searchHistory(keyword, page)
+    }
+
     suspend fun loadWatchLater() = watchLater.withLock { refreshWatchLater() }
 
     private suspend fun refreshWatchLater(message: String? = null) {
@@ -56,7 +62,9 @@ internal class LibraryActions(
         if (banner) state.update { it.copy(errorBanner = null) }
         val job = scope.launch(start = CoroutineStart.LAZY) {
             try {
-                lock.withLock { action() }
+                lock.withLock {
+                    if (!state.value.qrLogin.visible) action()
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -106,9 +114,18 @@ internal class LibraryActions(
         )
     }
 
+    private suspend fun syncBeforeToggle(wasSynced: Boolean): Boolean {
+        if (wasSynced && state.value.watchLaterSynced) return false
+        if (!state.value.watchLaterSynced) refreshWatchLater()
+        notify("稍后再看已同步，请确认后再操作")
+        return true
+    }
+
     fun addOrToggle(toggle: Boolean) {
         val video = state.value.player.detail ?: return
+        val wasSynced = state.value.watchLaterSynced
         write("later:${video.bvid}", watchLater) {
+            if (syncBeforeToggle(wasSynced)) return@write
             val player = state.value.player
             if (player.detail?.bvid != video.bvid) return@write
             if (player.isInWatchLater) {
@@ -123,11 +140,15 @@ internal class LibraryActions(
         }
     }
 
-    fun toggleCardWatchLater(card: VideoCard) = write("later:${card.bvid}", watchLater, banner = true) {
-        val existing = state.value.watchLaterItems.firstOrNull { it.bvid == card.bvid }
-        if (existing == null) return@write addVideo(card)
-        val aid = resolveAid(existing.aid.takeIf { it > 0 } ?: card.aid, card.bvid)
-        removeVideo(aid, card.bvid)
+    fun toggleCardWatchLater(card: VideoCard) {
+        val wasSynced = state.value.watchLaterSynced
+        write("later:${card.bvid}", watchLater, banner = true) {
+            if (syncBeforeToggle(wasSynced)) return@write
+            val existing = state.value.watchLaterItems.firstOrNull { it.bvid == card.bvid }
+            if (existing == null) return@write addVideo(card)
+            val aid = resolveAid(existing.aid.takeIf { it > 0 } ?: card.aid, card.bvid)
+            removeVideo(aid, card.bvid)
+        }
     }
 
     // Some feeds supply only a BVID. The delete endpoints require the numeric aid.
@@ -160,12 +181,18 @@ internal class LibraryActions(
         api.removeFromWatchLater(aid)
         // Publish the list last so a cancelled countdown can give the more specific toast.
         notify("已移出稍后再看")
-        state.update { it.withWatchLater(it.watchLaterItems.without(aid, bvid)) }
+        state.update { it.withWatchLater(it.watchLaterItems.without(aid, bvid), synced = it.watchLaterSynced) }
+    }
+
+    fun clearWatchLater() = write("clear-all", watchLater, banner = true) {
+        api.clearWatchLater()
+        state.update { it.withWatchLater(emptyList()) }
+        notify("已清空稍后再看")
     }
 
     fun clearWatchedFromWatchLater() = write("clear", watchLater) {
         api.clearWatchedFromWatchLater()
-        // A completed item can have progress -1, normalized to 0 in a browse card.
+        // Keep the independent completion flag even when resume progress has been reset.
         try {
             refreshWatchLater("已清除看完的视频")
         } catch (e: CancellationException) {
@@ -175,8 +202,8 @@ internal class LibraryActions(
             notify("已清除看完的视频，请刷新列表")
             state.update { s ->
                 s.withWatchLater(s.watchLaterItems.filterNot {
-                    it.progressSec < 0 || it.durationSec > 0 && it.progressSec >= it.durationSec
-                })
+                    it.watched || it.progressSec < 0 || it.durationSec > 0 && it.progressSec >= it.durationSec
+                }, synced = false)
             }
         }
     }
@@ -187,7 +214,12 @@ internal class LibraryActions(
             val resolvedAid = resolveAid(aid, bvid)
             if (resolvedAid <= 0) return@write notify("视频信息不完整")
             api.removeHistoryItem(resolvedAid)
-            state.update { it.copy(historyItems = it.historyItems.without(resolvedAid, bvid)) }
+            val removed = bvid.ifBlank { state.value.historyItems.firstOrNull { it.aid == resolvedAid }?.bvid.orEmpty() }
+            forgetProgress(removed)
+            state.update { it.copy(
+                historyItems = it.historyItems.without(resolvedAid, removed),
+                historyMatches = it.historyMatches.without(resolvedAid, removed),
+            ) }
             notify("已删除该条历史记录")
         }
     }

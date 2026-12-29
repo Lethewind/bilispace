@@ -6,9 +6,15 @@ import android.app.Application
 import android.graphics.SurfaceTexture
 import android.os.Looper
 import android.view.Surface
+import androidx.media3.common.C
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.TrackGroup
+import androidx.media3.common.Tracks
+import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
@@ -21,17 +27,22 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.test.runTest
 import org.junit.After
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import java.lang.reflect.Proxy
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import kotlin.math.abs
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
 class BiliMediaPlayerControllerTest {
     private class Decoder {
+        lateinit var audio: SpatialBinauralAudioProcessor
         var listener: Player.Listener? = null
         var position = 0L
         var duration = 90_000L
@@ -46,6 +57,9 @@ class BiliMediaPlayerControllerTest {
         var buffered = 0L
         var stops = 0
         var rejectOutput = false
+        var failure: PlaybackException? = null
+        var tracks = Tracks.EMPTY
+        var trackChecks = 0
         val urls = mutableListOf<String>()
         val seeks = mutableListOf<Long>()
 
@@ -53,6 +67,8 @@ class BiliMediaPlayerControllerTest {
             arrayOf(ExoPlayer::class.java)) { _, method, args ->
             check(releases == 0) { "Call after release: ${method.name}" }
             when (method.name) {
+                "getVideoChangeFrameRateStrategy" -> 0
+                "setVideoChangeFrameRateStrategy", "addAnalyticsListener", "removeAnalyticsListener" -> Unit
                 "addListener" -> listener = args.single() as Player.Listener
                 "removeListener" -> listener = null
                 "setMediaSource" -> {
@@ -66,7 +82,10 @@ class BiliMediaPlayerControllerTest {
                 "getDuration" -> duration
                 "getPlaybackState" -> state
                 "getPlayWhenReady", "isPlaying" -> play
-                "setPlayWhenReady" -> play = args.single() as Boolean
+                "setPlayWhenReady" -> {
+                    play = args.single() as Boolean
+                    if (play) assertTrue("route before playback", audio.isSelected)
+                }
                 "play" -> play = true
                 "pause" -> play = false
                 "seekTo" -> {
@@ -85,11 +104,19 @@ class BiliMediaPlayerControllerTest {
                     check(!rejectOutput)
                     surface = null
                 }
-                "getVideoFormat", "getAudioFormat", "getPlayerError" -> null
+                "getVideoFormat", "getAudioFormat" -> null
+                "getCurrentTracks" -> {
+                    trackChecks++
+                    tracks
+                }
+                "getPlayerError" -> failure
                 "getVideoSize" -> androidx.media3.common.VideoSize(1920, 1080)
                 "getPlaybackSuppressionReason" -> Player.PLAYBACK_SUPPRESSION_REASON_NONE
                 "isCurrentMediaItemSeekable" -> true
-                "release" -> releases++
+                "release" -> {
+                    assertFalse("unroute before release", audio.isSelected)
+                    releases++
+                }
                 else -> error("Unexpected operation ${method.name}")
             }
         } as ExoPlayer
@@ -104,8 +131,8 @@ class BiliMediaPlayerControllerTest {
     private val backup = "https://example.org/backup"
     private val decoders = mutableListOf<Decoder>()
     private var createDecoder = { Decoder() }
-    private val media = BiliMediaPlayerController(BiliCookieStore(emptyMap()) {}, {
-        createDecoder().also(decoders::add).player
+    private val media = BiliMediaPlayerController(BiliCookieStore(emptyMap()) {}, { processor ->
+        createDecoder().also { it.audio = processor }.also(decoders::add).player
     }, allowWarmSwitch = true, x86Emulator = false) {}
 
     private fun load(vararg backups: String) = runBlocking {
@@ -145,6 +172,9 @@ class BiliMediaPlayerControllerTest {
             assertNull(old.surface)
             assertEquals(listOf(primary), old.urls)
             val next = decoders.last()
+            assertNotSame(old.audio, next.audio)
+            assertFalse(old.audio.isSelected)
+            assertTrue(next.audio.isSelected)
             assertEquals(listOf(primary), next.urls)
             assertEquals(1, next.prepares)
             assertEquals(34_567L, media.playback.value.positionMs)
@@ -228,6 +258,8 @@ class BiliMediaPlayerControllerTest {
         repeat(2) { checkNotNull(old.listener).onPlayerError(error) }
         shadowOf(Looper.getMainLooper()).idle()
         assertEquals(1, decoders.last().releases)
+        assertFalse(decoders.last().audio.isSelected)
+        assertTrue(old.audio.isSelected)
         assertEquals(0, old.releases)
         assertNotNull(old.listener)
         assertEquals(listOf(primary), old.urls)
@@ -248,6 +280,8 @@ class BiliMediaPlayerControllerTest {
             listOf(DashStream(120, "https://example.org/hd")), emptyList())
         val loading = launch(start = CoroutineStart.UNDISPATCHED) { media.load(hd, 120, switching = true) }
         assertEquals(1, pending.prepares)
+        assertTrue(old.audio.isSelected)
+        assertFalse(pending.audio.isSelected)
         createDecoder = { Decoder() }
         old.fail(ExoPlaybackException.createForUnexpected(flushFailure(),
             PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK))
@@ -255,9 +289,65 @@ class BiliMediaPlayerControllerTest {
         assertFalse(loading.isCancelled)
         assertEquals(1, old.releases)
         assertEquals(1, pending.releases)
+        assertFalse(old.audio.isSelected)
+        assertFalse(pending.audio.isSelected)
+        assertTrue(decoders.last().audio.isSelected)
         assertEquals(listOf(primary, "https://example.org/hd"), decoders.last().urls)
         assertEquals(8_000L, decoders.last().position)
         assertNull(media.playback.value.error)
+    }
+
+    @Test fun warmSwitchAndRebuildMoveTheFirstNativeBlockToTheLatestHeadPose() = runTest {
+        assumeTrue(java.lang.Boolean.getBoolean("bilispace.testPicoJni"))
+        val surround = AudioFormat(48_000, 6, C.ENCODING_PCM_FLOAT)
+        fun Decoder.configure() {
+            audio.configure(surround)
+            audio.flush()
+            assertEquals(48, audio.kernelLatencyFrames)
+        }
+        fun Decoder.centreImpulseComesFromRight(): Boolean {
+            val impulse = ByteBuffer.allocateDirect(128 * surround.bytesPerFrame)
+                .order(ByteOrder.nativeOrder()).putFloat(8, 1f)
+            audio.queueInput(impulse)
+            val output = audio.output
+            // MagLS can have several far-ear peaks. Compare interaural level, not the peak index.
+            fun peak(ear: Int) = (0 until 128).maxOf { abs(output.getFloat(it * 8 + ear * 4)) }
+            val left = peak(0)
+            val right = peak(1)
+            assertTrue(maxOf(left, right) > 4 * minOf(left, right))
+            return right > left
+        }
+        load()
+        media.pause()
+        val old = decoders.single()
+        old.configure()
+        val next = Decoder().apply { state = Player.STATE_BUFFERING }
+        createDecoder = { next }
+        val hd = PlayStreamInfo("video", 1L, 120, emptyList(),
+            listOf(DashStream(120, "https://example.org/hd")), emptyList())
+        val loading = launch(start = CoroutineStart.UNDISPATCHED) { media.load(hd, 120, switching = true) }
+        next.configure()
+        val half = 0.70710677f
+        // Turning left puts the world centre speaker on the listener's right.
+        media.headPoseSink.push(0f, 0f, 0f, 0f, half, 0f, half)
+        assertTrue(old.centreImpulseComesFromRight())
+        assertFalse(next.audio.isSelected)
+        next.state = Player.STATE_READY
+        loading.join()
+        assertEquals(0, old.audio.latencyFrames)
+        assertTrue(next.centreImpulseComesFromRight())
+        media.headPoseSink.push(0f, 0f, 0f, 0f, -half, 0f, half)
+        createDecoder = { Decoder() }
+        next.fail(ExoPlaybackException.createForUnexpected(flushFailure(),
+            PlaybackException.ERROR_CODE_FAILED_RUNTIME_CHECK))
+        val rebuilt = decoders.last()
+        assertNotSame(next.audio, rebuilt.audio)
+        assertEquals(0, next.audio.latencyFrames)
+        rebuilt.configure()
+        assertFalse(rebuilt.centreImpulseComesFromRight())
+        media.release()
+        media.headPoseSink.push(0f, 0f, 0f, 0f, 0f, 0f, 1f)
+        assertEquals(0, rebuilt.audio.latencyFrames)
     }
 
     @Test fun warmSwitchWaitsForPostSeekReadyBeforeSwappingSurfaceAndReleasingOld() = runTest {
@@ -285,6 +375,9 @@ class BiliMediaPlayerControllerTest {
         kotlinx.coroutines.delay(100)
 
         // After next.seekTo(13_500L), next enters STATE_BUFFERING; old MUST remain active and unreleased.
+        assertNotSame(old.audio, next.audio)
+        assertTrue(old.audio.isSelected)
+        assertFalse(next.audio.isSelected)
         assertEquals(listOf(13_500L), next.seeks)
         assertEquals(Player.STATE_BUFFERING, next.state)
         assertEquals(0, old.releases)
@@ -299,9 +392,128 @@ class BiliMediaPlayerControllerTest {
         assertNotNull(next.listener)
         assertEquals(13_500L, next.position)
         assertTrue(next.play)
+        assertFalse(old.audio.isSelected)
+        assertTrue(next.audio.isSelected)
+        media.release()
+        assertFalse(next.audio.isSelected)
+        assertEquals(1, next.releases)
     }
 
-    @Test fun warmSwitchPostSeekTimeoutAbortsAndFallsBackToStandardPrepare() = runTest {
+    private suspend fun expectRetainedStream(info: PlayStreamInfo) {
+        val error = runCatching { media.load(info, 112, switching = true) }.exceptionOrNull()
+        assertTrue("Expected retained source, got $error", error is QualitySwitchUnavailable)
+    }
+
+    @Test fun initialWarmTimeoutKeeps720SourceAudioListenerAndStageGeneration() = runTest {
+        val base = PlayStreamInfo("video", 1L, 64, emptyList(),
+            listOf(DashStream(64, primary, listOf(backup))), emptyList())
+        media.load(base, 64)
+        val old = decoders.single()
+        val originalListener = old.listener
+        val next = Decoder().apply { state = Player.STATE_BUFFERING }
+        createDecoder = { next }
+        val texture = SurfaceTexture(0)
+        val surface = Surface(texture)
+        try {
+            media.attachSurface(surface)
+            val generation = media.cinemaVideo(surface).generation
+            val high = base.copy(currentQn = 112, videoStreams = listOf(DashStream(112, "https://example.org/plus")))
+            val switching = launch(start = CoroutineStart.UNDISPATCHED) { expectRetainedStream(high) }
+            repeat(8) {
+                kotlinx.coroutines.delay(990)
+                old.position += 990L
+                assertTrue(old.play && old.audio.isSelected)
+                assertFalse(next.audio.isSelected)
+                assertEquals(0, next.releases)
+            }
+            switching.join()
+            assertEquals(1, next.releases)
+            assertEquals(0, old.releases)
+            assertEquals(1, old.prepares)
+            assertEquals(listOf(primary), old.urls)
+            assertSame(originalListener, old.listener)
+            assertSame(surface, old.surface)
+            assertEquals(generation, media.cinemaVideo(surface).generation)
+            assertTrue(old.play && old.audio.isSelected)
+            // A later failure must still consult the old 720P plan.
+            old.fail(PlaybackException("network", null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED))
+            assertEquals(listOf(primary, backup), old.urls)
+        } finally {
+            media.detachSurface(surface)
+            surface.release()
+            texture.release()
+        }
+    }
+
+    @Test fun slowPrimaryTriesOneMirrorOffRouteBeforeHandoffAtTheLivePosition() = runTest {
+        load()
+        val old = decoders.single()
+        val stalled = Decoder().apply { state = Player.STATE_BUFFERING }
+        val mirror = Decoder().apply { state = Player.STATE_BUFFERING }
+        val candidates = listOf(stalled, mirror).iterator()
+        createDecoder = { candidates.next() }
+        val high = PlayStreamInfo("video", 1L, 112, emptyList(),
+            listOf(DashStream(112, "https://example.org/plus", listOf(backup))), emptyList())
+        val switching = launch(start = CoroutineStart.UNDISPATCHED) {
+            assertEquals(112, media.load(high, 112, switching = true))
+        }
+        kotlinx.coroutines.delay(8_100)
+        assertEquals(1, stalled.releases)
+        assertEquals(listOf(backup), mirror.urls)
+        assertTrue(old.play && old.audio.isSelected)
+        assertEquals(1, old.prepares)
+        assertFalse(mirror.audio.isSelected)
+        old.position = 10_000L
+        mirror.state = Player.STATE_READY
+        switching.join()
+        assertEquals(10_000L, mirror.position)
+        assertTrue(mirror.play && mirror.audio.isSelected)
+        assertEquals(1, old.releases)
+    }
+
+    @Test fun failedCandidateAndMissingDashAudioNeverResetTheAudibleSource() = runTest {
+        load()
+        val old = decoders.single()
+        val high = PlayStreamInfo("video", 1L, 112, emptyList(),
+            listOf(DashStream(112, "https://example.org/plus")), emptyList())
+        createDecoder = { Decoder().apply {
+            failure = PlaybackException("offline", null, PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+        } }
+        expectRetainedStream(high)
+        createDecoder = { Decoder() }
+        expectRetainedStream(high.copy(audioStreams = listOf(DashStream(30280, "https://example.org/audio"))))
+        assertEquals(1, decoders.last().trackChecks)
+        assertEquals(listOf(primary), old.urls)
+        assertEquals(1, old.prepares)
+        assertTrue(old.play && old.audio.isSelected)
+        assertEquals(listOf(0, 1, 1), decoders.map { it.releases })
+    }
+
+    @Test fun missingHiResSelectionSkipsItsMirrorsAndHandsOffOnlyToSelectedAac() = runTest {
+        load()
+        val old = decoders.single()
+        val missing = Decoder()
+        val aac = Decoder().apply {
+            val format = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_AAC).build()
+            tracks = Tracks(listOf(Tracks.Group(TrackGroup(format), false, intArrayOf(C.FORMAT_HANDLED), booleanArrayOf(true))))
+        }
+        val candidates = listOf(missing, aac).iterator()
+        createDecoder = { candidates.next() }
+        val high = PlayStreamInfo("video", 1L, 112, emptyList(),
+            listOf(DashStream(112, "https://example.org/plus")),
+            listOf(
+                DashStream(30251, "https://example.org/flac", listOf(backup), codecs = "flac"),
+                DashStream(30280, "https://example.org/aac", codecs = "mp4a.40.2"),
+            ))
+        assertEquals(112, media.load(high, 112, switching = true, preferHiResAudio = true))
+        assertEquals(1, missing.trackChecks)
+        assertEquals(1, missing.releases)
+        assertEquals(1, old.releases)
+        assertTrue(aac.play && aac.audio.isSelected)
+        assertEquals("AAC", media.playback.value.formatStats.audioCodec)
+    }
+
+    @Test fun warmSwitchPostSeekTimeoutAbortsWithoutPreparingOverTheOldTrack() = runTest {
         load()
         val old = decoders.single()
         old.play = true
@@ -315,12 +527,12 @@ class BiliMediaPlayerControllerTest {
             listOf(DashStream(112, "https://example.org/1080p-plus")), emptyList())
 
         val switching = launch(start = CoroutineStart.UNDISPATCHED) {
-            media.load(highBitrate, 112, switching = true)
+            expectRetainedStream(highBitrate)
         }
         kotlinx.coroutines.delay(50)
         old.position = 24_000L
         next.state = Player.STATE_READY
-        // Never leave STATE_BUFFERING after seekTo -> must time out, release next, keep old, and call prepare().
+        // A timed out seek releases only the candidate.
         switching.join()
 
         assertFalse(switching.isCancelled)
@@ -328,8 +540,8 @@ class BiliMediaPlayerControllerTest {
         assertEquals(1, next.releases)
         assertEquals(0, old.releases)
         assertNotNull(old.listener)
-        assertEquals(listOf(primary, "https://example.org/1080p-plus"), old.urls)
-        assertEquals(2, old.prepares)
+        assertEquals(listOf(primary), old.urls)
+        assertEquals(1, old.prepares)
         assertEquals(24_000L, old.position)
         assertTrue(old.play)
     }
@@ -463,7 +675,7 @@ class BiliMediaPlayerControllerTest {
         assertTrue(next.play)
     }
 
-    @Test fun warmSwitchFallsBackWhenDriftRemainsExcessiveAfterCalibration() = runTest {
+    @Test fun warmSwitchRetainsPlayingSourceWhenDriftRemainsExcessiveAfterCalibration() = runTest {
         load()
         val old = decoders.single()
         old.play = true
@@ -477,7 +689,7 @@ class BiliMediaPlayerControllerTest {
             listOf(DashStream(112, "https://example.org/1080p-plus")), emptyList())
 
         val switching = launch(start = CoroutineStart.UNDISPATCHED) {
-            media.load(highBitrate, 112, switching = true)
+            expectRetainedStream(highBitrate)
         }
         kotlinx.coroutines.delay(50)
         old.position = 13_500L
@@ -500,7 +712,7 @@ class BiliMediaPlayerControllerTest {
         assertEquals(listOf(13_500L, 15_300L), next.seeks)
         assertEquals(1, next.releases)
         assertEquals(0, old.releases)
-        assertEquals(2, old.prepares)
+        assertEquals(1, old.prepares)
         assertEquals(16_500L, old.position)
         assertTrue(old.play)
     }
@@ -521,7 +733,7 @@ class BiliMediaPlayerControllerTest {
             listOf(DashStream(112, "https://example.org/1080p-plus")), emptyList())
 
         val switching = launch(start = CoroutineStart.UNDISPATCHED) {
-            media.load(highBitrate, 112, switching = true)
+            expectRetainedStream(highBitrate)
         }
         kotlinx.coroutines.delay(50)
         old.position = 63_000L
@@ -535,12 +747,12 @@ class BiliMediaPlayerControllerTest {
         next.state = Player.STATE_READY
         switching.join()
 
-        // Must abort warm switch immediately and prepare at 600s, never swallowing the scrub back to 63s.
+        // Keep the user's seek on the original player without another prepare.
         assertFalse(switching.isCancelled)
         assertEquals(listOf(63_000L), next.seeks)
         assertEquals(1, next.releases)
         assertEquals(0, old.releases)
-        assertEquals(2, old.prepares)
+        assertEquals(1, old.prepares)
         assertEquals(600_000L, old.position)
         assertTrue(old.play)
     }

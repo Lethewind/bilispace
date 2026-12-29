@@ -16,7 +16,11 @@ internal object DiagnosticsHook {
 
 // Only fixed events, enum names, numbers and exception types may reach the device log.
 internal fun diagnostic(event: String, error: Throwable? = null) {
-    runCatching { Log.i("BiliSpace", diagnosticLine(event, error)) }
+    val line = diagnosticLine(event, error)
+    runCatching { Log.i("BiliSpace", line) }
+    if (event.startsWith("acoustics ")) {
+        runCatching { Log.i("PicoAcoustics", line) }
+    }
     runCatching { DiagnosticsHook.sink?.onEvent(event, error) }
 }
 

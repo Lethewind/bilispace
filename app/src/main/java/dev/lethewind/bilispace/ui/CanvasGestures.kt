@@ -1,7 +1,5 @@
 package dev.lethewind.bilispace.ui
 
-import android.content.Context
-import android.media.AudioManager
 import android.os.SystemClock
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
@@ -20,39 +18,12 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.PlayerUiState
 import dev.lethewind.bilispace.state.LocalPlaybackPositionMs
 import kotlinx.coroutines.delay
 import kotlin.math.roundToInt
-
-internal class MusicVolume(private val service: AudioManager?) {
-    private val stream = AudioManager.STREAM_MUSIC
-    private val range = runCatching {
-        service?.takeUnless { it.isVolumeFixed }?.let {
-            VolumeRange(it.getStreamMinVolume(stream), it.getStreamMaxVolume(stream)).takeIf { r -> r.max > r.min }
-        }
-    }.getOrNull()
-    private var lastIndex: Int? = null
-
-    fun read(): Float? = runCatching {
-        range?.fraction(checkNotNull(service).getStreamVolume(stream).also { lastIndex = it })
-    }.getOrNull()
-
-    fun apply(level: Float): Float? {
-        val steps = range ?: return null
-        val target = steps.index(level)
-        return runCatching {
-            if (target != lastIndex) {
-                checkNotNull(service).setStreamVolume(stream, target, 0)
-                read()
-            } else steps.fraction(target)
-        }.getOrNull()
-    }
-}
 
 private data class Hint(val text: String, val level: Float? = null, val held: Boolean = false, val nonce: Long = 0L)
 
@@ -78,10 +49,6 @@ internal fun BoxScope.CanvasGestures(
     val tap by rememberUpdatedState(onTap)
     val drag by rememberUpdatedState(onDrag)
     val feedback = rememberBiliFeedback()
-    val context = LocalContext.current
-    val volume = remember(context) {
-        MusicVolume(runCatching { context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager }.getOrNull())
-    }
     val currentBrightness by rememberUpdatedState(brightness)
     var seek by remember { mutableStateOf<Pair<Long, Long>?>(null) }
     var hint by remember { mutableStateOf<Hint?>(null) }
@@ -125,15 +92,17 @@ internal fun BoxScope.CanvasGestures(
                     return@awaitEachGesture
                 }
                 val origin = down.position
-                val slop = maxOf(24.dp.toPx(), viewConfiguration.touchSlop)
+                val slop = maxOf(12.dp.toPx(), viewConfiguration.touchSlop)
                 val router = PlayerGestureRouter(
                     origin.x, size.width, size.height, slop,
                     playhead(), if (current.canSeek) current.durationMs else 0L,
-                    currentBrightness, if (origin.x >= size.width * .7f) volume.read() else null,
+                    currentBrightness, current.playerVolume,
                 )
+                val session = current.gestureSession
                 var released = false
                 var moved = false
                 var awaitingHold = current.isPlaying
+                var holdBase = 2f
                 val deadline = down.uptimeMillis + BOOST_HOLD_MS
                 try {
                     while (true) {
@@ -150,6 +119,7 @@ internal fun BoxScope.CanvasGestures(
                                 down.consume()
                                 blockedUntil = SystemClock.uptimeMillis() + TAP_BLOCK_MS
                                 hint = null
+                                holdBase = boost
                                 boostSpeed = boost
                                 latestActions.setTemporarySpeed(boost)
                             }
@@ -161,12 +131,18 @@ internal fun BoxScope.CanvasGestures(
                             event.changes.forEach { it.consume() }
                             break
                         }
-                        if (boostSpeed != null) {
+                        val delta = change.position - origin
+                        val boost = boostSpeed
+                        if (boost != null) {
                             change.consume()
-                            if (!change.pressed) break
+                            if (!change.pressed || !delta.y.isFinite()) break
+                            val next = holdSpeed(holdBase, delta.y, size.height, slop)
+                            if (next != boost) {
+                                boostSpeed = next
+                                latestActions.setTemporarySpeed(next)
+                            }
                             continue
                         }
-                        val delta = change.position - origin
                         if (!delta.x.isFinite() || !delta.y.isFinite()) {
                             change.consume()
                             break
@@ -181,14 +157,17 @@ internal fun BoxScope.CanvasGestures(
                             change.consume()
                             blockedUntil = SystemClock.uptimeMillis() + TAP_BLOCK_MS
                             when (router.axis) {
-                                DragAxis.SEEK -> seek = router.targetMs?.let { it to router.startMs }
+                                DragAxis.SEEK -> {
+                                    seek = router.targetMs?.let { it to router.startMs }
+                                    hint = if (router.releaseCancelsSeek) Hint("松开取消定位", held = true) else null
+                                }
                                 DragAxis.BRIGHTNESS -> router.level?.let {
                                     onBrightness(it)
                                     hint = Hint("亮度", it, held = true)
                                 }
                                 DragAxis.VOLUME -> {
-                                    val actual = router.level?.let(volume::apply)
-                                    hint = Hint(if (actual == null) "音量不可调" else "音量", actual, held = true)
+                                    router.level?.let { latestActions.setPlayerVolume(it, preview = true) }
+                                    hint = Hint(if (current.isMuted) "播放器音量 · 静音中" else "播放器音量", router.level, held = true)
                                 }
                                 else -> Unit
                             }
@@ -204,13 +183,14 @@ internal fun BoxScope.CanvasGestures(
                     if (moved || !released) {
                         blockedUntil = SystemClock.uptimeMillis() + TAP_BLOCK_MS
                         seek = null
+                        if (router.axis == DragAxis.VOLUME && session == current.gestureSession) {
+                            router.level?.let { latestActions.setPlayerVolume(it, preview = !released) }
+                        }
                         if (!released) {
                             hint = null
-                            router.level?.let {
-                                if (router.axis == DragAxis.BRIGHTNESS) onBrightness(it) else volume.apply(it)
-                            }
+                            if (router.axis == DragAxis.BRIGHTNESS) router.level?.let(onBrightness)
                         } else {
-                            hint = hint?.copy(held = false)
+                            hint = if (router.axis == DragAxis.SEEK) null else hint?.copy(held = false)
                             target?.let(latestActions::seekTo)
                         }
                     }
@@ -252,7 +232,7 @@ internal fun BoxScope.CanvasGestures(
 
     val opacity by animateFloatAsState(if (show) 1f else 0f, tween(160), label = "gesture-hint")
     Box(Modifier.align(Alignment.TopCenter).fillMaxHeight(.7f), contentAlignment = Alignment.Center) {
-        seek?.let { (target, start) ->
+        if (hint == null) seek?.let { (target, start) ->
             ScrubPreviewCard(target, videoshot, deltaMs = target - start, chapters = state.chapters)
         }
         hint?.let { h ->

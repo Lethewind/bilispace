@@ -3,13 +3,17 @@ package dev.lethewind.bilispace.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.SystemClock
+import android.view.MotionEvent
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
+import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.api.BiliApiClient
 import dev.lethewind.bilispace.model.*
 import dev.lethewind.bilispace.state.BiliSpaceController
@@ -48,6 +52,92 @@ class BrowseStateRetentionTest : VisualWindowTest() {
     private fun type(value: String) {
         assertTrue(field().config[SemanticsActions.SetText].action!!(AnnotatedString(value)))
         settle()
+    }
+
+    private fun tab(label: String) = generateSequence(text(label)) { it.parent }
+        .first { it.config.contains(SemanticsActions.OnClick) }
+
+    @Test @Config(qualifiers = "zh-rCN-w1360dp-h910dp-land-xhdpi")
+    fun headsetTabTargetsClearTheSystemDragHandle() = verifyTabTaps()
+
+    @Test @Config(qualifiers = "zh-rCN-w1320dp-h800dp-land-xhdpi")
+    fun launchWindowTabTargetsClearTheSystemDragHandle() = verifyTabTaps()
+
+    @Test @Config(qualifiers = "zh-rCN-w720dp-h480dp-land-xhdpi")
+    fun shallowHeadsetWindowPlacesTabsBesideTheHandle() = verifyTabTaps()
+
+    private fun verifyTabTaps() {
+        data.browse = data.browse.copy(activeTab = MainNavTab.POPULAR,
+            user = UserProfile(42, "观众", "", level = 1), librarySubTab = LibrarySubTab.WATCH_LATER)
+        data.extra = data.extra.copy(selectedPopularRid = VideoCategory.MUSIC.rid)
+        val taps = mutableListOf<String>()
+        val actions = object : BiliSpaceActions by browseActions {
+            override fun selectLibrarySubTab(tab: LibrarySubTab) { taps += tab.label }
+        }
+        val callbacks = data.callbacks.copy(onPopularCategorySelect = { taps += it.label })
+        window({ MainBrowseWindow(data.browse, actions, v2 = data.extra, v2Callbacks = callbacks) }) {
+            for (label in listOf("全部", "历史记录")) {
+                val bounds = tab(label).boundsInRoot
+                println("tab $label window=${view.width}x${view.height} bounds=$bounds")
+                if (BuildConfig.FLAVOR == "spatial") {
+                    assertTrue("$label $bounds", bounds.left > 600f && bounds.width >= 120f)
+                } else {
+                    assertTrue(bounds.center.y < 208f)
+                }
+                tap(bounds.center)
+                assertEquals(label, taps.last())
+                data.browse = data.browse.copy(activeTab = MainNavTab.LIBRARY)
+                settle()
+            }
+            assertEquals(listOf("全部", "历史记录"), taps)
+        }
+    }
+
+    @Test fun firstTapOnAllUsesTheWholePopularTabWhileMusicLoads() {
+        data.browse = data.browse.copy(activeTab = MainNavTab.POPULAR, popularLoading = true)
+        data.extra = data.extra.copy(selectedPopularRid = VideoCategory.MUSIC.rid)
+        val selected = mutableListOf<Int>()
+        val callbacks = data.callbacks.copy(onPopularCategorySelect = {
+            selected += it.rid
+            data.extra = data.extra.copy(selectedPopularRid = it.rid)
+        })
+        window({ MainBrowseWindow(data.browse, browseActions, v2 = data.extra, v2Callbacks = callbacks) }) {
+            assertTrue(tab("音乐").config[SemanticsProperties.Selected])
+            val bounds = tab("全部").boundsInRoot
+            tap(Offset(bounds.left + 3f, bounds.top + 3f))
+            assertEquals(listOf(VideoCategory.ALL.rid), selected)
+            assertTrue(tab("全部").config[SemanticsProperties.Selected])
+            assertFalse(tab("音乐").config[SemanticsProperties.Selected])
+        }
+    }
+
+    @Test fun firstHistoryPressSurvivesPointerDriftWhenLibraryTabsFit() {
+        data.browse = data.browse.copy(
+            activeTab = MainNavTab.LIBRARY, user = UserProfile(42, "观众", "", level = 1),
+            librarySubTab = LibrarySubTab.WATCH_LATER, watchLaterItems = data.cards, libraryLoading = true,
+        )
+        val selected = mutableListOf<LibrarySubTab>()
+        val actions = object : BiliSpaceActions by browseActions {
+            override fun selectLibrarySubTab(tab: LibrarySubTab) {
+                selected += tab
+                data.browse = data.browse.copy(librarySubTab = tab)
+            }
+        }
+        window({ MainBrowseWindow(data.browse, actions, v2 = data.extra, v2Callbacks = data.callbacks) }) {
+            assertTrue(tab("稍后再看").config[SemanticsProperties.Selected])
+            val center = tab("历史记录").boundsInRoot.center
+            val start = SystemClock.uptimeMillis()
+            touch(start, MotionEvent.ACTION_DOWN, center)
+            touch(start, MotionEvent.ACTION_MOVE, center + Offset(14f, 0f))
+            touch(start, MotionEvent.ACTION_UP, center + Offset(14f, 0f))
+            assertEquals(listOf(LibrarySubTab.HISTORY), selected)
+            assertTrue(tab("历史记录").config[SemanticsProperties.Selected])
+            assertFalse(tab("稍后再看").config[SemanticsProperties.Selected])
+            tap("稍后再看")
+            val bounds = tab("历史记录").boundsInRoot
+            tap(Offset(bounds.left + 3f, bounds.bottom - 3f))
+            assertEquals(listOf(LibrarySubTab.HISTORY, LibrarySubTab.WATCH_LATER, LibrarySubTab.HISTORY), selected)
+        }
     }
 
     @Test fun gridsReturnToTheRowTheyWereLeftAt() {
@@ -117,6 +207,69 @@ class BrowseStateRetentionTest : VisualWindowTest() {
             data.browse = data.browse.copy(popularItems = feed("乙", 20), popularLoading = false)
             settle()
             assertEquals(0, firstVisible("乙"))
+        }
+    }
+
+    @Test fun reselectLibraryResetsTheVisibleHistoryAndVinylLists() {
+        val cards = feed("专辑")
+        val history = cards.mapIndexed { index, video ->
+            LocalHistoryEntry(video.bvid, video.title, "", video.authorName, 90, 0, 200L - index, index + 1L)
+        }
+        data.browse = data.browse.copy(activeTab = MainNavTab.LIBRARY, localHistory = history)
+        window({ MainBrowseWindow(data.browse, browseActions, v2 = data.extra, v2Callbacks = data.callbacks) }) {
+            fun offset() = nodes.filter { it.config.contains(SemanticsActions.ScrollToIndex) }
+                .maxBy { it.boundsInRoot.height }.config[SemanticsProperties.VerticalScrollAxisRange].value()
+            fun returnToTop() {
+                scroll(1800f)
+                assertTrue(offset() > 0f)
+                tap("我的")
+                settle(900)
+                assertEquals(0f, offset(), 0f)
+            }
+            returnToTop()
+            data.browse = data.browse.copy(user = UserProfile(7, "听众", ""), librarySubTab = LibrarySubTab.FAVORITES,
+                favFolders = listOf(FavoriteFolder(8, "音乐", 60)), selectedFavFolderId = 8, favItems = cards)
+            settle()
+            tap("黑胶架")
+            returnToTop()
+            scroll(1800f)
+            tap(icon("刷新").boundsInRoot.center)
+            settle(900)
+            assertEquals(0f, offset(), 0f)
+        }
+    }
+
+    @Test fun shortVinylShelfCanRetryTwiceAndFilteringShowsItsScope() {
+        val cards = feed("唱片", 2)
+        data.browse = data.browse.copy(activeTab = MainNavTab.LIBRARY, user = UserProfile(7, "听众", ""),
+            librarySubTab = LibrarySubTab.FAVORITES, favFolders = listOf(FavoriteFolder(8, "音乐", 40)),
+            selectedFavFolderId = 8, favItems = cards, libraryHasMore = true)
+        var attempts = 0
+        val actions = object : BiliSpaceActions by browseActions {
+            override fun loadMoreCurrentTab() {
+                if (!data.browse.libraryAppendFailed) return
+                attempts++
+                if (attempts == 2) data.browse = data.browse.copy(
+                    favItems = cards + feed("下一页", 2), libraryAppendFailed = false)
+            }
+        }
+        window({ MainBrowseWindow(data.browse, actions, v2 = data.extra, v2Callbacks = data.callbacks) }) {
+            tap("黑胶架")
+            data.browse = data.browse.copy(libraryAppendFailed = true)
+            settle()
+            assertEquals(0, attempts)
+            repeat(2) { tap("加载失败，重试更多唱片") }
+            assertEquals(2, attempts)
+            assertTrue(texts("加载失败，重试更多唱片").isEmpty())
+            type("下一页")
+            text("仅筛选已加载的内容")
+            text("继续加载")
+            text("下一页-0")
+            data.browse = data.browse.copy(librarySubTab = LibrarySubTab.BANGUMI)
+            settle()
+            type("作品")
+            text("仅筛选已加载的内容")
+            text("继续加载")
         }
     }
 
@@ -228,7 +381,7 @@ class BrowseStateRetentionTest : VisualWindowTest() {
         val actions = object : BiliSpaceActions by data {
             override fun refreshQrCode() { refreshes++ }
         }
-        data.browse = data.browse.copy(qrLogin = QrLoginState(true, method = LoginMethod.LAN_COMPANION, lanUrl = "http://lan.test"))
+        data.browse = data.browse.copy(qrLogin = QrLoginState(true, method = LoginMethod.LAN_COMPANION, lanUrl = "http://192.0.2.1"))
         data.extra = data.extra.copy(loginMethod = UiLoginMethod.LAN_COMPANION)
         window({ MainBrowseWindow(data.browse, actions, v2 = data.extra, v2Callbacks = data.callbacks) }) {
             // What the controller publishes after a confirmed login.

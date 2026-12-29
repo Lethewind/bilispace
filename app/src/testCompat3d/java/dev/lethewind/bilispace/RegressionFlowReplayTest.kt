@@ -77,7 +77,7 @@ class FlowCall {
 @RunWith(RobolectricTestRunner::class)
 @Config(
     sdk = [35], qualifiers = "zh-rCN-w1320dp-h800dp-land-xhdpi",
-    shadows = [FlowCall::class, SpatialNavigationProbe::class],
+    shadows = [FlowCall::class],
     // The extra package gives this class its own sandbox. Compose keeps its snapshot notifier in a static bound to
     // the first test's looper, so two Activity tests sharing a sandbox can stop each other from recomposing.
     instrumentedPackages = ["okhttp3.internal.connection", "dev.lethewind.bilispace.qa"],
@@ -101,7 +101,7 @@ class RegressionFlowReplayTest {
             idle(400)
 
             // Children before parents, like PicoCU's @ref order. Nodes without bounds are not on screen.
-            fun nodes() = decor.descendants.filterIsInstance<RootForTest>().toList()
+            fun nodes() = decor.descendants.filterIsInstance<RootForTest>().onEach { it.measureAndLayoutForTest() }.toList()
                 .flatMap { it.semanticsOwner.unmergedRootSemanticsNode.walk() }.filter { it.layoutInfo.isPlaced && !it.boundsInRoot.isEmpty }
             fun find(selector: JsonObject): SemanticsNode? {
                 val (kind, value) = selector.entries.single().let { it.key to it.value.jsonPrimitive.content }

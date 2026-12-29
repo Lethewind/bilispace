@@ -44,7 +44,6 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.DanmakuSettings
@@ -236,7 +235,7 @@ internal fun QualityPanel(
                         .width(320.dp)
                         .heightIn(min = BiliTokens.HitMin)
                         .clip(RoundedCornerShape(BiliTokens.ControlRadius))
-                        .background(if (selected) palette.pinkSoft else Color.Transparent)
+                        .background(if (selected) palette.selectFill else Color.Transparent)
                         .semantics { this.selected = selected }
                         .biliClickable(radius = BiliTokens.ControlRadius, cue = BiliCue.Select, role = Role.RadioButton) { onSelect(option.qn) }
                         .padding(horizontal = 16.dp),
@@ -245,11 +244,11 @@ internal fun QualityPanel(
                     Text(
                         text = option.label,
                         style = BiliType.body().copy(fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium),
-                        color = if (selected) palette.pinkInk else palette.primaryInk,
+                        color = palette.primaryInk,
                         modifier = Modifier.weight(1f),
                     )
                     if (option.needsVip) {
-                        BiliPill(text = "大会员", container = palette.pinkSoft, content = palette.pinkInk)
+                        BiliPill(text = "大会员", container = palette.controlFill, content = palette.pinkInk)
                         Spacer(Modifier.width(8.dp))
                     } else if (option.needsLogin) {
                         BiliPill(text = "登录", container = palette.blueSoft, content = palette.blueInk)
@@ -304,6 +303,10 @@ internal fun DanmakuSettingsPanel(
             }
             Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth().padding(start = 4.dp)) {
                 Text("弹幕设置", style = BiliType.subtitle(), color = palette.primaryInk, modifier = Modifier.weight(1f))
+                BiliChoiceChip("防遮挡", settings.protectPicture, {
+                    onChange { it.copy(protectPicture = !it.protectPicture) }
+                }, minHeight = MenuHit)
+                Spacer(Modifier.width(12.dp))
                 Text(if (settings.enabled) "已开启" else "已关闭", style = BiliType.meta(), color = palette.tertiaryInk)
                 Spacer(Modifier.width(12.dp))
                 SpatialTooltipBox(if (settings.enabled) "关闭弹幕" else "开启弹幕") {
@@ -347,8 +350,8 @@ private fun DanmakuFilters(
     Column(modifier, verticalArrangement = Arrangement.spacedBy(6.dp)) {
         SettingRow(
             "同屏上限",
-            listOf("24" to 24f, "48" to 48f, "96" to 96f, "不限" to 300f),
-            settings.maxOnScreen.toFloat(),
+            listOf(24, 48, 96, DanmakuSettings.MAX_ON_SCREEN).map { it.toString() to it.toFloat() },
+            settings.screenLimit.toFloat(),
         ) { v -> onChange { it.copy(maxOnScreen = v.toInt()) } }
         OptionRow("弹幕类型") {
             DanmakuOption("顶部弹幕", "顶部", settings.showTop) { onChange { it.copy(showTop = !it.showTop) } }

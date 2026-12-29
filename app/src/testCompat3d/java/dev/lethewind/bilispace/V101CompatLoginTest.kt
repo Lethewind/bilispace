@@ -20,7 +20,7 @@ import java.time.Duration
 @RunWith(RobolectricTestRunner::class)
 @Config(
     sdk = [35], qualifiers = "zh-rCN-w1360dp-h820dp-land-xhdpi",
-    shadows = [OfflineCall::class, SpatialNavigationProbe::class],
+    shadows = [OfflineCall::class],
     // The extra package gives this class its own sandbox. Compose's frame dispatcher is static and stays
     // bound to the first Activity's looper, so a second Activity test in one sandbox never draws.
     instrumentedPackages = ["okhttp3.internal.connection", "dev.lethewind.bilispace.isolated"],
@@ -50,7 +50,7 @@ class V101CompatLoginTest {
             val activity = lifecycle.get()
             val controller = (activity.application as Compat3dApp).controller
             val decor = activity.window.decorView as ViewGroup
-            fun nodes() = decor.descendants.filterIsInstance<RootForTest>().first()
+            fun nodes() = decor.descendants.filterIsInstance<RootForTest>().onEach { it.measureAndLayoutForTest() }.first()
                 .semanticsOwner.unmergedRootSemanticsNode.walk()
             fun has(label: String) = nodes().any {
                 !it.boundsInRoot.isEmpty && (it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == label } == true ||

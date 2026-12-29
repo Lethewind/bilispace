@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -21,7 +20,6 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -38,24 +36,23 @@ import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
+import dev.lethewind.bilispace.cinema.CinemaProgress
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.CompanionTab
 import dev.lethewind.bilispace.model.PlayerUiState
@@ -100,14 +97,16 @@ internal fun resolveAmbientSubtitles(
     }
 }
 
-private val AmbientNightTop = Color(0xFF070910)
-private val AmbientNightBottom = Color(0xFF101420)
-private val AmbientCardBg = Color(0xCC161A27)
-private val AmbientPillBg = Color(0x22FFFFFF)
-private val AmbientInkWarm = Color(0xFFF3F4F8)
-private val AmbientInkMuted = Color(0xFF9EA6BA)
-private val AmbientVinylDark = Color(0xFF0E1016)
-private val AmbientVinylGroove = Color(0x28FFFFFF)
+private val AmbientNightTop = Color(0xFF08090C)
+private val AmbientNightBottom = Color(0xFF13151B)
+/** One faint plate for every group on this stage. No outlines: the light edge does the separating. */
+private val AmbientPlate = Color(0x0FFFFFFF)
+private val AmbientPillBg = Color(0x14FFFFFF)
+private val AmbientInkWarm = Color(0xFFF4F3F0)
+private val AmbientInkMuted = Color(0xFFA3A6AF)
+
+private fun Modifier.ambientPlate(radius: Dp): Modifier =
+    clip(RoundedCornerShape(radius)).background(AmbientPlate).biliRimHighlight(Color(0x40FFFFFF), radius)
 
 /**
  * Eye-care low-brightness spatial vinyl turntable stage for "躺平音频化" mode.
@@ -142,21 +141,22 @@ internal fun AmbientAudioStage(
             val wide = containerWidth >= 740.dp && maxHeight >= 420.dp
             val compactHeight = maxHeight < 460.dp
             val discSize = when {
+                wide && containerWidth >= 1080.dp && maxHeight >= 760.dp -> 372.dp
                 wide && maxHeight >= 580.dp -> 252.dp
                 wide -> 208.dp
                 compactHeight -> 132.dp
                 else -> 176.dp
             }
 
-            // Subtle ambient sakura-pink aura behind the vinyl deck — kept dim for dark-room comfort.
+            // A dim warm lamp over the deck, kept low for dark-room comfort.
             Canvas(Modifier.fillMaxSize()) {
                 val center = if (wide) Offset(size.width * 0.28f, size.height * 0.48f)
                 else Offset(size.width * 0.5f, size.height * 0.34f)
                 drawCircle(
                     brush = Brush.radialGradient(
                         colors = listOf(
-                            BiliSpatialPalettes.Pink.copy(alpha = 0.11f),
-                            Color(0xFF1D243B).copy(alpha = 0.08f),
+                            Color(0x24E9DCCB),
+                            Color(0x0DE9DCCB),
                             Color.Transparent,
                         ),
                         center = center,
@@ -222,7 +222,7 @@ internal fun AmbientAudioStage(
                                 .verticalScroll(rememberScrollState()),
                             verticalArrangement = Arrangement.spacedBy(16.dp),
                         ) {
-                            AmbientSubtitleCard(subtitles = subtitles, spinning = spinning)
+                            AmbientSubtitleCard(state, subtitles, spinning, actions)
                             AmbientSleepTimerBar(
                                 current = state.sleepTimerOption,
                                 remainingSec = state.sleepTimerRemainingSec,
@@ -245,7 +245,7 @@ internal fun AmbientAudioStage(
                             spinning = spinning,
                             size = discSize,
                         )
-                        AmbientSubtitleCard(subtitles = subtitles, spinning = spinning)
+                        AmbientSubtitleCard(state, subtitles, spinning, actions)
                         AmbientSleepTimerBar(
                             current = state.sleepTimerOption,
                             remainingSec = state.sleepTimerRemainingSec,
@@ -259,8 +259,11 @@ internal fun AmbientAudioStage(
 
                 AmbientTransportDock(
                     state = state,
-                    positionMs = livePositionMs,
                     compact = containerWidth < 680.dp,
+                    onSeek = {
+                        actions.seekTo(it)
+                        onInteraction()
+                    },
                     onSeekRelative = {
                         actions.seekRelative(it)
                         onInteraction()
@@ -342,14 +345,13 @@ private fun AmbientTopBar(
             Row(
                 modifier = Modifier
                     .clip(CircleShape)
-                    .background(palette.pinkSoft)
-                    .border(1.dp, palette.pink.copy(alpha = 0.45f), CircleShape)
+                    .background(AmbientPillBg)
                     .padding(horizontal = 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp),
             ) {
-                BiliIcon(R.drawable.ic_bili_headphones, tint = palette.pinkInk, size = 16.dp)
-                Text("躺平听播", style = BiliType.caption(), color = palette.pinkInk, maxLines = 1)
+                BiliIcon(R.drawable.ic_bili_headphones, tint = palette.pink, size = 16.dp)
+                Text("躺平听播", style = BiliType.caption(), color = AmbientInkWarm, maxLines = 1)
             }
         }
         Column(modifier = Modifier.weight(1f)) {
@@ -389,7 +391,7 @@ private fun AmbientTopBar(
                 modifier = Modifier.size(iconSize),
                 active = notesActive,
                 accent = palette.pink,
-                container = if (notesActive) palette.pinkSoft else AmbientPillBg,
+                container = if (notesActive) palette.selectFill else AmbientPillBg,
                 contentColor = AmbientInkWarm,
                 iconSize = 20.dp,
             )
@@ -399,7 +401,7 @@ private fun AmbientTopBar(
                     modifier = Modifier
                         .heightIn(min = BiliTokens.HitCompact)
                         .clip(CircleShape)
-                        .background(if (notesActive) palette.pinkSoft else AmbientPillBg)
+                        .background(if (notesActive) palette.selectFill else AmbientPillBg)
                         .biliClickable(radius = BiliTokens.PillRadius, onClick = onOpenNotes)
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -467,7 +469,7 @@ private fun AmbientVinylTurntable(
         if (!spinning) velocityDegPerSec = 0f
     }
     val tonearmDeg by animateFloatAsState(
-        targetValue = if (spinning) 18f else -4f,
+        targetValue = if (spinning) 11f else -8f,
         animationSpec = tween(420),
         label = "vinyl-tonearm",
     )
@@ -478,6 +480,11 @@ private fun AmbientVinylTurntable(
             .semantics { contentDescription = if (spinning) "黑胶唱片旋转中" else "黑胶唱片已暂停" },
         contentAlignment = Alignment.Center,
     ) {
+        // Platter: brushed charcoal rim that stays put under the turning record.
+        Box(
+            Modifier.size(size + 14.dp).shadow(24.dp, CircleShape, ambientColor = Color.Black, spotColor = Color.Black)
+                .background(Brush.verticalGradient(listOf(Color(0xFF34363D), Color(0xFF17181C))), CircleShape),
+        )
         // Rotating vinyl record with cover label
         Box(
             modifier = Modifier
@@ -485,42 +492,11 @@ private fun AmbientVinylTurntable(
                 .graphicsLayer { rotationZ = rotationDeg },
             contentAlignment = Alignment.Center,
         ) {
-            Canvas(Modifier.fillMaxSize()) {
-                val radius = this.size.minDimension / 2f
-                val center = Offset(this.size.width / 2f, this.size.height / 2f)
-                drawCircle(color = AmbientVinylDark, radius = radius, center = center)
-                drawCircle(
-                    brush = Brush.sweepGradient(
-                        0f to Color.Transparent,
-                        0.12f to Color.White.copy(alpha = 0.08f),
-                        0.25f to Color.Transparent,
-                        0.62f to Color.White.copy(alpha = 0.06f),
-                        0.76f to Color.Transparent,
-                        1f to Color.Transparent,
-                    ),
-                    radius = radius * 0.96f,
-                    center = center,
-                )
-                for (ring in listOf(0.94f, 0.86f, 0.78f, 0.70f, 0.62f)) {
-                    drawCircle(
-                        color = AmbientVinylGroove,
-                        radius = radius * ring,
-                        center = center,
-                        style = Stroke(width = 1.2f),
-                    )
-                }
-                drawCircle(
-                    color = BiliSpatialPalettes.Pink.copy(alpha = 0.75f),
-                    radius = radius * 0.50f,
-                    center = center,
-                    style = Stroke(width = 3.dp.toPx()),
-                )
-            }
+            Box(Modifier.fillMaxSize().vinylGrooves())
             Box(
                 modifier = Modifier
-                    .size(size * 0.48f)
-                    .clip(CircleShape)
-                    .border(2.dp, BiliSpatialPalettes.Pink.copy(alpha = 0.65f), CircleShape),
+                    .size(size * 0.38f)
+                    .clip(CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 BiliCoverImage(
@@ -532,13 +508,15 @@ private fun AmbientVinylTurntable(
                 // Center spindle cap
                 Box(
                     modifier = Modifier
-                        .size(size * 0.09f)
-                        .clip(CircleShape)
-                        .background(AmbientNightTop)
-                        .border(2.dp, BiliSpatialPalettes.Pink, CircleShape),
+                        .size(size * 0.045f)
+                        .background(AmbientNightTop, CircleShape)
+                        .border(1.dp, Color.White.copy(alpha = .5f), CircleShape),
                 )
             }
         }
+
+        // The lamp does not turn with the record.
+        Box(Modifier.size(size).vinylSheen(.85f))
 
         // Sleek minimal tonearm on top-right edge
         Canvas(
@@ -553,33 +531,34 @@ private fun AmbientVinylTurntable(
                 x = pivot.x + (cos(rad) * armLength).toFloat(),
                 y = pivot.y + (sin(rad) * armLength).toFloat(),
             )
-            drawCircle(color = Color(0xFF2B3144), radius = 10.dp.toPx(), center = pivot)
-            drawCircle(color = BiliSpatialPalettes.Pink, radius = 4.dp.toPx(), center = pivot)
-            drawLine(
-                color = Color(0xFFD5DAE8),
-                start = pivot,
-                end = tip,
-                strokeWidth = 3.5.dp.toPx(),
-                cap = StrokeCap.Round,
-            )
-            drawCircle(color = BiliSpatialPalettes.Pink, radius = 4.5.dp.toPx(), center = tip)
+            val alloy = Color(0xFFC9CCD3)
+            drawCircle(color = Color(0xFF3A3D45), radius = 13.dp.toPx(), center = pivot)
+            drawCircle(color = Color(0xFF1C1E23), radius = 9.dp.toPx(), center = pivot)
+            // A soft cast shadow lifts the arm off the disc.
+            val drop = Offset(3.dp.toPx(), 5.dp.toPx())
+            drawLine(Color(0x66000000), pivot + drop, tip + drop, 5.dp.toPx(), StrokeCap.Round)
+            drawLine(alloy, pivot, tip, 3.dp.toPx(), StrokeCap.Round)
+            val shell = tip + (pivot - tip) * .12f
+            drawLine(Color(0xFFE9EBF0), shell, tip, 8.dp.toPx(), StrokeCap.Round)
+            drawCircle(color = alloy, radius = 4.dp.toPx(), center = pivot)
+            drawCircle(color = BiliSpatialPalettes.Pink, radius = 2.dp.toPx(), center = tip)
         }
     }
 }
 
 @Composable
 private fun AmbientSubtitleCard(
+    state: PlayerUiState,
     subtitles: AmbientSubtitlePair,
     spinning: Boolean,
+    actions: BiliSpaceActions,
 ) {
     val palette = LocalBiliPalette.current
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(22.dp))
-            .background(AmbientCardBg)
-            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(22.dp))
-            .padding(horizontal = 22.dp, vertical = 18.dp),
+            .ambientPlate(24.dp)
+            .padding(horizontal = 24.dp, vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
@@ -588,18 +567,32 @@ private fun AmbientSubtitleCard(
         ) {
             Box(
                 modifier = Modifier
-                    .size(8.dp)
+                    .size(6.dp)
                     .clip(CircleShape)
                     .background(if (spinning) palette.pink else AmbientInkMuted),
             )
             Text(
                 text = if (spinning) "护眼字幕 · 实时听播" else "已暂停 · 护眼字幕",
                 style = BiliType.caption(),
-                color = if (spinning) palette.pinkInk else AmbientInkMuted,
+                color = AmbientInkMuted,
             )
         }
+        if (!state.hasPart && state.error != null) {
+            AmbientActionPill("视频信息加载失败，点击重试", R.drawable.ic_bili_refresh, onClick = actions::retryPlayback)
+            return@Column
+        }
+        if (state.subtitleLoadFailed) {
+            AmbientActionPill("字幕加载失败，点击重试", R.drawable.ic_bili_refresh, onClick = actions::requestSubtitleCues)
+            return@Column
+        }
         val mainLine = subtitles.current.ifBlank {
-            if (subtitles.next.isNotBlank()) "…" else "暂无字幕 · 可随时点「记一句笔记」标记当前时刻"
+            when {
+                !state.hasPart -> "视频信息加载中…"
+                state.awaitingAccountPlay -> "点击播放后加载字幕"
+                state.subtitleCues == null -> "正在加载字幕…"
+                subtitles.next.isNotBlank() -> "…"
+                else -> "暂无字幕 · 可随时点「记一句笔记」标记当前时刻"
+            }
         }
         Text(
             text = mainLine,
@@ -635,10 +628,8 @@ private fun AmbientSleepTimerBar(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(18.dp))
-            .background(Color(0x99141824))
-            .border(1.dp, Color.White.copy(alpha = 0.08f), RoundedCornerShape(18.dp))
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .ambientPlate(24.dp)
+            .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         Row(
@@ -650,7 +641,7 @@ private fun AmbientSleepTimerBar(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                BiliIcon(R.drawable.ic_bili_history, tint = palette.pinkInk, size = 18.dp)
+                BiliIcon(R.drawable.ic_bili_history, tint = AmbientInkMuted, size = 18.dp)
                 Text("睡眠定时", style = BiliType.meta(), color = AmbientInkWarm)
             }
             val status = when {
@@ -662,7 +653,7 @@ private fun AmbientSleepTimerBar(
             Text(
                 text = status,
                 style = BiliType.mono(),
-                color = if (current != SleepTimerOption.OFF) palette.pinkInk else AmbientInkMuted,
+                color = if (current != SleepTimerOption.OFF) AmbientInkWarm else AmbientInkMuted,
             )
         }
         FlowRow(
@@ -675,12 +666,7 @@ private fun AmbientSleepTimerBar(
                     modifier = Modifier
                         .heightIn(min = 48.dp)
                         .clip(CircleShape)
-                        .background(if (active) palette.pinkSoft else AmbientPillBg)
-                        .border(
-                            width = if (active) 1.5.dp else 1.dp,
-                            color = if (active) palette.pink else Color.White.copy(alpha = 0.10f),
-                            shape = CircleShape,
-                        )
+                        .background(if (active) palette.selectFill else AmbientPillBg)
                         .semantics { selected = active }
                         .biliClickable(radius = BiliTokens.PillRadius, cue = BiliCue.Select, role = Role.RadioButton) {
                             onSelect(option)
@@ -691,7 +677,7 @@ private fun AmbientSleepTimerBar(
                     Text(
                         text = option.label,
                         style = BiliType.meta().copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium),
-                        color = if (active) palette.pinkInk else AmbientInkWarm,
+                        color = if (active) palette.primaryInk else AmbientInkWarm,
                         maxLines = 1,
                     )
                 }
@@ -704,8 +690,8 @@ private fun AmbientSleepTimerBar(
 @Composable
 private fun AmbientTransportDock(
     state: PlayerUiState,
-    positionMs: Long,
     compact: Boolean,
+    onSeek: (Long) -> Unit,
     onSeekRelative: (Long) -> Unit,
     onTogglePlay: () -> Unit,
     onOpenSpeed: () -> Unit,
@@ -713,53 +699,14 @@ private fun AmbientTransportDock(
     onRestoreVideo: () -> Unit,
     palette: BiliSpatialPalette,
 ) {
-    val durationMs = state.durationMs.coerceAtLeast(0L)
-    val fraction = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
-
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(24.dp))
-            .background(Color(0xD9141824))
-            .border(1.dp, Color.White.copy(alpha = 0.10f), RoundedCornerShape(24.dp))
-            .padding(horizontal = if (compact) 14.dp else 22.dp, vertical = 14.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .ambientPlate(28.dp)
+            .padding(horizontal = if (compact) 14.dp else 24.dp)
+            .padding(top = 12.dp, bottom = 16.dp),
     ) {
-        // Calm progress indicator
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            Text(
-                text = formatPlaybackTime(positionMs),
-                style = BiliType.mono(),
-                color = AmbientInkWarm,
-                modifier = Modifier.widthIn(min = 56.dp),
-            )
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(6.dp)
-                    .clip(CircleShape)
-                    .background(Color.White.copy(alpha = 0.16f)),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth(fraction)
-                        .clip(CircleShape)
-                        .background(Brush.horizontalGradient(listOf(palette.pink, BiliGradients.ProgressTip))),
-                )
-            }
-            Text(
-                text = formatPlaybackTime(durationMs),
-                style = BiliType.mono(),
-                color = AmbientInkMuted,
-                textAlign = TextAlign.End,
-                modifier = Modifier.widthIn(min = 56.dp),
-            )
-        }
+        CinemaProgress(state, onSeek = onSeek)
 
         // Large-target controls
         FlowRow(
@@ -768,29 +715,29 @@ private fun AmbientTransportDock(
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
             AmbientActionPill(
-                label = "快退 15s",
+                label = "快退 15s", enabled = state.seekable,
                 icon = R.drawable.ic_bili_rewind,
                 onClick = { onSeekRelative(-15_000L) },
             )
             SpatialTooltipBox(if (state.playbackActive) "暂停" else "播放") {
                 Box(
                     modifier = Modifier
-                        .size(if (compact) 60.dp else 68.dp)
+                        .size(BiliTokens.HitMin)
                         .clip(CircleShape)
-                        .background(palette.pink)
+                        .background(palette.keyFill)
                         .semantics { contentDescription = if (state.playbackActive) "暂停" else "播放" }
                         .biliClickable(radius = BiliTokens.PillRadius, onClick = onTogglePlay),
                     contentAlignment = Alignment.Center,
                 ) {
                     BiliIcon(
                         res = if (state.playbackActive) R.drawable.ic_bili_pause else R.drawable.ic_bili_play,
-                        tint = Color.White,
+                        tint = palette.onKey,
                         size = 30.dp,
                     )
                 }
             }
             AmbientActionPill(
-                label = "快进 15s",
+                label = "快进 15s", enabled = state.seekable,
                 icon = R.drawable.ic_bili_forward,
                 onClick = { onSeekRelative(15_000L) },
             )
@@ -801,9 +748,8 @@ private fun AmbientTransportDock(
                 onClick = onOpenSpeed,
             )
             AmbientActionPill(
-                label = "记一句笔记",
+                label = if (state.hasPart) "记一句笔记" else "等待视频信息", enabled = state.hasPart,
                 icon = R.drawable.ic_bili_note,
-                accentPink = true,
                 onClick = onCaptureNote,
             )
             AmbientActionPill(
@@ -820,31 +766,18 @@ private fun AmbientActionPill(
     label: String,
     icon: Int,
     active: Boolean = false,
-    accentPink: Boolean = false,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val palette = LocalBiliPalette.current
-    val fill = when {
-        accentPink -> palette.pinkSoft
-        active -> palette.blueSoft
-        else -> AmbientPillBg
-    }
-    val ink = when {
-        accentPink -> palette.pinkInk
-        active -> palette.blueInk
-        else -> AmbientInkWarm
-    }
+    val fill = if (active) palette.selectFill else AmbientPillBg
+    val ink = AmbientInkWarm
     Row(
         modifier = Modifier
             .heightIn(min = BiliTokens.HitMin)
             .clip(CircleShape)
             .background(fill)
-            .border(
-                width = 1.dp,
-                color = if (accentPink) palette.pink.copy(alpha = 0.5f) else Color.White.copy(alpha = 0.12f),
-                shape = CircleShape,
-            )
-            .biliClickable(radius = BiliTokens.PillRadius, onClick = onClick)
+            .biliClickable(radius = BiliTokens.PillRadius, enabled = enabled, onClick = onClick)
             .padding(horizontal = 18.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(8.dp),

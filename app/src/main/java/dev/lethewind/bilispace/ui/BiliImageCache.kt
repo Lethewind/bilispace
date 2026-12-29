@@ -39,7 +39,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope

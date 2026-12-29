@@ -215,11 +215,11 @@ class V13VisualTest : VisualWindowTest() {
                 assertTrue("Expected $hidden to be folded", texts(hidden).isEmpty())
             }
             // Primary controls remain directly reachable on the bar.
-            listOf("播放进度条", "暂停", "静音", "点赞", "全屏影院环境", "更多功能").forEach { icon(it) }
+            listOf("播放进度条", "暂停", "静音", "点赞", if (dev.lethewind.bilispace.BuildConfig.FLAVOR == "compat3d") "调暗播放环境" else "全屏影院环境", "更多功能").forEach { icon(it) }
             tap(icon("更多功能").boundsInRoot.center)
             listOf("更多功能", "弹幕与互动", "发弹幕", "弹幕设置", "上一章").forEach { text(it) }
             tap("画面与工具")
-            listOf("更多功能", "播放与画面", "工具与帮助", "连播", "适应", "A-B", "镜像", "影院调暗", "定时", "统计", "扫码接力", "手势指南").forEach {
+            listOf("更多功能", "播放与画面", "工具与帮助", "连播", "适应", "A-B", "镜像", if (dev.lethewind.bilispace.BuildConfig.FLAVOR == "compat3d") "环境调暗" else "影院调暗", "定时", "统计", "扫码接力", "手势指南").forEach {
                 text(it)
             }
             tap(icon("关闭更多功能").boundsInRoot.center)

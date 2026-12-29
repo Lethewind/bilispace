@@ -324,8 +324,8 @@ class V20CinemaVisualTest : VisualWindowTest() {
                 (if (width == 720) listOf("静音") else emptyList())
             val tools = listOf("连播", "适应", "A-B", "镜像") +
                 (if (BuildConfig.FLAVOR == "compat3d") emptyList() else listOf("3D · 2D")) +
-                listOf("影院调暗", "躺平听播", "跳过片头", "跳过片尾", "跳过恰饭",
-                "定时", "统计", "扫码接力", "手势指南") + (if (shortcuts) listOf("全屏影院") else emptyList()) +
+                listOf(if (BuildConfig.FLAVOR == "compat3d") "环境调暗" else "影院调暗", "躺平听播", "跳过片头", "跳过片尾", "跳过恰饭",
+                "定时", "统计", "扫码接力", "手势指南") + (if (shortcuts && BuildConfig.FLAVOR != "compat3d") listOf("全屏影院") else emptyList()) +
                 (if (BuildConfig.FLAVOR == "compat3d") emptyList() else listOf("独立窗口"))
             fun header() = listOf(text("常用"), text("画面与工具"), icon("关闭更多功能")).map { it.boundsInRoot }
             fun menu(label: String) = ancestor(label) { it.config.contains(SemanticsProperties.VerticalScrollAxisRange) }

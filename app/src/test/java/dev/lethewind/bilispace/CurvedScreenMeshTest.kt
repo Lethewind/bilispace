@@ -22,24 +22,6 @@ class CurvedScreenMeshTest {
         assertEquals(TextureSize(2, 2048), cinemaTextureSize(1, Int.MAX_VALUE))
     }
 
-    @Test fun sdkBoundingBoxTightlyContainsEveryVertex() {
-        for (scale in listOf(0.75f, 1f, 1.45f)) {
-            val screen = CurvedScreenMesh(DEFAULT_ASPECT, scale)
-            val box = screen.bounds()
-            assertEquals(-2.3f * scale, box.min.x, epsilon)
-            assertEquals(-screen.height / 2, box.min.y, epsilon)
-            assertEquals(0f, box.min.z, epsilon)
-            assertEquals(2.3f * scale, box.max.x, epsilon)
-            assertEquals(screen.height / 2, box.max.y, epsilon)
-            assertEquals(screen.positions[2], box.max.z, epsilon)
-            for (i in screen.positions.indices step 3) {
-                assertTrue(screen.positions[i] in box.min.x..box.max.x)
-                assertTrue(screen.positions[i + 1] in box.min.y..box.max.y)
-                assertTrue(screen.positions[i + 2] in box.min.z..box.max.z)
-            }
-        }
-    }
-
     @Test fun screenIsCenteredAndScalesWithVideoAspect() {
         assertTrue(segments >= 64)
         assertEquals(0, segments % 2)
@@ -77,15 +59,15 @@ class CurvedScreenMeshTest {
         }
     }
 
-    @Test fun uvRunsFromTopLeftToBottomRightUniformlyAlongArc() {
+    @Test fun surfaceTopMapsToHighVWithinEachEyeAndUStillIncreasesLeftToRight() {
         assertEquals((segments + 1) * 4, mesh.uv.size)
         for (column in 0..segments) {
             val u = column.toFloat() / segments
             val i = column * 4
             assertEquals(u, mesh.uv[i], epsilon)
-            assertEquals(0f, mesh.uv[i + 1], epsilon)
+            assertEquals(1f, mesh.uv[i + 1], epsilon)
             assertEquals(u, mesh.uv[i + 2], epsilon)
-            assertEquals(1f, mesh.uv[i + 3], epsilon)
+            assertEquals(0f, mesh.uv[i + 3], epsilon)
         }
     }
 

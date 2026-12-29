@@ -12,9 +12,8 @@ import java.util.concurrent.TimeUnit
 
 private const val API = "https://api.bilibili.com/x/"
 private const val QR = "https://passport.bilibili.com/x/passport-login/web/qrcode/"
-private const val CHROME_MAJOR_VERSION = 131
 const val USER_AGENT = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
-    "(KHTML, like Gecko) Chrome/$CHROME_MAJOR_VERSION.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 const val REFERER = "https://www.bilibili.com/"
 
 private object AnonymousRequest
@@ -30,7 +29,11 @@ internal fun biliHttp(cookies: BiliCookieStore) = OkHttpClient.Builder()
 internal fun Request.withBiliHeaders(cookies: BiliCookieStore): Request {
     val cookieHeader = when {
         tag(AnonymousRequest::class.java) != null || !url.isHttps || url.host == "bvc.bilivideo.com" -> ""
-        url.host == "bilibili.com" || url.host.endsWith(".bilibili.com") -> cookies.header()
+        url.host == "bilibili.com" || url.host.endsWith(".bilibili.com") -> synchronized(cookies) {
+            val session = tag(BiliCookieStore.LoginSession::class.java)
+            if (session != null && session !== cookies.loginSession) throw IOException("登录状态已更改，请重新操作")
+            cookies.header()
+        }
         url.host.endsWith(".bilivideo.com") || url.host.endsWith(".bilivideo.cn") -> cookies.header(true)
         else -> ""
     }
@@ -45,6 +48,7 @@ internal fun Request.withBiliHeaders(cookies: BiliCookieStore): Request {
 
 data class DynamicPage(val items: List<VideoCard>, val offset: String)
 data class HistoryPage(val items: List<VideoCard>, val max: Long, val viewAt: Long)
+internal data class HistorySearchPage(val items: List<VideoCard>, val hasMore: Boolean)
 
 class BiliApiClient(
     private val cookies: BiliCookieStore,
@@ -309,13 +313,45 @@ class BiliApiClient(
     }
 
     suspend fun fetchHistory(max: Long = 0, viewAt: Long = 0): HistoryPage {
-        val data = get("web-interface/history/cursor", "type" to "archive", "max" to max,
-            "view_at" to viewAt, "business" to "archive").obj()
-        val cursor = data["cursor"].obj()
-        return HistoryPage(BiliApiParser.cards(data["list"]), cursor.n("max"), cursor.n("view_at"))
+        // A page containing only live or removed entries has no visible card to trigger the next load.
+        var next = max to viewAt
+        val visited = mutableSetOf(next)
+        while (true) {
+            val data = get("web-interface/history/cursor", "type" to "archive", "max" to next.first,
+                "view_at" to next.second, "business" to "archive").obj()
+            val cursor = data["cursor"].obj()
+            next = cursor.n("max") to cursor.n("view_at")
+            val rows = data["list"].array()
+            val items = BiliApiParser.cards(rows)
+            if (next.first <= 0 || !visited.add(next) || rows.isEmpty()) return HistoryPage(items, 0, 0)
+            if (items.isNotEmpty()) return HistoryPage(items, next.first, next.second)
+        }
     }
 
-    suspend fun fetchWatchLater() = BiliApiParser.cards(get("v2/history/toview").obj()["list"])
+    internal suspend fun searchHistory(keyword: String, page: Int): HistorySearchPage {
+        val data = get("web-interface/history/search", "keyword" to keyword, "pn" to page,
+            "ps" to 30, "business" to "archive").obj()
+        val rows = (data["list"] as? JsonArray) ?: data["result"].array()
+        val total = data.n("total", "count").takeIf { it > 0 } ?: data["page"].obj().n("total", "count")
+        val more = if (total > 0) page * 30L < total else rows.size >= 30
+        return HistorySearchPage(BiliApiParser.cards(rows), more)
+    }
+
+    internal suspend fun fetchFollowedSeasons(mid: Long, page: Int): List<FollowedSeason> {
+        val data = get("space/bangumi/follow/list", "vmid" to mid, "type" to 1,
+            "pn" to page, "ps" to 30).obj()
+        return data["list"].array().mapNotNull { followedSeason(it.obj()) }.distinctBy { it.id }
+    }
+
+    internal suspend fun fetchSeason(season: FollowedSeason): VideoSeason = bangumiSeason(
+        get("https://api.bilibili.com/pgc/view/web/season", "season_id" to season.id).obj(), season,
+    )
+
+    suspend fun fetchWatchLater(): List<VideoCard> {
+        val items = get("v2/history/toview").obj()["list"] as? JsonArray
+            ?: throw BiliApiException(-1, "稍后再看同步失败，请重试")
+        return BiliApiParser.cards(items)
+    }
 
     suspend fun fetchFollowings(mid: Long, page: Int = 1): List<FollowedUploader> = BiliApiParser.followings(
         get("relation/followings", "vmid" to mid, "pn" to page, "ps" to 30, "order" to "desc").obj()
@@ -377,11 +413,17 @@ class BiliApiClient(
     suspend fun fetchRelated(bvid: String) =
         BiliApiParser.cards(get("web-interface/archive/related", "bvid" to bvid))
 
-    suspend fun fetchPlayUrl(bvid: String, cid: Long, qn: Int): PlayStreamInfo {
-        suspend fun request(fnval: Int) = BiliApiParser.streams(
-            get("player/wbi/playurl", "bvid" to bvid, "cid" to cid, "qn" to qn, "fnval" to fnval,
-                "fnver" to 0, "fourk" to 1, signed = true).obj(), bvid, cid,
-        )
+    suspend fun fetchPlayUrl(bvid: String, cid: Long, qn: Int, episodeId: Long = 0): PlayStreamInfo {
+        suspend fun request(fnval: Int): PlayStreamInfo {
+            val data = if (episodeId > 0) {
+                get("https://api.bilibili.com/pgc/player/web/playurl", "ep_id" to episodeId, "cid" to cid,
+                    "qn" to qn, "fnval" to fnval, "fnver" to 0, "fourk" to 1).obj()
+            } else {
+                get("player/wbi/playurl", "bvid" to bvid, "cid" to cid, "qn" to qn, "fnval" to fnval,
+                    "fnver" to 0, "fourk" to 1, signed = true).obj()
+            }
+            return BiliApiParser.streams(data, bvid, cid)
+        }
         val info = request(4048)
         if (info.videoStreams.isNotEmpty() || info.fallbackMp4Url != null) return info
         return request(1).also {
@@ -434,22 +476,21 @@ class BiliApiClient(
         null
     }
 
-    suspend fun fetchRelation(bvid: String) = relation(get("web-interface/archive/relation", "bvid" to bvid).obj())
+    suspend fun fetchRelation(bvid: String): ArchiveRelation {
+        val data = get("web-interface/archive/relation", "bvid" to bvid).obj()
+        val coins = data.s("coin").toIntOrNull()
+        if (coins == null || coins < 0 || data.s("like") !in setOf("true", "false", "0", "1")) {
+            throw BiliApiException(-1, "互动信息暂不可用")
+        }
+        return relation(data)
+    }
 
     suspend fun toggleDefaultFavorite(aid: Long, mid: Long, favorited: Boolean): Boolean {
-        val folders = get("v3/fav/folder/created/list-all", "up_mid" to mid, "rid" to aid, "type" to 2)
-            .obj()["list"].array().map { it.obj() }.filter { it.n("id") > 0 }
-        val folder = folders.firstOrNull { it.flag("is_default") || it.s("title") == "默认收藏夹" }
-            ?: folders.firstOrNull() ?: throw BiliApiException(-1, "未找到默认收藏夹")
-        // Archive relation covers all folders. A video may only be in a custom folder.
-        val add = if ("fav_state" in folder) !folder.flag("fav_state") else !favorited
-        try {
-            post("v3/fav/resource/deal", "rid" to aid, "type" to 2,
-                (if (add) "add_media_ids" else "del_media_ids") to folder.n("id"))
-        } finally {
-            readCache.invalidateFavoriteFolders(mid)
-            readCache.invalidateVideoDetailByAid(aid)
-        }
+        val folder = fetchFavoritePickerFolders(aid, mid).defaultFolder()
+            ?: throw BiliApiException(-1, "请先选择收藏夹")
+        val add = !folder.containsVideo
+        val ids = setOf(folder.id)
+        updateVideoFavorites(aid, if (add) ids else emptySet(), if (add) emptySet() else ids)
         return add
     }
 
@@ -511,11 +552,15 @@ class BiliApiClient(
     }
 
     private suspend fun postData(path: String, vararg params: Pair<String, Any>): JsonElement {
-        val csrf = cookies.csrf.ifBlank { throw BiliApiException(-101, "请先登录") }
+        val (session, csrf) = synchronized(cookies) {
+            cookies.loginSession to cookies.csrf.ifBlank { throw BiliApiException(-101, "请先登录") }
+        }
         val form = FormBody.Builder().add("csrf", csrf).apply {
             params.forEach { (key, value) -> add(key, value.toString()) }
         }.build()
-        return execute(Request.Builder().url(API + path).post(form).build()) {
+        val request = Request.Builder().url(API + path).post(form)
+            .tag(BiliCookieStore.LoginSession::class.java, session).build()
+        return execute(request) {
             BiliApiParser.data(it.body!!.string())
         }
     }
@@ -539,6 +584,7 @@ class BiliApiClient(
 
     suspend fun addToWatchLater(bvid: String) = post("v2/history/toview/add", "bvid" to bvid)
     suspend fun removeFromWatchLater(aid: Long) = post("v2/history/toview/del", "aid" to aid)
+    suspend fun clearWatchLater() = post("v2/history/toview/clear")
     suspend fun clearWatchedFromWatchLater() = post("v2/history/toview/del", "viewed" to true)
     suspend fun removeHistoryItem(aid: Long) = post("v2/history/delete", "kid" to "archive_$aid")
     suspend fun tripleVideo(bvid: String) {
@@ -549,6 +595,10 @@ class BiliApiClient(
             readCache.invalidateAllFavoriteFolders()
         }
     }
+
+    suspend fun reportEpisodeHeartbeat(aid: Long, cid: Long, playedTimeSec: Long, episodeId: Long, season: FollowedSeason) =
+        post("click-interface/web/heartbeat", "aid" to aid, "cid" to cid, "played_time" to playedTimeSec,
+            "type" to 4, "sub_type" to season.type, "epid" to episodeId, "sid" to season.id, "play_type" to 0)
 
     suspend fun reportHeartbeat(aid: Long, cid: Long, playedTimeSec: Long) =
         post("click-interface/web/heartbeat", "aid" to aid, "cid" to cid, "played_time" to playedTimeSec,

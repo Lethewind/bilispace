@@ -7,13 +7,22 @@ internal class PlayerWindows(
     private val open: () -> Unit,
     private val close: () -> Unit,
 ) {
-    private var detached = false
+    var detached = false
+        private set
+
+    var switching = false
+        private set
 
     fun sync(player: PlayerUiState) {
         val target = player.isOpen && !player.inMainWindow
-        if (target == detached) return
-        if (target) open() else close()
-        detached = target
+        if (target == detached || switching) return
+        switching = true
+        try {
+            if (target) open() else close()
+            detached = target
+        } finally {
+            switching = false
+        }
     }
 
     fun disposed() {

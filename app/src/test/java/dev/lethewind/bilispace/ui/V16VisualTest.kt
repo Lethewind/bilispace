@@ -119,7 +119,7 @@ class V16VisualTest : VisualWindowTest() {
         if (count >= 6) { icon("静音"); icon("摊开看（G）") }
         if (count == 12) {
             val like = if (data.player.detail!!.isLiked) "取消点赞" else "点赞"
-            listOf("后退 10 秒", "前进 10 秒", like, "躺平听播", "全屏影院环境").forEach { icon(it) }
+            listOf("后退 10 秒", "前进 10 秒", like, "躺平听播", if (dev.lethewind.bilispace.BuildConfig.FLAVOR == "compat3d") "调暗播放环境" else "全屏影院环境").forEach { icon(it) }
         }
     }
 
@@ -234,7 +234,7 @@ class V16VisualTest : VisualWindowTest() {
         data.browse = data.browse.copy(activeTab = MainNavTab.POPULAR)
         browse {
             snapshot("popular")
-            fullyVisible("全站热门 · 分区精选")
+            fullyVisible("知识")
             browseActions.openSettings()
             settle()
             fun settingsList() = nodes.single { it.config.contains(SemanticsActions.ScrollToIndex) }

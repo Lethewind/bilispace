@@ -23,7 +23,6 @@ internal class PlayerControlsCoordinator(
     private val media: () -> BiliMediaPlayerController?,
     private val notifyUser: (String) -> Unit,
     private val selectPart: (Int) -> Unit,
-    private val toggleSponsorBlock: () -> Unit,
 ) {
     private var lastAbSeekMs: Long? = null
 
@@ -61,9 +60,9 @@ internal class PlayerControlsCoordinator(
 
     fun setAbLoopPoint() {
         val snapshot = current
-        if (!snapshot.isOpen || !snapshot.canSeek || snapshot.durationMs <= 1_000L) return
+        if (snapshot.abLoopEndMs != null) return clearAbLoop()
+        if (!snapshot.isOpen || !snapshot.canSetLoop || media() == null) return
         val a = snapshot.abLoopStartMs
-        if (a != null && snapshot.abLoopEndMs != null) return clearAbLoop()
         val pos = playbackPositionMs.value.coerceIn(0L, snapshot.durationMs)
         if (a == null) {
             player { copy(abLoopStartMs = pos, abLoopEndMs = null).withToast("已设 A 点 ${formatPlaybackTime(pos)}，再次点击设 B 点") }
@@ -120,20 +119,22 @@ internal class PlayerControlsCoordinator(
 
     private inline fun seek(move: BiliMediaPlayerController.() -> Unit) {
         val engine = media() ?: return
+        if (!current.canSeek || current.durationMs <= 0 || current.awaitingAccountPlay) return notifyUser("当前视频暂时无法定位")
         continuity.onManualSeek()
         engine.move()
         playback.publish(engine.playback.value, force = true)
     }
 
     fun jumpToTimestamp(positionMs: Long) {
-        val clamped = positionMs.coerceIn(0L, current.durationMs.takeIf { it > 0 } ?: Long.MAX_VALUE)
+        if (!current.seekable || media() == null) return notifyUser("当前视频暂时无法定位")
+        val clamped = positionMs.coerceIn(0L, current.durationMs)
         seekTo(clamped)
         notifyUser("已空降至 ${formatPlaybackTime(clamped)}")
     }
 
     fun jumpChapter(delta: Int) {
         val snapshot = current
-        if (!snapshot.isOpen || !snapshot.canSeek || snapshot.chapters.isEmpty() || delta == 0) return
+        if (!snapshot.isOpen || !snapshot.seekable || media() == null || snapshot.chapters.isEmpty() || delta == 0) return
         val chapters = snapshot.chapters.sortedBy { it.fromSec }
         val posMs = playbackPositionMs.value
         val rawIndex = chapters.indexOfLast { it.fromSec * 1_000L <= posMs }
@@ -156,9 +157,9 @@ internal class PlayerControlsCoordinator(
     fun seekTo(positionMs: Long) = seek { seekTo(positionMs) }
     fun seekRelative(deltaMs: Long) = seek { seekRelative(deltaMs) }
 
-    fun skipSponsorOrToggle() {
+    fun skipSponsorSegment() {
         val segment = playback.segmentAt(playbackPositionMs.value, current.durationMs)
-        if (segment == null) toggleSponsorBlock() else seekTo(segment.toMs)
+        if (segment == null) notifyUser("当前片段已结束") else seekTo(segment.toMs)
     }
 
     fun toggleTheaterDimming() = player { copy(theaterDimming = !theaterDimming) }

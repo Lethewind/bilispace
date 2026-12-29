@@ -106,7 +106,7 @@ class PlayerGestureRouterTest {
         assertEquals(.225f, dimAlpha(.5f))
     }
 
-    @Test fun volumeQuantizationAndCancel() {
+    @Test fun volumeClampAndCancel() {
         val g = router(700f)
         g.move(0f, -175f)
         assertEquals(DragAxis.VOLUME, g.axis)
@@ -115,13 +115,12 @@ class PlayerGestureRouterTest {
         assertEquals(0f, g.level)
         g.finish(true)
         assertEquals(.4f, g.level)
-        val range = VolumeRange(2, 17)
-        for (i in 2..17) assertEquals(i, range.index(range.fraction(i)))
-        assertEquals(2, range.index(-1f))
-        assertEquals(17, range.index(1.2f))
-        val missing = MusicVolume(null)
-        assertNull(missing.read())
-        assertNull(missing.apply(.8f))
+        assertEquals(2f, holdSpeed(2f, 12f, 400, 12f))
+        assertEquals(2.25f, holdSpeed(2f, -50f, 400, 12f))
+        assertEquals(3f, holdSpeed(2f, -500f, 400, 12f))
+        assertEquals(.5f, holdSpeed(3f, 500f, 400, 12f))
+        assertEquals(2f, holdSpeed(2f, Float.NaN, 400, 12f))
+        assertEquals(2f, holdSpeed(2f, -500f, 0, 12f))
     }
 
     @Test fun centerDoesNotAcceptVerticalDrags() {
@@ -148,6 +147,10 @@ class PlayerGestureRouterTest {
 
     @Test fun likeThresholdCancellationAndOneShot() {
         assertEquals(LikeAction.LIKE, LikeHold(100).advance(260, released = true))
+        val system = LikeHold(downMs = 100, timeoutMs = 500)
+        assertNull(system.advance(599))
+        assertEquals(LikeAction.TRIPLE, system.advance(600))
+        assertNull(system.advance(600, released = true))
         val hold = LikeHold(100)
         assertEquals(.5f, hold.progress(450))
         assertNull(hold.advance(799))

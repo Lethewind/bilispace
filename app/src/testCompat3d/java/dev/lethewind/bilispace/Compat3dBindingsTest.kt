@@ -15,9 +15,14 @@ class Compat3dBindingsTest {
             events += "settings"
         }
 
+        override fun resetSettingsToDefault() {
+            settings = AppSettings()
+            events += "reset"
+        }
+
         override fun toggleTheaterDimming() { events += "dimming" }
         override fun toggleSponsorBlock() { events += "sponsor" }
-        override fun skipSponsorOrToggle() { events += "skipSponsor" }
+        override fun skipSponsorSegment() { events += "skipSponsor" }
         override fun enterCinemaStage() { events += "stage" }
         override fun setVideo3dMode(mode: Video3dMode) { events += "3d:${mode.name}" }
         override fun selectMainTab(tab: MainNavTab) = Unit
@@ -73,9 +78,9 @@ class Compat3dBindingsTest {
 
     @Test fun compatCallbacksMapCinemaButtonToDimmingAndKeep3dNoOp() {
         val delegate = StubActions()
-        val compat = Compat3dActions(delegate)
         var expanded = false
-        val callbacks = compat.compatCallbacks { expanded = it }
+        val compat = Compat3dActions(delegate) { expanded = it }
+        val callbacks = compat.compatCallbacks()
 
         callbacks.onSettingsChange(UiAppSettings(standaloneCinemaWindow = true, gridColumns = 3))
         assertTrue(expanded)
@@ -86,6 +91,17 @@ class Compat3dBindingsTest {
         callbacks.onVideo3dModeChange(UiVideo3dMode.SIDE_BY_SIDE)
         callbacks.onSkipSponsorSegment()
         assertEquals(listOf("settings", "dimming", "skipSponsor"), delegate.events)
+    }
+
+    @Test fun resetClearsLegacyExpansionAndSubmitsSettingsOnce() {
+        val delegate = StubActions()
+        delegate.settings = AppSettings(gridColumns = 3)
+        val layouts = mutableListOf<Boolean>()
+        val compat = Compat3dActions(delegate) { layouts += it }
+        compat.resetSettingsToDefault()
+        assertEquals(listOf(false), layouts)
+        assertEquals(listOf("reset"), delegate.events)
+        assertEquals(AppSettings(), delegate.settings)
     }
 
     @Test fun flatWindowHelperProtectsSubtitlesFromDanmakuOverlap() {

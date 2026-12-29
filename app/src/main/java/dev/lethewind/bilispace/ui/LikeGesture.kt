@@ -32,7 +32,7 @@ internal fun Modifier.likeGesture(
     val latestTriple by rememberUpdatedState(onTriple)
     val feedback = rememberBiliFeedback()
     val palette = LocalBiliPalette.current
-    val enabled = state.detail != null && !state.theaterStageActive && LocalWindowInfo.current.isWindowFocused
+    val enabled = state.detail != null && state.canInteract && !state.theaterStageActive && LocalWindowInfo.current.isWindowFocused
     var progress by remember { mutableFloatStateOf(0f) }
     val ring = remember(palette) { Brush.sweepGradient(listOf(palette.pink, palette.gold, palette.pink)) }
     return this
@@ -59,7 +59,7 @@ internal fun Modifier.likeGesture(
                     val down = awaitFirstDown(pass = PointerEventPass.Initial)
                     down.consume()
                     val downTime = SystemClock.uptimeMillis()
-                    val hold = LikeHold(downTime)
+                    val hold = LikeHold(downTime, viewConfiguration.longPressTimeoutMillis)
                     val timer = launch {
                         while (true) {
                             val now = SystemClock.uptimeMillis()
@@ -68,7 +68,7 @@ internal fun Modifier.likeGesture(
                                 dispatch(hold.advance(now))
                                 break
                             }
-                            delay(minOf(16L, LikeHold.HOLD_MS - (now - downTime)))
+                            delay(minOf(16L, hold.thresholdMs - (now - downTime)))
                         }
                     }
                     try {

@@ -1,6 +1,7 @@
 package dev.lethewind.bilispace.state
 
 import android.os.SystemClock
+import dev.lethewind.bilispace.api.ArchiveRelation
 import dev.lethewind.bilispace.api.BiliApiClient
 import dev.lethewind.bilispace.model.*
 import kotlinx.coroutines.*
@@ -26,7 +27,7 @@ internal class PlayerInteractionCoordinator(
     private var relatedJob: Job? = null
     private var sendJob: Job? = null
     private var pickerJob: Job? = null
-    private var saveFoldersJob: Job? = null
+    private var pendingTripleRead = false
     private var commentsScope: CoroutineScope? = null
     private var videoComments: VideoComments? = null
     private val pending = mutableMapOf<String, Job>()
@@ -39,10 +40,12 @@ internal class PlayerInteractionCoordinator(
     }
 
     fun cancelAccountJobs() {
+        relationJob?.cancel()
         pending.values.toList().forEach { it.cancel() }
         pending.clear()
         pickerJob?.cancel()
-        saveFoldersJob?.cancel()
+        commentsScope?.cancel()
+        videoComments = null
         sendJob?.cancel()
     }
 
@@ -58,7 +61,7 @@ internal class PlayerInteractionCoordinator(
         relatedJob = null
         sendJob = null
         pickerJob = null
-        saveFoldersJob = null
+        pendingTripleRead = false
     }
 
     fun startComments(aid: Long) {
@@ -101,7 +104,7 @@ internal class PlayerInteractionCoordinator(
     }
 
     fun sendDanmaku(message: String, mode: DanmakuMode, colorRgb: Int) {
-        if (current.danmakuSending) return
+        if (current.danmakuSending || state.value.qrLogin.visible) return
         val text = message.trim()
         val error = when {
             state.value.user == null -> "请先登录再发弹幕"
@@ -113,7 +116,7 @@ internal class PlayerInteractionCoordinator(
             player { withToast(error) }
             return
         }
-        val cid = current.detail?.parts?.getOrNull(current.currentPartIndex)?.cid ?: return
+        val cid = current.currentPart?.cid?.takeIf { it > 0 } ?: return player { withToast("请先重试加载视频") }
         val sendPosition = playbackPositionMs.value.coerceAtLeast(0)
         player { copy(danmakuSending = true) }
         sendJob = windowScope()?.launch {
@@ -137,29 +140,63 @@ internal class PlayerInteractionCoordinator(
 
     fun refreshRelation() {
         val video = current.detail ?: return
-        if (state.value.user == null) return
+        val mid = state.value.user?.mid ?: return
+        if (pending.isNotEmpty() || current.favoritePickerVisible) return
         relationJob?.cancel()
+        player { copy(relationStatus = RelationStatus.LOADING, defaultFavorite = null) }
         relationJob = windowScope()?.launch {
-            try {
-                val changedFollowing = libraryActions.trackFollowWrites(video.authorMid)
-                val relation = api.fetchRelation(video.bvid)
-                val updated = changedFollowing()?.let { relation.copy(following = it) } ?: relation
-                player { copy(detail = detail?.let(updated::applyTo)) }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                diagnostic("relation", e)
-            }
+            readRelation(video, mid)
         }
     }
 
-    private fun interact(action: String, request: suspend (VideoDetail) -> Unit) {
+    private suspend fun readRelation(video: VideoDetail, mid: Long) = coroutineScope {
+        val changedFollowing = libraryActions.trackFollowWrites(video.authorMid)
+        val membership = async {
+            try {
+                api.fetchFavoritePickerFolders(video.aid, mid)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                diagnostic("favorite membership", e)
+                emptyList()
+            }
+        }
+        val result = try {
+            api.fetchRelation(video.bvid)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            diagnostic("relation", e)
+            null
+        }
+        val folders = membership.await()
+        ensureActive()
+        if (state.value.user?.mid != mid || current.detail?.bvid != video.bvid) return@coroutineScope
+        player {
+            val base = copy(defaultFavorite = folders.defaultFolder())
+            if (result == null) {
+                val message = if (pendingTripleRead) "三连已提交，互动待同步" else "互动待同步，请重试"
+                return@player base.copy(relationStatus = RelationStatus.RETRY).withToast(message)
+            }
+            val latest = detail ?: return@player this
+            val relation = changedFollowing()?.let { result.copy(following = it) } ?: result
+            val updated = if (pendingTripleRead) latest.afterTriple(relation) else relation.applyTo(latest)
+            val ready = base.copy(detail = updated, relationStatus = RelationStatus.READY)
+            if (!pendingTripleRead) ready
+            else if (updated.isLiked && updated.isCoined && updated.isFavorited) ready.withToast("已完成三连")
+            else ready.withToast("已同步互动状态")
+        }
+        if (result != null) pendingTripleRead = false
+    }
+
+    private fun interact(action: String, saving: Boolean = false, request: suspend (VideoDetail) -> Unit) {
         val detail = current.detail ?: return
         if (state.value.user == null) {
             player { withToast("请先登录") }
             onOpenQrLogin()
             return
         }
+        if (state.value.qrLogin.visible) return
         val session = current.gestureSession
         val account = state.value.user?.mid
         val resource = if (action == "follow") detail.authorMid.toString() else detail.bvid
@@ -167,21 +204,32 @@ internal class PlayerInteractionCoordinator(
         val cinema = windowScope() ?: return
         cinema.launch {
             if (key in pending) return@launch
+            // Triple owns the same three writes as the individual actions, but not follow.
+            if (action != "follow" && "triple:$resource" in pending) return@launch
+            if (action == "triple" && listOf("like", "coin", "fav").any { "$it:$resource" in pending }) return@launch
+            if ((action == "triple" || action == "fav") && current.favoritePickerVisible && !saving) return@launch
             val owner = coroutineContext.job
             pending[key] = owner
+            if (saving) player { copy(favoriteSaving = true, favoritePickerLoading = true) }
             try {
                 relationJob?.join()
                 val latest = current.detail ?: return@launch
                 if (current.gestureSession != session || latest.bvid != detail.bvid ||
                     state.value.user?.mid != account || state.value.qrLogin.visible
                 ) return@launch
+                if (action != "fav" && current.relationStatus != RelationStatus.READY) {
+                    player { withToast("互动待同步，请先刷新") }
+                    return@launch
+                }
                 request(latest)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 player { withToast(e.uiMessage()) }
             } finally {
-                pending.remove(key, owner)
+                if (pending.remove(key, owner) && saving) {
+                    player { copy(favoriteSaving = false, favoritePickerLoading = false) }
+                }
             }
         }
     }
@@ -197,26 +245,28 @@ internal class PlayerInteractionCoordinator(
     }
 
     fun giveCoin() = interact("coin") { video ->
-        api.giveCoin(video.bvid)
+        if (!video.canGiveCoin) return@interact player { withToast(video.coinLabel) }
+        api.giveCoin(video.bvid, multiply = 1)
         player {
-            copy(detail = detail?.let { it.copy(isCoined = true, coinCount = it.coinCount + 1) }).withToast("投币成功")
+            copy(detail = detail?.let {
+                it.copy(isCoined = true, coinsGiven = it.coinsGiven + 1, coinCount = it.coinCount + 1)
+            }).withToast("投币成功 · 已投 ${video.coinsGiven + 1} 枚")
         }
     }
 
+    private fun favoriteBusy(bvid: String) = "fav:$bvid" in pending || "triple:$bvid" in pending
+
     fun openFavoritePicker() {
-        val user = state.value.user
-        if (user == null) {
-            player { withToast("请先登录再收藏") }
-            onOpenQrLogin()
-            return
-        }
-        val aid = current.detail?.aid ?: return
-        if (current.favoritePickerVisible || saveFoldersJob?.isActive == true) return
+        if (state.value.qrLogin.visible) return
+        val user = state.value.user ?: return onOpenQrLogin()
+        val video = current.detail ?: return
+        if (current.favoritePickerVisible || favoriteBusy(video.bvid)) return
         player { copy(favoritePickerVisible = true, favoritePickerLoading = true, favoritePickerFolders = emptyList()) }
         pickerJob = windowScope()?.launch {
             try {
-                val folders = api.fetchFavoritePickerFolders(aid, user.mid)
-                player { copy(favoritePickerFolders = folders, favoritePickerLoading = false) }
+                relationJob?.join()
+                val folders = api.fetchFavoritePickerFolders(video.aid, user.mid)
+                showFolders(folders)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -225,59 +275,78 @@ internal class PlayerInteractionCoordinator(
         }
     }
 
+    private fun showFolders(folders: List<FavoriteFolderOption>) = player {
+        copy(favoritePickerVisible = true, favoritePickerFolders = folders, favoritePickerLoading = false,
+            defaultFavorite = folders.defaultFolder())
+    }
+
     fun dismissFavoritePicker() {
+        if (current.favoriteSaving) return
         pickerJob?.cancel()
         player { copy(favoritePickerVisible = false, favoritePickerLoading = false) }
     }
 
     fun saveFavoriteSelection(selectedFolderIds: Set<Long>) {
-        if (!current.favoritePickerVisible || current.favoritePickerLoading || state.value.user == null) return
-        val detail = current.detail ?: return
-        val aid = detail.aid
+        val video = current.detail ?: return
+        if (!current.favoritePickerVisible || current.favoritePickerLoading || state.value.user == null ||
+            state.value.qrLogin.visible || favoriteBusy(video.bvid)) return
         val folders = current.favoritePickerFolders
-        val old = folders.filter { it.containsVideo }.map { it.id }.toSet()
         val selected = selectedFolderIds.intersect(folders.map { it.id }.toSet())
-        val add = selected - old
-        val remove = old - selected
-        if (add.isEmpty() && remove.isEmpty()) return dismissFavoritePicker()
-        player { copy(favoritePickerLoading = true) }
-        saveFoldersJob = windowScope()?.launch {
-            try {
-                relationJob?.join()
-                try {
-                    api.updateVideoFavorites(aid, add, remove)
-                } finally {
-                    api.invalidateVideoDetailCache(detail.bvid)
-                }
-                val updated = folders.map {
-                    val delta = when (it.id) {
-                        in add -> 1
-                        in remove -> -1
-                        else -> 0
-                    }
-                    it.copy(containsVideo = it.id in selected, mediaCount = (it.mediaCount + delta).coerceAtLeast(0))
-                }
-                player {
-                    copy(detail = this.detail?.favorited(selected.isNotEmpty()), favoritePickerFolders = updated,
-                        favoritePickerVisible = false, favoritePickerLoading = false).withToast("收藏夹已更新")
-                }
-                onInvalidateFavoriteFolders(updated, add + remove)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                player { copy(favoritePickerLoading = false).withToast(e.uiMessage()) }
-            }
+        if (selected == folders.selectedIds()) return dismissFavoritePicker()
+        interact("fav", saving = true) {
+            saveFolders(it, folders, selected, "收藏夹已更新")
         }
     }
 
-    fun toggleFavorite() = interact("fav") { video ->
-        val add = api.toggleDefaultFavorite(video.aid, checkNotNull(state.value.user).mid, video.isFavorited)
-        api.invalidateVideoDetailCache(video.bvid)
-        player { copy(detail = detail?.favorited(add)).withToast(if (add) "已收藏" else "已取消默认收藏") }
+    fun toggleFavorite() {
+        if (current.favoritePickerVisible) return
+        val expected = current.defaultFavorite ?: return openFavoritePicker()
+        interact("fav") { video ->
+            val mid = state.value.user?.mid ?: return@interact
+            val folders = api.fetchFavoritePickerFolders(video.aid, mid)
+            if (state.value.qrLogin.visible) return@interact
+            val folder = folders.defaultFolder()
+            if (folder == null || folder.id != expected.id || folder.containsVideo != expected.containsVideo) {
+                showFolders(folders)
+                return@interact
+            }
+            val old = folders.selectedIds()
+            if (folder.containsVideo) saveFolders(video, folders, old - folder.id, "已移出默认收藏夹")
+            else saveFolders(video, folders, old + folder.id, "已加入默认收藏夹")
+        }
+    }
+
+    private fun List<FavoriteFolderOption>.selectedIds() = filter { it.containsVideo }.map { it.id }.toSet()
+
+    private suspend fun saveFolders(
+        video: VideoDetail, folders: List<FavoriteFolderOption>, selected: Set<Long>, message: String,
+    ) {
+        val old = folders.selectedIds()
+        val add = selected - old
+        val remove = old - selected
+        try {
+            api.updateVideoFavorites(video.aid, add, remove)
+        } finally {
+            api.invalidateVideoDetailCache(video.bvid)
+        }
+        val updated = folders.map {
+            val delta = when (it.id) {
+                in add -> 1
+                in remove -> -1
+                else -> 0
+            }
+            it.copy(containsVideo = it.id in selected, mediaCount = (it.mediaCount + delta).coerceAtLeast(0),
+                membershipKnown = it.membershipKnown || delta != 0)
+        }
+        player {
+            copy(detail = detail?.favorited(selected.isNotEmpty()), favoritePickerFolders = updated,
+                defaultFavorite = updated.defaultFolder(), favoritePickerVisible = false).withToast(message)
+        }
+        onInvalidateFavoriteFolders(updated, add + remove)
     }
 
     fun toggleFollowUp() = interact("follow") { video ->
-        require(video.authorMid > 0)
+        if (video.authorMid <= 0) return@interact
         val up = FollowedUploader(video.authorMid, video.authorName, video.authorFaceUrl)
         libraryActions.changeFollowing(up, !video.isFollowing)
     }
@@ -288,14 +357,20 @@ internal class PlayerInteractionCoordinator(
         tripleSession = current.gestureSession
         tripleAllowedAt = now + 2_000L
         api.tripleVideo(video.bvid)
-        player {
-            copy(detail = detail?.let {
-                it.copy(isLiked = true, isCoined = true, likeCount = it.likeCount + if (it.isLiked) 0 else 1,
-                    coinCount = it.coinCount + if (it.isCoined) 0 else 1).favorited(true)
-            }).withToast("已完成三连")
-        }
+        // Closing the player can cancel the relation read, but the write has already succeeded.
+        onInvalidateFavoriteFolders(emptyList(), emptySet())
+        pendingTripleRead = true
+        player { copy(relationStatus = RelationStatus.LOADING, defaultFavorite = null) }
+        readRelation(video, checkNotNull(state.value.user).mid)
     }
 }
+
+private fun VideoDetail.afterTriple(relation: ArchiveRelation): VideoDetail =
+    relation.applyTo(this).copy(
+        likeCount = likeCount + if (relation.liked && !isLiked) 1 else 0,
+        coinCount = coinCount + (relation.coinsGiven - coinsGiven).coerceAtLeast(0),
+        isFavorited = isFavorited,
+    ).favorited(relation.favorited)
 
 /** The star and the number beside it always move together. */
 private fun VideoDetail.favorited(value: Boolean) = if (isFavorited == value) this else

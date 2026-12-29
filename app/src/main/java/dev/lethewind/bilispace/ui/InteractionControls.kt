@@ -89,7 +89,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import kotlinx.coroutines.launch
 import dev.lethewind.bilispace.model.BiliSpaceActions
@@ -230,13 +229,13 @@ internal fun MessageInput(
         val ready = draft.text.isNotBlank() && !sending
         Box(
             Modifier.size(76.dp, height)
-                .background(if (ready) palette.pinkInk else palette.pinkSoft, CircleShape)
+                .background(if (ready) palette.keyFill else palette.controlFill, CircleShape)
                 .biliClickable(BiliTokens.PillRadius, enabled = ready, onClick = submit),
             contentAlignment = Alignment.Center,
         ) {
             if (sending) BiliSpinner(size = 24.dp, modifier = Modifier.semantics { contentDescription = "发送中" })
             else Text("发送", style = BiliType.body(),
-                color = if (!ready) palette.primaryInk else palette.onPinkInk)
+                color = if (!ready) palette.secondaryInk else palette.onKey)
         }
     }
 }
@@ -307,7 +306,7 @@ internal fun DanmakuComposer(
 internal fun FavoritePicker(state: PlayerUiState, actions: BiliSpaceActions) {
     val palette = LocalBiliPalette.current
     val folders = state.favoritePickerFolders
-    var selection by remember(state.detail?.bvid, folders) {
+    var selection by remember(state.accountMid, state.detail?.bvid, folders) {
         mutableStateOf(folders.filter { it.containsVideo }.map { it.id }.toSet())
     }
     Box(
@@ -325,7 +324,7 @@ internal fun FavoritePicker(state: PlayerUiState, actions: BiliSpaceActions) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 BiliIcon(R.drawable.ic_bili_star, tint = palette.gold, size = 26.dp)
                 Spacer(Modifier.width(10.dp))
-                Text("选择收藏夹", style = BiliType.subtitle(), color = palette.primaryInk, modifier = Modifier.weight(1f))
+                Text(if (state.favoriteSaving) "收藏提交中，请稍候" else "选择收藏夹", style = BiliType.subtitle(), color = palette.primaryInk, modifier = Modifier.weight(1f))
                 if (!state.favoritePickerLoading) {
                     Text("已选 ${selection.size}", style = BiliType.meta(), color = palette.secondaryInk)
                 }
@@ -344,7 +343,7 @@ internal fun FavoritePicker(state: PlayerUiState, actions: BiliSpaceActions) {
                         val checked = folder.id in selection
                         Row(
                             Modifier.fillMaxWidth().height(72.dp)
-                                .background(if (checked) palette.pinkSoft else palette.controlFill, RoundedCornerShape(BiliTokens.ControlRadius))
+                                .background(if (checked) palette.selectFill else palette.controlFill, RoundedCornerShape(BiliTokens.ControlRadius))
                                 .semantics { toggleableState = ToggleableState(checked) }
                                 .biliClickable(role = Role.Checkbox) {
                                     selection = if (checked) selection - folder.id else selection + folder.id
@@ -366,7 +365,8 @@ internal fun FavoritePicker(state: PlayerUiState, actions: BiliSpaceActions) {
                 }
             }
             Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                BiliTextButton("取消", actions::dismissFavoritePicker, Modifier.weight(1f), primary = false)
+                BiliTextButton("取消", actions::dismissFavoritePicker, Modifier.weight(1f), primary = false,
+                    enabled = !state.favoriteSaving)
                 BiliTextButton("保存收藏", { actions.saveFavoriteSelection(selection) }, Modifier.weight(1f),
                     enabled = !state.favoritePickerLoading && folders.isNotEmpty())
             }
@@ -632,7 +632,7 @@ internal fun GestureGuideModal(onDismiss: () -> Unit) {
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                BiliIcon(R.drawable.ic_bili_spark_tv, tint = palette.pinkInk, size = 32.dp)
+                BiliIcon(R.drawable.ic_bili_spark_tv, tint = palette.primaryInk, size = 32.dp)
                 Spacer(Modifier.width(14.dp))
                 Text("MR 手势与操作指南", style = BiliType.pageTitle(), color = palette.primaryInk, modifier = Modifier.weight(1f))
                 SpatialTooltipIconButton("关闭指南", R.drawable.ic_bili_close, onDismiss, cue = BiliCue.Close)
@@ -640,11 +640,11 @@ internal fun GestureGuideModal(onDismiss: () -> Unit) {
             ModalBody(scroll = scroll) {
                 val guideItems = listOf(
                     Triple(R.drawable.ic_bili_pause, "画布双击", "左区后退 10 秒，右区快进 10 秒。\n双击中区播放或暂停。"),
-                    Triple(R.drawable.ic_bili_speed, "画布长按", "按住临时加速至 2.0x，松手即恢复原速。\n当前已达 2.0x 时，加速至 3.0x。"),
+                    Triple(R.drawable.ic_bili_speed, "画布长按", "按住加速至 2.0x，原速 ≥ 2.0x 时加速至 3.0x，松手恢复。\n加速时上下滑动，每档微调 0.25x。"),
                     Triple(R.drawable.ic_bili_forward, "横向拖动", "拖动精准定位，查看雪碧图帧预览。\n上滑松手，回到原进度。"),
-                    Triple(R.drawable.ic_bili_tune, "纵向拖动", "左侧调节画面亮度，右侧调节系统音量。\n上滑提高，下滑降低。"),
-                    Triple(R.drawable.ic_bili_like, "长按点赞", "按住点赞按钮，一键三连。\n同时点赞、投币并收藏。"),
-                    Triple(R.drawable.ic_bili_cinema, "影院双手捏合", "双手捏合，无级缩放弧形巨幕。\n在影院切换极夜、星河或现实氛围。"),
+                    Triple(R.drawable.ic_bili_tune, "纵向拖动", "左侧调节画面亮度，右侧调节播放器音量。\n上滑提高，下滑降低。"),
+                    Triple(R.drawable.ic_bili_like, "长按点赞", "按住点赞按钮，确认后一键三连。\n同时点赞、投币并收藏。"),
+                    Triple(R.drawable.ic_bili_cinema, "影院双手捏合", "调整幕布时双手捏合，松开吸附到最近一档。\n可拖动播控、双手转向或点按回中。"),
                     Triple(R.drawable.ic_bili_qr, "手机扫码接力", "点底栏「更多」里的扫码接力，手机扫码续播。\n关闭携带进度即可分享整集。"),
                     Triple(R.drawable.ic_bili_ab_loop, "A-B 区间复读", "在「更多」里点 A-B 标记起点，再点设 B 循环。\n再次点击即可关闭复读。"),
                 )
@@ -735,14 +735,14 @@ private fun GuideCard(modifier: Modifier, icon: Int, title: String, hint: String
     val shape = RoundedCornerShape(BiliTokens.CardRadius)
     Row(
         modifier.background(if (highlight) palette.blueSoft else palette.controlFill, shape)
-            .border(1.dp, palette.hairline, shape).padding(16.dp),
+            .padding(16.dp),
         horizontalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Box(
-            Modifier.size(42.dp).background(if (highlight) palette.controlFill else palette.pinkSoft, CircleShape),
+            Modifier.size(42.dp).background(palette.controlFill, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            BiliIcon(icon, tint = if (highlight) palette.blueInk else palette.pinkInk, size = 24.dp)
+            BiliIcon(icon, tint = if (highlight) palette.blueInk else palette.primaryInk, size = 24.dp)
         }
         Column {
             Text(title, style = BiliType.subtitle(), color = palette.primaryInk)
@@ -767,6 +767,16 @@ internal fun buildBiliShareUrl(
     return if (params.isEmpty()) base else base + params.joinToString("&", prefix = "?")
 }
 
+internal fun copyToClipboard(context: android.content.Context, title: String, text: String): Boolean {
+    return try {
+        val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return false
+        clipboard.setPrimaryClip(ClipData.newPlainText(title, text))
+        true
+    } catch (_: RuntimeException) {
+        false
+    }
+}
+
 @Composable
 internal fun ShareVideoModal(
     bvid: String,
@@ -781,7 +791,7 @@ internal fun ShareVideoModal(
     val scroll = rememberScrollState()
     var includeTime by remember(bvid, page, snapshotPositionMs) { mutableStateOf(snapshotPositionMs >= 1_000L) }
     val url = buildBiliShareUrl(bvid, page, totalPages, includeTime, snapshotPositionMs)
-    var copied by remember(url) { mutableStateOf(false) }
+    var copied by remember(url) { mutableStateOf<Boolean?>(null) }
     Box(
         Modifier.fillMaxSize().background(Color.Black.copy(alpha = .48f))
             .pointerInput(onDismiss) { detectTapGestures { onDismiss() } }.padding(24.dp),
@@ -827,10 +837,12 @@ internal fun ShareVideoModal(
                     }
                 }
                 Text(url, style = BiliType.meta(), color = palette.secondaryInk)
-                BiliTextButton(if (copied) "已复制 ✓" else "复制链接", onClick = {
-                    val clipboard = context.getSystemService(ClipboardManager::class.java) ?: return@BiliTextButton
-                    clipboard.setPrimaryClip(ClipData.newPlainText(title, url))
-                    copied = true
+                BiliTextButton(when (copied) {
+                    true -> "已复制 ✓"
+                    false -> "复制失败，点击重试"
+                    null -> "复制链接"
+                }, onClick = {
+                    copied = copyToClipboard(context, title, url)
                 }, modifier = Modifier.fillMaxWidth())
             }
         }
@@ -868,8 +880,7 @@ internal fun LocalFilterField(
 ) {
     val palette = LocalBiliPalette.current
     Row(
-        modifier.height(BiliTokens.HitCompact).background(palette.controlFill, CircleShape)
-            .border(1.dp, palette.hairline, CircleShape).padding(start = 14.dp),
+        modifier.height(BiliTokens.HitCompact).background(palette.controlFill, CircleShape).padding(start = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         BiliIcon(R.drawable.ic_bili_search, tint = palette.secondaryInk, size = 20.dp)

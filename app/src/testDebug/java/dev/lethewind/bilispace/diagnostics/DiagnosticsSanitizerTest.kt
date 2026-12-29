@@ -1,8 +1,5 @@
 package dev.lethewind.bilispace.diagnostics
 
-import dev.lethewind.bilispace.loopbackV4
-import dev.lethewind.bilispace.testIpv4
-import java.net.URI
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -10,8 +7,6 @@ import org.junit.Test
 
 class DiagnosticsSanitizerTest {
     private val clean = { text: String -> DiagnosticsSanitizer.clean(text, 2_000) }
-    private val lanHost = checkNotNull(testIpv4(192, 168, 31, 77).hostAddress)
-    private val mockJwt = listOf("eyJheader", "eyJpayload", "fakeSignature").joinToString(".")
 
     @Test fun everyCredentialShapeIsRemoved() {
         val secret = "s3cr3tV4lue"
@@ -38,7 +33,7 @@ class DiagnosticsSanitizerTest {
     }
 
     @Test fun commaInsideSessdataDoesNotLeakTheTail() {
-        val value = listOf("1a2b3c4d", "0".repeat(10), "ef567*c1").joinToString(",")
+        val value = "1a2b3c4d,1790000000,ef567*c1"
         for (text in listOf("SESSDATA=$value", value, value.replace(",", "%2C"), "x ${value.replace(",", "%252C")} y")) {
             val out = clean(text)
             assertFalse(out, out.contains("1a2b3c4d") || out.contains("ef567"))
@@ -48,27 +43,22 @@ class DiagnosticsSanitizerTest {
     @Test fun urlsLoseQueryAndUserButKeepThePath() {
         assertEquals("GET https://api.bilibili.com/x/player?*** failed",
             clean("GET https://api.bilibili.com/x/player?deadline=1&upsig=abc&mid=42 failed"))
-        val login = clean(URI("https", "user:pass", "host.test", -1, "/a", null, "token=zzz").toString())
+        val login = clean("https://user:pass@host.test/a#token=zzz")
         assertFalse(login, listOf("user", "pass", "zzz").any(login::contains))
     }
 
     @Test fun addressesAreRemovedAndVersionsStay() {
-        val ipv4 = listOf(testIpv4(10, 1, 2, 3), testIpv4(172, 16, 0, 9), loopbackV4, testIpv4(169, 254, 1, 1))
-        val ipv6 = listOf(
-            listOf("fe80", "", "1ff", "fe23", "4567", "890a").joinToString(":"),
-            listOf("fd00", "1", "2", "3", "4", "5", "6", "7").joinToString(":"),
-            listOf("", "", "1").joinToString(":"),
-        )
-        for (ip in ipv4.map { checkNotNull(it.hostAddress) } + lanHost + ipv6) {
+        for (ip in listOf("10.1.2.3", "172.16.0.9", "192.168.31.77", "127.0.0.1", "169.254.1.1", "fe80::1ff:fe23:4567:890a",
+            "fd00:1:2:3:4:5:6:7", "::1")) {
             for (text in listOf(ip, "failed to connect to /$ip", "host=$ip.")) assertFalse(text, clean(text).contains(ip))
         }
-        assertFalse(clean("http://$lanHost:8080/login").contains("192.168"))
+        assertFalse(clean("http://192.168.31.77:8080/login").contains("192.168"))
         assertEquals("version 1.0.1 at 12:30:45", clean("version 1.0.1 at 12:30:45"))
     }
 
     @Test fun bareHexAndJwtAreRemoved() {
         assertEquals("token ***", clean("token " + "0123456789abcdef".repeat(2)))
-        assertEquals("***", clean(mockJwt))
+        assertEquals("***", clean("eyJhbGciOi.eyJzdWIi.c2ln"))
     }
 
     @Test fun ordinaryDiagnosticsAreUntouchedAndCleaningIsIdempotent() {
@@ -76,7 +66,7 @@ class DiagnosticsSanitizerTest {
             "at dev.lethewind.bilispace.api.BiliCookieStore.load(BiliCookieStore.kt:42)", "网络连接失败，请重试")) {
             assertEquals(text, clean(text))
         }
-        val dirty = "Cookie: SESSDATA=a; bili_jct=b\nhttps://h.test/p?k=v $lanHost access_key=zz"
+        val dirty = "Cookie: SESSDATA=a; bili_jct=b\nhttps://h.test/p?k=v 10.0.0.1 access_key=zz"
         assertEquals(clean(dirty), clean(clean(dirty)))
     }
 
@@ -116,18 +106,19 @@ class DiagnosticsSanitizerTest {
         assertEquals("https://api.bilibili.com/x/player?*** ***", hexOut)
         assertFalse(hexOut, hexOut.contains("01234567"))
 
-        val ipOut = DiagnosticsSanitizer.clean("$longUrl $lanHost", 100)
+        val ipOut = DiagnosticsSanitizer.clean("$longUrl 192.168.31.77", 100)
         assertEquals("https://api.bilibili.com/x/player?*** ***", ipOut)
         assertFalse(ipOut, ipOut.contains("192."))
 
-        val jwtOut = DiagnosticsSanitizer.clean("$longUrl $mockJwt", 100)
+        val jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signaturePayload"
+        val jwtOut = DiagnosticsSanitizer.clean("$longUrl $jwt", 100)
         assertEquals("https://api.bilibili.com/x/player?*** ***", jwtOut)
-        assertFalse(jwtOut, jwtOut.contains("eyJheader"))
+        assertFalse(jwtOut, jwtOut.contains("eyJhbG"))
 
         val cookieHeader = "Cookie: " + "k=v; ".repeat(40)
-        val cookieOut = DiagnosticsSanitizer.clean("$cookieHeader\n$lanHost $bareHex", 100)
+        val cookieOut = DiagnosticsSanitizer.clean("$cookieHeader\n10.20.30.40 $bareHex", 100)
         assertEquals("Cookie: ***\n*** ***", cookieOut)
-        assertFalse(cookieOut, cookieOut.contains("192.168") || cookieOut.contains("012345"))
+        assertFalse(cookieOut, cookieOut.contains("10.20") || cookieOut.contains("012345"))
 
         val directCut = DiagnosticsSanitizer.clean("x".repeat(28) + " " + bareHex, 32)
         assertEquals("x".repeat(28) + " ***", directCut)

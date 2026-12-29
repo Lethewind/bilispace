@@ -4,6 +4,7 @@ package dev.lethewind.bilispace.player
 
 import android.app.Application
 import android.graphics.SurfaceTexture
+import android.media.MediaParser
 import android.net.Uri
 import android.os.Looper
 import android.view.Surface
@@ -18,6 +19,7 @@ import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.MediaParserExtractorAdapter
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -47,6 +49,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.RuntimeEnvironment
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
+import org.robolectric.shadow.api.Shadow
+import org.robolectric.util.ReflectionHelpers
 import java.io.IOException
 import java.lang.reflect.Proxy
 
@@ -68,12 +72,13 @@ class PlayerRecoveryAndSourceTest {
         var videoSize = VideoSize(1920, 1080)
         var state = Player.STATE_READY
         var seekable = true
-        var playerError: PlaybackException? = null
+        var playerError: ExoPlaybackException? = null
         var prepares = 0
         var stops = 0
         var releases = 0
         var clearItems = 0
         val urls = mutableListOf<String>()
+        val sources = mutableListOf<MediaSource>()
         val seeks = mutableListOf<Long>()
 
         val player: ExoPlayer = Proxy.newProxyInstance(
@@ -82,10 +87,14 @@ class PlayerRecoveryAndSourceTest {
         ) { _, method, args ->
             check(releases == 0) { "Call after release: ${method.name}" }
             when (method.name) {
+                "getVideoChangeFrameRateStrategy" -> 0
+                "setVideoChangeFrameRateStrategy", "addAnalyticsListener", "removeAnalyticsListener" -> Unit
                 "addListener" -> listener = args.single() as Player.Listener
                 "removeListener" -> listener = null
                 "setMediaSource" -> {
-                    urls += (args[0] as MediaSource).mediaItem.localConfiguration!!.uri.toString()
+                    val source = args[0] as MediaSource
+                    sources += source
+                    urls += source.mediaItem.localConfiguration!!.uri.toString()
                     position = args[1] as Long
                 }
                 "prepare" -> prepares++
@@ -203,6 +212,67 @@ class PlayerRecoveryAndSourceTest {
             ),
             result,
         )
+    }
+
+    @Test
+    fun first4kPrepareUsesPlatformForVideoAndMedia3ForAudio() = runTest {
+        val decoders = mutableListOf<FakeDecoder>()
+        val media = controller(decoders)
+        val video = DashStream(120, "https://example.org/4k", codecs = "hev1.1", width = 3840, height = 2160)
+        val audio = DashStream(30280, "https://example.org/aac", codecs = "mp4a.40.2")
+        val info = PlayStreamInfo("BV4k", 1L, 120, emptyList(), listOf(video), listOf(audio))
+        assertEquals(120, media.load(info, 120))
+        val decoder = decoders.single()
+        val tracks = ReflectionHelpers.getField<Array<MediaSource>>(decoder.sources.single(), "mediaSources")
+        assertEquals(listOf(video.baseUrl, audio.baseUrl), tracks.map { it.mediaItem.localConfiguration!!.uri.toString() })
+        assertTrue(usesPlatformParser(tracks[0]))
+        assertFalse(usesPlatformParser(tracks[1]))
+        assertEquals(1, decoder.prepares)
+        assertEquals("3840×2160", media.playback.value.formatStats.resolution)
+        assertNull(media.playback.value.error)
+    }
+
+    // Inspect what reached ExoPlayer, including the separate audio extractor on merged sources.
+    private fun usesPlatformParser(source: MediaSource) =
+        ReflectionHelpers.getField<Any>(source, "progressiveMediaExtractorFactory") is MediaParserExtractorAdapter.Factory
+
+    @Test
+    fun hevcNetworkFailureKeepsTheParserAndMovesToTheNextMirror() = runTest {
+        val decoders = mutableListOf<FakeDecoder>()
+        val media = controller(decoders)
+        val video = DashStream(120, "https://example.org/4k", listOf("https://example.org/backup"), codecId = 12)
+        media.load(PlayStreamInfo("BV4k", 1L, 120, emptyList(), listOf(video), emptyList()), 120)
+        val decoder = decoders.single()
+        decoder.emitError(ExoPlaybackException.createForSource(IOException("network"), PlaybackException.ERROR_CODE_IO_UNSPECIFIED))
+        assertEquals(listOf(video.baseUrl, video.backupUrls.single()), decoder.urls)
+        assertTrue(decoder.sources.all(::usesPlatformParser))
+    }
+
+    @Test
+    fun warmHevcParserFailureRetriesTheSameUrlBeforeSwitchingTracks() = runTest {
+        val decoders = mutableListOf<FakeDecoder>()
+        val media = controller(decoders, factory = {
+            FakeDecoder().apply {
+                if (decoders.size == 1) {
+                    playerError = ExoPlaybackException.createForSource(
+                        IOException("parser"), PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED)
+                }
+            }
+        })
+        val low = DashStream(80, "https://example.org/hd", codecId = 7)
+        val high = DashStream(120, "https://example.org/4k", codecId = 12)
+        val info = PlayStreamInfo("BV4k", 1L, 80, emptyList(), listOf(low, high), emptyList())
+        media.load(info, 80)
+        media.pause()
+        media.load(info, 120, switching = true)
+        assertEquals(listOf(low.baseUrl, high.baseUrl, high.baseUrl), decoders.map { it.urls.single() })
+        assertEquals(listOf(false, true, false), decoders.map { usesPlatformParser(it.sources.single()) })
+        assertEquals(1, decoders[1].releases)
+        assertNull(media.playback.value.error)
+        decoders.last().emitError(PlaybackException("extractor", IndexOutOfBoundsException(),
+            PlaybackException.ERROR_CODE_IO_UNSPECIFIED))
+        assertEquals(1, decoders.last().prepares)
+        assertNotNull(media.playback.value.error)
     }
 
     @Test
@@ -460,6 +530,83 @@ class PlayerRecoveryAndSourceTest {
         // Third switch hits maxErrorSwitches=2 circuit breaker even though more mirrors remain.
         val third = coordinator.decideErrorRecovery(networkError, fallbacks, hasRefresher = false)
         assertTrue(third is ErrorRecoveryAction.Fail)
+    }
+
+    private fun plan(id: Long = 1L) = BuiltStreamPlan(120, StreamKey("BV4k", id, 120), listOf("hvc1.1", "hvc1.1", "avc1.640033")
+        .mapIndexed { i, codec ->
+            PlaybackSource(DashStreamSelector.Source("https://cdn.example.org/$i"),
+                DashStream(120, "https://cdn.example.org/$i", codecs = codec), null, false)
+        }, null)
+
+    @Test
+    fun platformParserErrorsRetryMedia3OnceOnTheSame4kPairThenSkipBrokenMirrors() {
+        val hevc = DashStream(120, "https://example.org/4k", listOf("https://example.org/backup"), codecId = 12)
+        val info = PlayStreamInfo("BV4k", 1L, 120, emptyList(),
+            listOf(hevc, DashStream(120, "https://example.org/avc", codecId = 7)),
+            listOf(DashStream(30251, "https://example.org/flac", codecs = "flac"),
+                DashStream(30280, "https://example.org/aac", codecs = "mp4a.40.2")))
+        val plan = StreamSourceBuilder(cookies).buildPlan(info, 120, 0, false, true, true, false, AvcFallbacks())
+        val original = plan.sources.first()
+        assertTrue(original.urls.usePlatformVideoParser)
+        for (cause in listOf(Shadow.newInstanceOf(MediaParser.ParsingException::class.java),
+            Shadow.newInstanceOf(MediaParser.UnrecognizedInputFormatException::class.java))) {
+            val avc = AvcFallbacks()
+            val coordinator = PlayerRecoveryCoordinator()
+            coordinator.commitPlan(plan, null, resetBudget = true)
+            val error = ExoPlaybackException.createForSource(IOException(cause), PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+            assertEquals(ErrorRecoveryAction.SwitchSource(0), coordinator.decideErrorRecovery(error, avc, false))
+            assertEquals(original.urls.copy(usePlatformVideoParser = false), coordinator.currentSource!!.urls)
+            assertTrue(coordinator.sources.none { it.urls.usePlatformVideoParser })
+            assertEquals(original.videoTrack, coordinator.currentSource!!.videoTrack)
+            coordinator.commitPlan(plan, null, resetBudget = false)
+            assertFalse(coordinator.currentSource!!.urls.usePlatformVideoParser)
+            val vps = PlaybackException("loader", IndexOutOfBoundsException(), PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+            assertEquals(ErrorRecoveryAction.SwitchSource(0), coordinator.decideErrorRecovery(vps, avc, false))
+            assertEquals(listOf(7, 7), coordinator.sources.map { it.videoTrack!!.codecId })
+            assertTrue(checkNotNull(plan.streamKey) in avc)
+        }
+    }
+
+    @Test
+    fun emptyVpsListRetriesTheSameHevcStreamWithTheSystemParserAndRemembersIt() {
+        val coordinator = PlayerRecoveryCoordinator()
+        val avc = AvcFallbacks()
+        val crash = PlaybackException("loader", IllegalStateException(
+            IndexOutOfBoundsException("index (0) must be less than size (0)")), PlaybackException.ERROR_CODE_IO_UNSPECIFIED)
+        coordinator.commitPlan(plan(), null, resetBudget = true)
+        assertEquals(ErrorRecoveryAction.SwitchSource(0), coordinator.decideErrorRecovery(crash, avc, false))
+        assertEquals("https://cdn.example.org/0", coordinator.currentSource!!.urls.video)
+        assertEquals(listOf(true, true, false), coordinator.sources.map { it.urls.usePlatformVideoParser })
+        // The next open of this part skips the crash. Another part is not affected.
+        coordinator.commitPlan(plan(2), null, resetBudget = true)
+        assertFalse(coordinator.currentSource!!.urls.usePlatformVideoParser)
+        coordinator.commitPlan(plan(), null, resetBudget = true)
+        assertTrue(coordinator.currentSource!!.urls.usePlatformVideoParser)
+        // If the system parser fails as well, move on to AVC instead of looping.
+        assertEquals(ErrorRecoveryAction.SwitchSource(0), coordinator.decideErrorRecovery(crash, avc, false))
+        assertEquals("avc1.640033", coordinator.currentSource!!.videoTrack!!.codecs)
+    }
+
+    /** 1.5.0 log: frozen at 2402 ms for 45.9 s while the buffer crept up to 3398 ms. */
+    @Test
+    fun tricklingMirrorIsLeftAfterFifteenSecondsButAHealthyRebufferIsNot() {
+        fun switchedAt(bufferedPerSecond: Long, last: Boolean = false): Int? {
+            val decoder = FakeDecoder().apply { state = Player.STATE_BUFFERING; play = true }
+            val coordinator = PlayerRecoveryCoordinator()
+            coordinator.commitPlan(plan(), null, resetBudget = true)
+            if (last) coordinator.selectSource(2)
+            for (second in 0..40) {
+                val sample = Playback(positionMs = 2402, bufferedMs = 2402 + second * bufferedPerSecond, buffering = true)
+                val decision = coordinator.evaluateStall(sample, decoder.player, 1_000L + second * 1_000L, true, AvcFallbacks())
+                if (decision is StallDecision.SwitchSource) return second
+                assertEquals(StallDecision.None, decision)
+                if (sample.bufferedMs - 2402 >= 2_900) return null
+            }
+            return null
+        }
+        assertEquals(15, switchedAt(75))
+        assertNull(switchedAt(700))
+        assertNull("Nothing better to switch to", switchedAt(70, last = true))
     }
 
     @Test

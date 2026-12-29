@@ -63,8 +63,10 @@ internal object BiliBreakpoints {
     val SettingChipsInline = 590.dp
     /** Side by side switches and the account buttons fit as well. */
     val SettingRowInline = 760.dp
-    /** The library tabs, filter field and cleanup button share a row. */
+    /** The page title or a regular search field fits beside its tabs. */
     val LibraryBarInline = 720.dp
+    /** Library title, tabs, filter, view switch, refresh and account share one bar. */
+    val LibraryHeaderInline = 960.dp
     /** The search filters leave room for the "相关视频" label. */
     val SearchResultLabel = 920.dp
     /** Below this the navigation rail compacts its items and scrolls. */

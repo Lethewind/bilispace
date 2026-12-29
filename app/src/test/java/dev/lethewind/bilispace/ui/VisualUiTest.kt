@@ -22,8 +22,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import com.pico.spatial.ui.design.PicoTheme
-import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
 import dev.lethewind.bilispace.cinema.CinemaControls
 import dev.lethewind.bilispace.cinema.CinemaScaleGesture
 import androidx.compose.runtime.BroadcastFrameClock
@@ -87,7 +85,7 @@ abstract class VisualWindowTest {
 
     @After fun reset() {
         BiliImageCache.clear()
-        SpatialUiSession.appearanceMode = UiAppearanceMode.SYSTEM
+        SpatialUiSession.appearanceMode = UiAppearanceMode.DARK
         SpatialUiSession.alwaysShowPlayerControls = false
     }
 
@@ -150,6 +148,8 @@ abstract class VisualWindowTest {
             if (frameTime == 0L) frameTime = System.nanoTime()
             frameTime += 16_000_000
             clock.sendFrame(frameTime)
+            // A synthetic frame has no platform draw pass to lay out newly composed children.
+            (view.getChildAt(0) as? RootForTest)?.measureAndLayoutForTest()
         }
     }
 
@@ -634,7 +634,7 @@ class VisualUiTest : VisualWindowTest() {
                 assertTrue(texts("3D · 2D").isEmpty())
             }
             tap(icon("关闭更多功能").boundsInRoot.center)
-            tap(icon("全屏影院环境").boundsInRoot.center)
+            tap(icon(if (dev.lethewind.bilispace.BuildConfig.FLAVOR == "compat3d") "调暗播放环境" else "全屏影院环境").boundsInRoot.center)
             assertEquals(1, entries)
             settle(4100)
             assertTrue(texts("03:00").isEmpty())
@@ -890,6 +890,8 @@ class VisualUiTest : VisualWindowTest() {
             text("高山延时摄影")
             tap("关注")
             tap("三连")
+            assertFalse("三连需要明确确认", "三连" in events)
+            tap("确认三连")
             for (label in listOf("点赞", "投币", "收藏", "加入稍后再看")) {
                 tap(nodes.single { it.describes(label) && it.boundsInRoot.left > video.right }.boundsInRoot.center)
             }
@@ -973,22 +975,22 @@ class VisualUiTest : VisualWindowTest() {
             down = start(right)
             touch(down, MotionEvent.ACTION_MOVE, higher)
             settle(220)
-            assertEquals(audio.getStreamMaxVolume(music), audio.getStreamVolume(music))
-            text("音量  100%")
+            assertEquals(baseline, audio.getStreamVolume(music))
+            text("播放器音量  100%")
             capture("21_canvas_volume", 1530)
             touch(down, MotionEvent.ACTION_CANCEL, higher)
             assertEquals(baseline, audio.getStreamVolume(music))
             advanceUptime(320)
             down = start(right)
             touch(down, MotionEvent.ACTION_MOVE, higher)
-            text("音量  100%")
+            text("播放器音量  100%")
             touch(down, MotionEvent.ACTION_UP, higher)
-            assertEquals(audio.getStreamMaxVolume(music), audio.getStreamVolume(music))
-            text("音量  100%")
+            assertEquals(baseline, audio.getStreamVolume(music))
+            text("播放器音量  100%")
             advanceUptime(800)
-            text("音量  100%")
+            text("播放器音量  100%")
             settle(500)
-            assertTrue(texts("音量  100%").isEmpty())
+            assertTrue(texts("播放器音量  100%").isEmpty())
             assertEquals(listOf(210_000L), seeks)
         }
     }
@@ -1034,7 +1036,7 @@ class VisualUiTest : VisualWindowTest() {
             tap(like)
             val aborted = SystemClock.uptimeMillis()
             touch(aborted, MotionEvent.ACTION_DOWN, like)
-            advanceUptime(560)
+            advanceUptime(370)
             touch(aborted, MotionEvent.ACTION_UP, like)
             val outside = SystemClock.uptimeMillis()
             touch(outside, MotionEvent.ACTION_DOWN, like)
@@ -1048,10 +1050,26 @@ class VisualUiTest : VisualWindowTest() {
             icon("一键三连进度")
             capture("23_like_hold")
             settle(800)
-            assertEquals(listOf("点赞", "三连"), events)
+            assertEquals(listOf("点赞"), events)
             touch(held, MotionEvent.ACTION_UP, like)
+            tap("取消")
+            assertEquals(listOf("点赞"), events)
+            val again = SystemClock.uptimeMillis()
+            touch(again, MotionEvent.ACTION_DOWN, like)
+            advanceUptime(800)
+            touch(again, MotionEvent.ACTION_UP, like)
+            tap("确认三连")
             assertEquals(listOf("点赞", "三连"), events)
             assertTrue(nodes.none { it.describes("一键三连进度") })
+            val stale = SystemClock.uptimeMillis()
+            touch(stale, MotionEvent.ACTION_DOWN, like)
+            advanceUptime(800)
+            touch(stale, MotionEvent.ACTION_UP, like)
+            text("确认三连")
+            data.player = data.player.copy(gestureSession = data.player.gestureSession + 1)
+            settle()
+            assertTrue(texts("确认三连").isEmpty())
+            assertEquals(listOf("点赞", "三连"), events)
         }
     }
 
@@ -1101,7 +1119,11 @@ class VisualUiTest : VisualWindowTest() {
             touch(down, MotionEvent.ACTION_MOVE, across)
             touch(down, MotionEvent.ACTION_UP, across)
             settle()
-            assertTrue(android.view.SpaceFlingCheckerProxy.reports > reports)
+            if (dev.lethewind.bilispace.BuildConfig.FLAVOR == "spatial") {
+                assertTrue(android.view.SpaceFlingCheckerProxy.reports > reports)
+            } else {
+                assertEquals("AndroidX scrolls without the PICO OS bridge", reports, android.view.SpaceFlingCheckerProxy.reports)
+            }
             assertTrue(events.toString(), events.isEmpty())
         }
     }
@@ -1117,12 +1139,13 @@ class VisualUiTest : VisualWindowTest() {
             }
         }
         window({
-            PicoTheme {
+            BiliSpatialTheme {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CinemaControls(data.player, false, actions, wake, scale)
                 }
             }
         }) {
+            tap("影院设置")
             tap("调整幕布")
             scale.begin(1f)
             scale.adjust(1.32f)
@@ -1131,15 +1154,16 @@ class VisualUiTest : VisualWindowTest() {
             assertTrue(saved.isEmpty())
             scale.finish(actions::setCinemaScreenScale)
             settle(160)
-            text("已保存 · 132%")
+            text("已保存 · 140%")
             text("完成调整")
             text("退出影院")
             capture("24_stage_scale")
             advanceUptime(1400)
-            assertTrue(texts("已保存 · 132%").isEmpty())
+            assertTrue(texts("已保存 · 140%").isEmpty())
             tap("完成调整")
+            tap("影院设置")
             tap("巨幕")
-            assertEquals(listOf(1.32f, 1.2f), saved)
+            assertEquals(listOf(1.4f, 1.2f), saved)
         }
     }
 
@@ -1147,8 +1171,7 @@ class VisualUiTest : VisualWindowTest() {
         window({
             val guarded = Modifier.biliSpatialHover(enabled = true)
             assertSame(Modifier, guarded)
-            // Also exercise the SDK's own unsupported-platform path on Android 15.
-            Box(Modifier.fillMaxSize().spatialHoverEffect())
+            Box(Modifier.fillMaxSize().then(guarded))
         }) {
             hover(MotionEvent.ACTION_HOVER_ENTER, Offset(100f, 100f))
             hover(MotionEvent.ACTION_HOVER_EXIT, Offset(100f, 100f))

@@ -46,7 +46,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.AppSettings
@@ -54,6 +53,7 @@ import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.DanmakuSettings
 import dev.lethewind.bilispace.model.PlaybackLoopMode
 import dev.lethewind.bilispace.model.PlayerUiState
+import dev.lethewind.bilispace.model.RelationStatus
 import dev.lethewind.bilispace.model.SleepTimerOption
 import dev.lethewind.bilispace.model.VideoAspectMode
 
@@ -94,13 +94,13 @@ internal fun commonMenu(state: PlayerUiState, v2: UiV2PlayerExtra, controls: Con
     val danmaku = state.danmakuSettings.enabled
     val liked = detail?.isLiked == true
     val coined = detail?.isCoined == true
-    val favorited = v2.isFavorited || detail?.isFavorited == true
+    val favorited = state.defaultFavorite?.containsVideo == true
     val interaction = listOf(
         MoreMenuItem(
             MoreMenuAction.Compose, R.drawable.ic_bili_comment,
             label = if (state.danmakuSending) "发送中…" else "发弹幕",
             tooltip = if (state.danmakuSending) "正在发送弹幕" else "发送弹幕",
-            enabled = !state.danmakuSending,
+            enabled = state.hasPart && !state.danmakuSending,
         ),
         MoreMenuItem(
             MoreMenuAction.ToggleDanmaku,
@@ -112,56 +112,71 @@ internal fun commonMenu(state: PlayerUiState, v2: UiV2PlayerExtra, controls: Con
         MoreMenuItem(MoreMenuAction.DanmakuSettings, R.drawable.ic_bili_tune, "弹幕设置"),
         MoreMenuItem(
             MoreMenuAction.Subtitle, R.drawable.ic_bili_subtitle,
-            label = if (!v2.subtitleAvailable) "暂无字幕" else if (v2.subtitleEnabled) "字幕 · 开" else "字幕",
+            label = when {
+                state.subtitleLoadFailed -> "重试字幕"
+                state.subtitleMetadataLoading -> "字幕加载中"
+                !v2.subtitleAvailable -> "暂无字幕"
+                v2.subtitleEnabled -> "字幕 · 开"
+                else -> "字幕"
+            },
             tooltip = when {
+                state.subtitleLoadFailed -> "字幕加载失败，点击重试"
+                state.subtitleMetadataLoading -> "正在读取字幕信息"
                 !v2.subtitleAvailable -> "暂无字幕"
                 v2.subtitleEnabled -> "关闭字幕"
                 else -> "开启 ${v2.subtitleLabel.ifBlank { "AI 字幕" }}"
             },
             active = v2.subtitleEnabled && v2.subtitleAvailable, blue = true,
-            enabled = v2.subtitleAvailable,
+            enabled = !state.subtitleMetadataLoading && (v2.subtitleAvailable || state.subtitleLoadFailed),
         ),
         MoreMenuItem(
             MoreMenuAction.QuickNote, R.drawable.ic_bili_note,
             label = "记一句",
             tooltip = "摘录当前字幕并记笔记",
-            enabled = detail != null,
+            enabled = state.hasPart,
         ),
         MoreMenuItem(
             MoreMenuAction.Like, R.drawable.ic_bili_like, if (liked) "取消点赞" else "点赞",
-            active = liked, enabled = detail != null,
+            active = liked, enabled = detail != null && state.canInteract,
         ),
         MoreMenuItem(
-            MoreMenuAction.Triple, R.drawable.ic_bili_spark_tv, "三连", "一键三连", enabled = detail != null,
+            MoreMenuAction.Triple, if (state.canInteract) R.drawable.ic_bili_spark_tv else R.drawable.ic_bili_refresh,
+            when (state.relationStatus) {
+                RelationStatus.RETRY -> "重试同步"
+                RelationStatus.LOADING -> "同步中"
+                else -> "三连"
+            },
+            if (state.canInteract) "一键三连" else "重新同步互动状态",
+            enabled = detail != null && state.relationStatus != RelationStatus.LOADING,
         ),
         MoreMenuItem(
-            MoreMenuAction.Coin, R.drawable.ic_bili_coin, if (coined) "已投币" else "投币",
-            active = coined, enabled = detail != null,
+            MoreMenuAction.Coin, R.drawable.ic_bili_coin, detail?.coinLabel ?: "投币",
+            tooltip = if (detail?.canGiveCoin == true) "已投 ${detail.coinsGiven}/${detail.coinLimit} 枚，本次投 1 枚" else "已达投币上限",
+            active = coined, enabled = detail?.canGiveCoin == true && state.canInteract,
         ),
         MoreMenuItem(
             MoreMenuAction.Favorite, R.drawable.ic_bili_star,
-            label = if (favorited) "已收藏" else "收藏",
-            tooltip = if (favorited) "取消收藏" else "收藏",
-            active = favorited, enabled = detail != null,
+            label = state.favoriteLabel,
+            active = favorited, enabled = detail != null && state.relationStatus != RelationStatus.LOADING,
         ),
         MoreMenuItem(
             MoreMenuAction.WatchLater, R.drawable.ic_bili_watch_later,
-            label = if (state.isInWatchLater) "已加稍后" else "稍后再看",
+            label = if (!state.watchLaterSynced) "同步稍后" else if (state.isInWatchLater) "已加稍后" else "稍后再看",
             tooltip = state.watchLaterLabel,
-            active = state.isInWatchLater, blue = true, enabled = detail != null,
+            active = state.watchLaterSynced && state.isInWatchLater, blue = true, enabled = detail != null,
         ),
     )
     val shortcuts = buildList {
         add(MoreMenuItem(MoreMenuAction.Storyboard, R.drawable.ic_bili_grid, "摊开看", "摊开看画面墙",
             enabled = canOpenStoryboard(state)))
         if (state.chapters.isNotEmpty()) {
-            add(MoreMenuItem(MoreMenuAction.PreviousChapter, R.drawable.ic_bili_prev_chapter, "上一章", "跳到上一章"))
-            add(MoreMenuItem(MoreMenuAction.NextChapter, R.drawable.ic_bili_next_chapter, "下一章", "跳到下一章"))
+            add(MoreMenuItem(MoreMenuAction.PreviousChapter, R.drawable.ic_bili_prev_chapter, "上一章", "跳到上一章", enabled = state.seekable))
+            add(MoreMenuItem(MoreMenuAction.NextChapter, R.drawable.ic_bili_next_chapter, "下一章", "跳到下一章", enabled = state.seekable))
         }
         // The wide transport bar already carries these.
         if (controls != ControlLayout.Wide) {
-            add(MoreMenuItem(MoreMenuAction.Rewind, R.drawable.ic_bili_rewind, "后退 10 秒"))
-            add(MoreMenuItem(MoreMenuAction.Forward, R.drawable.ic_bili_forward, "前进 10 秒"))
+            add(MoreMenuItem(MoreMenuAction.Rewind, R.drawable.ic_bili_rewind, "后退 10 秒", enabled = state.seekable))
+            add(MoreMenuItem(MoreMenuAction.Forward, R.drawable.ic_bili_forward, "前进 10 秒", enabled = state.seekable))
         }
         if (controls == ControlLayout.Narrow) {
             add(MoreMenuItem(MoreMenuAction.Mute, R.drawable.ic_bili_tune,
@@ -202,16 +217,19 @@ internal fun toolsMenu(
             MoreMenuAction.AbLoop, R.drawable.ic_bili_ab_loop,
             label = if (looping) "A-B ✓" else if (hasA) "设 B" else "A-B",
             tooltip = if (looping) "关闭 A-B 复读" else if (hasA) "设置 B 点" else "设置 A 点",
-            active = hasA, blue = looping,
+            active = hasA, blue = looping, enabled = looping || state.canSetLoop,
         ))
         add(MoreMenuItem(MoreMenuAction.Mirror, R.drawable.ic_bili_appearance, "镜像", "水平镜像画面",
             active = state.isMirrored))
-        if (BuildConfig.FLAVOR != "compat3d") {
+        val compat = BuildConfig.FLAVOR == "compat3d"
+        if (!compat) {
             add(MoreMenuItem(MoreMenuAction.Stereo, R.drawable.ic_bili_3d, "3D · ${v2.video3dMode.label}",
-                "2D / 3D 立体模式", active = v2.video3dMode != UiVideo3dMode.MONO))
+                "立体模式在空间影院中生效", active = v2.video3dMode != UiVideo3dMode.MONO))
         }
-        add(MoreMenuItem(MoreMenuAction.Theater, R.drawable.ic_bili_theater, "影院调暗",
-            if (state.theaterDimming) "退出影院调暗" else "影院调暗", active = state.theaterDimming))
+        add(MoreMenuItem(MoreMenuAction.Theater, R.drawable.ic_bili_theater,
+            if (compat) "环境调暗" else "影院调暗",
+            if (compat) state.cinemaActionLabel else if (state.theaterDimming) "退出影院调暗" else "影院调暗",
+            active = state.theaterDimming))
         add(MoreMenuItem(MoreMenuAction.AudioOnly, R.drawable.ic_bili_headphones, "躺平听播",
             if (state.audioOnlyMode) "退出躺平听播" else "切入躺平听播", active = state.audioOnlyMode))
         add(MoreMenuItem(MoreMenuAction.Intro, R.drawable.ic_bili_skip,
@@ -222,20 +240,15 @@ internal fun toolsMenu(
             if (outro > 0) "提前跳过片尾 · ${outro}秒" else "提前跳过片尾 · 关", active = outro > 0))
         add(MoreMenuItem(
             MoreMenuAction.Sponsor, R.drawable.ic_bili_skip, "跳过恰饭",
-            tooltip = when {
-                v2.sponsorSegmentActive -> "跳过恰饭片段"
-                v2.sponsorBlockAutoSkip -> "关闭自动跳过恰饭"
-                else -> "开启自动跳过恰饭"
-            },
-            // Outside a segment the tile switches auto skip, so it has to show which way it is switched.
-            active = v2.sponsorSegmentActive || v2.sponsorBlockAutoSkip, blue = !v2.sponsorSegmentActive,
+            tooltip = if (v2.sponsorBlockAutoSkip) "关闭自动跳过恰饭" else "开启自动跳过恰饭",
+            active = v2.sponsorBlockAutoSkip, blue = true,
         ))
-        if (controls != ControlLayout.Wide) {
-            add(MoreMenuItem(MoreMenuAction.Stage, R.drawable.ic_bili_cinema, "全屏影院", "全屏影院环境",
-                active = if (BuildConfig.FLAVOR == "compat3d") state.theaterDimming else v2.theaterStageActive))
+        if (!compat && controls != ControlLayout.Wide) {
+            add(MoreMenuItem(MoreMenuAction.Stage, R.drawable.ic_bili_cinema, "全屏影院", state.cinemaActionLabel,
+                active = v2.theaterStageActive))
         }
         // The flat build has a single Activity and no second window to move to.
-        if (BuildConfig.FLAVOR != "compat3d") {
+        if (!compat) {
             val embedded = v2.hostMode == UiPlayerHostMode.EMBEDDED
             add(MoreMenuItem(MoreMenuAction.Window, R.drawable.ic_bili_window,
                 if (embedded) "独立窗口" else "内嵌窗口",
@@ -320,10 +333,10 @@ internal fun MoreMenuPanel(
             MoreMenuAction.Compose -> onOpenPanel(CinemaPanel.Composer)
             MoreMenuAction.ToggleDanmaku -> actions.updateDanmakuSettings { it.copy(enabled = !it.enabled) }
             MoreMenuAction.DanmakuSettings -> onOpenPanel(CinemaPanel.Danmaku)
-            MoreMenuAction.Subtitle -> v2Callbacks.onToggleSubtitle()
+            MoreMenuAction.Subtitle -> if (state.subtitleLoadFailed) actions.requestSubtitleCues() else v2Callbacks.onToggleSubtitle()
             MoreMenuAction.QuickNote -> actions.captureSubtitleNote()
             MoreMenuAction.Like -> actions.toggleLike()
-            MoreMenuAction.Triple -> actions.tripleAction()
+            MoreMenuAction.Triple -> if (state.relationStatus == RelationStatus.RETRY) actions.retryRelation() else actions.tripleAction()
             MoreMenuAction.Coin -> actions.giveCoin()
             MoreMenuAction.Favorite -> v2Callbacks.onToggleFavorite()
             MoreMenuAction.WatchLater -> actions.toggleWatchLater()
@@ -341,7 +354,7 @@ internal fun MoreMenuPanel(
             MoreMenuAction.AudioOnly -> { onDismiss(); actions.toggleAudioOnlyMode() }
             MoreMenuAction.Intro -> actions.updateSettings { it.copy(skipIntroSec = IntroSkipSteps.after(it.skipIntroSec)) }
             MoreMenuAction.Outro -> actions.updateSettings { it.copy(skipOutroSec = OutroSkipSteps.after(it.skipOutroSec)) }
-            MoreMenuAction.Sponsor -> v2Callbacks.onSkipSponsorSegment()
+            MoreMenuAction.Sponsor -> actions.toggleSponsorBlock()
             MoreMenuAction.Stage -> { onDismiss(); v2Callbacks.onEnterCinemaStage() }
             MoreMenuAction.Window -> {
                 onDismiss()
@@ -430,14 +443,14 @@ private fun MoreMenuTab(label: String, active: Boolean, onClick: () -> Unit) {
     val palette = LocalBiliPalette.current
     Box(
         Modifier.height(MenuHit).widthIn(min = 56.dp)
-            .background(if (active) palette.pinkSoft else palette.controlFill, CircleShape)
+            .background(if (active) palette.selectFill else palette.controlFill, CircleShape)
             .semantics { selected = active }
             .biliClickable(BiliTokens.PillRadius, cue = BiliCue.Select, role = Role.Tab, onClick = onClick)
             .padding(horizontal = 12.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, style = BiliType.meta().copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium),
-            color = if (active) palette.pinkInk else palette.secondaryInk, maxLines = 1)
+            color = if (active) palette.primaryInk else palette.secondaryInk, maxLines = 1)
     }
 }
 
@@ -477,13 +490,13 @@ private fun MoreMenuTile(item: MoreMenuItem, stacked: Boolean, modifier: Modifie
     val bg = when {
         !item.enabled || !item.active -> palette.controlFill
         item.blue -> palette.blueSoft
-        else -> palette.pinkSoft
+        else -> palette.selectFill
     }
     val ink = when {
         !item.enabled -> palette.secondaryInk.copy(alpha = 0.65f)
         !item.active -> palette.primaryInk
         item.blue -> palette.blueInk
-        else -> palette.pinkInk
+        else -> palette.primaryInk
     }
     LocalMoreMenuTileObserver.current?.let { observer -> SideEffect { observer(item.label) } }
     val icon: @Composable () -> Unit = {

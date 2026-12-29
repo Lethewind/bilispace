@@ -6,7 +6,6 @@ import dev.lethewind.bilispace.model.MainNavTab
 import dev.lethewind.bilispace.model.PlayerUiState
 import dev.lethewind.bilispace.model.QrLoginState
 import dev.lethewind.bilispace.model.UserProfile
-import dev.lethewind.bilispace.testIpv4
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
@@ -100,9 +99,8 @@ class DiagnosticsRecorderTest {
     @Test fun crashSurvivesARestartWithoutCredentials() {
         val first = recorder()
         first.onEvent("application start", null)
-        val cause = IOException("Cookie: SESSDATA=fakeSession; bili_jct=fakeCsrf")
-        val address = testIpv4(192, 168, 1, 8).hostAddress
-        first.recordCrash(Thread("worker"), IllegalStateException("access_key=hidden at $address", cause))
+        val cause = IOException("Cookie: SESSDATA=topsecret; bili_jct=alsosecret")
+        first.recordCrash(Thread("worker"), IllegalStateException("access_key=hidden at 192.168.1.8", cause))
 
         val restarted = recorder() // A new process shares only the file.
         val crash = checkNotNull(restarted.lastCrash())
@@ -113,7 +111,7 @@ class DiagnosticsRecorderTest {
         assertEquals("application start", crash.getValue("recent_events").jsonArray.single().jsonObject.text("event"))
         assertEquals(crash.number("time_ms"), restarted.summary().number("last_crash_time_ms"))
         val raw = file.readText()
-        assertFalse(raw, listOf("fakeSession", "fakeCsrf", "hidden", "192.168").any(raw::contains))
+        assertFalse(raw, listOf("topsecret", "alsosecret", "hidden", "192.168").any(raw::contains))
         assertEquals(listOf(CrashStore.FILE_NAME), folder.root.list()?.toList())
     }
 

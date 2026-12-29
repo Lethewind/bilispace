@@ -38,7 +38,7 @@ import kotlinx.coroutines.launch
 
 private fun MainBrowseUiState.backAction(): (BiliSpaceActions.() -> Unit)? = when {
     qrLogin.visible -> BiliSpaceActions::dismissQrLogin
-    player.theaterStageActive -> BiliSpaceActions::exitCinemaStage
+    player.cinemaSessionActive -> BiliSpaceActions::exitCinemaStage
     player.companionOpen -> ({ toggleCompanion() })
     player.audioOnlyMode -> ({ setAudioOnlyMode(false) })
     player.isOpen -> BiliSpaceActions::closePlayer
@@ -50,8 +50,8 @@ private fun MainBrowseUiState.backAction(): (BiliSpaceActions.() -> Unit)? = whe
 /** One stack across windows. Register navigation first so enabled BackHandlers always win. */
 internal class BackLayerRegistry(
     scope: CoroutineScope,
-    state: StateFlow<MainBrowseUiState>,
-    actions: BiliSpaceActions,
+    private val state: StateFlow<MainBrowseUiState>,
+    private val actions: BiliSpaceActions,
 ) {
     private class HostBinding(
         var refCount: Int,
@@ -74,6 +74,10 @@ internal class BackLayerRegistry(
         }
     }
 
+    fun handleBack() {
+        if (state.value.qrLogin.visible) actions.dismissQrLogin() else dispatcher.onBackPressed()
+    }
+
     // Keep the Activity's system fallback when neither a modal nor navigation can consume Back.
     fun attach(host: OnBackPressedDispatcherOwner) {
         attachScoped(host)
@@ -86,7 +90,7 @@ internal class BackLayerRegistry(
             existing.refCount++
         } else {
             val bridge = host.onBackPressedDispatcher.addCallback(host, enabled = enabled.value) {
-                dispatcher.onBackPressed()
+                handleBack()
             }
             val syncJob = host.lifecycleScope.launch {
                 enabled.collect { bridge.isEnabled = it }
@@ -124,7 +128,7 @@ internal class BackLayerRegistry(
     }
 }
 
-private fun Context.findActivity(): Activity? =
+internal fun Context.findActivity(): Activity? =
     generateSequence(this) { (it as? ContextWrapper)?.baseContext }
         .filterIsInstance<Activity>()
         .firstOrNull()
@@ -142,7 +146,7 @@ internal fun bindOnBackInvokedDispatcher(
 ): () -> Unit {
     val callback = OnBackInvokedCallback {
         if (backLayers.dispatcher.hasEnabledCallbacks()) {
-            backLayers.dispatcher.onBackPressed()
+            backLayers.handleBack()
         }
     }
     var registered = false

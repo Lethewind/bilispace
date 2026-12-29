@@ -46,6 +46,7 @@ class FlagshipControllerTest {
         fun row(id: String) = """{"title":"clip","bvid":"$id"}"""
         val data = when (url.pathSegments.last()) {
             "nav" -> """{"isLogin":$signedIn,"mid":7,"wbi_img":{"img_url":"${"1".repeat(32)}","sub_url":"${"2".repeat(32)}"}}"""
+            "relation" -> """{"attention":false,"like":false,"coin":0,"favorite":false}"""
             "rcmd" -> """{"item":[${row("BVhome")}]}"""
             "toview" -> """{"list":[${row("BVother")}]}"""
             "card" -> """{"card":{"name":"up$mid","face":"//img","sign":"hi"},"follower":8,"following":false}"""
@@ -229,7 +230,7 @@ class FlagshipControllerTest {
                 "card" -> """{"code":0,"data":{"card":{"name":"up42"},"follower":0,"following":true}}"""
                 "relation" -> {
                     release.await(8, TimeUnit.SECONDS)
-                    """{"code":0,"data":{"attention":true,"like":true}}"""
+                    """{"code":0,"data":{"attention":true,"like":true,"coin":0}}"""
                 }
                 else -> null
             }

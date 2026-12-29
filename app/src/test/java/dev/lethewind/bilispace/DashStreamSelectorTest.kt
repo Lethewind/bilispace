@@ -3,6 +3,7 @@ package dev.lethewind.bilispace
 import dev.lethewind.bilispace.api.DashStreamSelector
 import dev.lethewind.bilispace.api.DashStreamSelector.Source
 import dev.lethewind.bilispace.model.*
+import dev.lethewind.bilispace.player.supportsPlatformVideoParser
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -20,16 +21,36 @@ class DashStreamSelectorTest {
         val initial = DashStreamSelector.select(info, 80)
         assertEquals(avc, initial.video)
         assertEquals(Source("avc", "aac"), initial.sources.first())
-        assertTrue(Source("hevc", "aac") in initial.sources)
+        assertTrue(Source("hevc", "aac", usePlatformVideoParser = true) in initial.sources)
         val resume = DashStreamSelector.select(info, 120, resuming = true)
         assertEquals(avc, resume.video)
         assertEquals(Source("avc", "aac"), resume.sources.first())
-        assertTrue(Source("hevc", "aac") in resume.sources)
+        assertTrue(Source("hevc", "aac", usePlatformVideoParser = true) in resume.sources)
         val lowerAvc = info.copy(videoStreams = listOf(avc.copy(id = 64), hevc, av1))
         assertEquals(hevc, DashStreamSelector.select(lowerAvc, resuming = true).video)
         val byId = avc.copy(id = 116, codecs = "", codecId = 7)
         val fullHd = info.copy(videoStreams = listOf(hevc.copy(id = 116), byId))
         assertEquals(byId, DashStreamSelector.select(fullHd, 116, resuming = true).video)
+    }
+
+    @Test fun hevcUsesThePlatformFromApi30ForAllMirrorsAndAudioPairsOnly() {
+        val flac = audio.copy(baseUrl = "flac", backupUrls = emptyList(), codecs = "flac")
+        for (codec in listOf("hev1.1.6", "hvc1.1", "dvhe.05", "dvh1.05", "")) {
+            val high = hevc.copy(id = 120, width = 3840, height = 2160, codecs = codec,
+                codecId = if (codec.isEmpty()) 12 else 0)
+            val streams = info.copy(currentQn = 120, audioStreams = listOf(flac, audio),
+                videoStreams = listOf(avc.copy(id = 120), av1.copy(id = 120), high))
+            for (sdk in listOf(29, 30, 32, 35)) {
+                val selected = DashStreamSelector.select(streams, preferHiResAudio = true,
+                    platformParserAvailable = supportsPlatformVideoParser(sdk))
+                assertEquals(high, selected.video)
+                assertEquals(Source("hevc", "flac", usePlatformVideoParser = sdk >= 30), selected.sources.first())
+                for (source in selected.sources) {
+                    val isHevc = source.video == "hevc" || source.video == "v2"
+                    assertEquals("sdk=$sdk codec=$codec $source", isHevc && sdk >= 30, source.usePlatformVideoParser)
+                }
+            }
+        }
     }
 
     @Test fun x86SdHigh51UsesPlatformParsedHevcOnFirstPlayAndResume() {
@@ -61,13 +82,14 @@ class DashStreamSelectorTest {
         fun select(vararg tracks: DashStream) =
             DashStreamSelector.select(info.copy(videoStreams = tracks.toList()), x86Emulator = true)
         assertEquals(normal, select(high, normal, hevc.copy(id = 32)).video)
-        assertTrue(select(normal, hevc.copy(id = 32)).sources.none { it.usePlatformVideoParser })
+        assertEquals(Source("normal", "aac"), select(normal, hevc.copy(id = 32)).sources.first())
         assertEquals(listOf(Source("mp4")), select(high, hevc.copy(id = 16)).sources)
         val onlyHigh = info.copy(videoStreams = listOf(high), fallbackMp4Url = null)
         assertEquals(high, DashStreamSelector.select(onlyHigh, x86Emulator = true).video)
         assertEquals(high.copy(id = 80), select(high.copy(id = 80), hevc).video)
         val premium = hevc.copy(id = 126, codecs = "dvh1.05")
-        assertEquals(Source("hevc", "aac"), select(high.copy(id = 126), premium).sources.first())
+        assertEquals(Source("hevc", "aac", usePlatformVideoParser = true),
+            select(high.copy(id = 126), premium).sources.first())
     }
 
     @Test fun highQualityResumesKeepHevcAndLosslessAudioUnlessThatQualityFailed() {
@@ -98,9 +120,9 @@ class DashStreamSelectorTest {
         val selected = DashStreamSelector.select(premium, 120)
         assertEquals(hevc.copy(id = 120), selected.video)
         assertEquals(audio, selected.audio)
-        assertEquals(Source("hevc", "aac"), selected.sources.first())
-        assertEquals(Source("v2", "a2"), selected.sources[1])
-        assertTrue(Source("v2", "aac") in selected.sources)
+        assertEquals(Source("hevc", "aac", usePlatformVideoParser = true), selected.sources.first())
+        assertEquals(Source("v2", "a2", usePlatformVideoParser = true), selected.sources[1])
+        assertTrue(Source("v2", "aac", usePlatformVideoParser = true) in selected.sources)
         assertEquals(Source("mp4"), selected.sources.last())
         assertEquals(selected.sources.distinct(), selected.sources)
     }

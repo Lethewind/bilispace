@@ -90,7 +90,8 @@ class V17VisualTest : VisualWindowTest() {
                 data.selectMainTab(MainNavTab.POPULAR)
                 settle()
                 checkGrid(columns)
-                shot("popular", "全站热门 · 分区精选")
+                // The categories replaced the subtitle. An unselected one is the faintest text on the bar.
+                shot("popular", "知识")
                 data.selectMainTab(MainNavTab.SEARCH)
                 data.submitSearch("山海")
                 settle()

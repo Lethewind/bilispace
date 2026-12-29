@@ -2,7 +2,9 @@
 
 package dev.lethewind.bilispace.player
 
+import android.media.MediaParser
 import androidx.media3.common.C
+import androidx.media3.common.ParserException
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.datasource.HttpDataSource
@@ -36,19 +38,27 @@ internal fun PlaybackException.isTransientCodecStateFailure(): Boolean {
     }
 }
 
-internal fun PlaybackException.isVideoFormatFailure(): Boolean {
-    if (isAudioFailure()) return false
-    return when (errorCode) {
-        PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
-        PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+private fun PlaybackException.isVideoParserFailure(): Boolean {
+    if ((this as? ExoPlaybackException)?.type == ExoPlaybackException.TYPE_RENDERER) return false
+    if (errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+        errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+    ) return true
+    // Both extractors can surface through Loader's generic IO error. A network failure alone
+    // should still advance to the next CDN, without changing the parser.
+    return generateSequence(cause) { it.cause }.any {
+        it is IndexOutOfBoundsException || it is ParserException ||
+            it is MediaParser.ParsingException || it is MediaParser.UnrecognizedInputFormatException
+    }
+}
+
+internal fun PlaybackException.isVideoFormatFailure(): Boolean =
+    when (errorCode) {
         PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
         PlaybackException.ERROR_CODE_DECODING_FAILED,
         PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED,
-        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES -> true
-        else -> generateSequence<Throwable>(this) { it.cause }
-            .any { it is IndexOutOfBoundsException || it is androidx.media3.common.ParserException }
+        PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES -> !isAudioFailure()
+        else -> isVideoParserFailure()
     }
-}
 
 internal fun PlaybackException.httpStatusCode(): Int? =
     generateSequence<Throwable>(this) { it.cause }
@@ -118,6 +128,10 @@ internal class PlayerRecoveryCoordinator(
     private var lowBufferPositionMs: Long = 0L
     private var lowBufferBufferedMs: Long = 0L
     private var lowBufferRecoveries: Int = 0
+    private var trickleSince: Long? = null
+    private var tricklePositionMs: Long = 0L
+    private var trickleBufferedMs: Long = 0L
+    private val parserFallbacks = StreamFallbacks()
     private var stablePlaybackSince: Long? = null
     private var stablePlaybackStartPosMs: Long = C.TIME_UNSET
     private var stablePlaybackLastPosMs: Long = C.TIME_UNSET
@@ -158,6 +172,7 @@ internal class PlayerRecoveryCoordinator(
             sourceId++
             stalledSince = null
             lowBufferStalledSince = null
+            trickleSince = null
             resetStablePlaybackTracking()
         }
         return id
@@ -197,6 +212,7 @@ internal class PlayerRecoveryCoordinator(
     fun clearStallTimer() {
         stalledSince = null
         lowBufferStalledSince = null
+        trickleSince = null
         resetStablePlaybackTracking()
     }
 
@@ -204,12 +220,14 @@ internal class PlayerRecoveryCoordinator(
         interacting = pressed
         stalledSince = null
         lowBufferStalledSince = null
+        trickleSince = null
         resetStablePlaybackTracking()
     }
 
     fun awaitFirstProgress(targetMs: Long, previousMs: Long = C.TIME_UNSET) {
         stalledSince = null
         lowBufferStalledSince = null
+        trickleSince = null
         resetStablePlaybackTracking()
         progressTargetMs = targetMs
         preSeekPositionMs = previousMs
@@ -242,7 +260,7 @@ internal class PlayerRecoveryCoordinator(
         if (resetBudget) resetBudget() else refreshInFlight = false
         streamKey = plan.streamKey
         this.requestMeta = requestMeta
-        sources = plan.sources
+        sources = sourcesFor(plan)
         index = 0
         setPlaybackError(null)
         if (advanceSource) sourceId++
@@ -290,11 +308,36 @@ internal class PlayerRecoveryCoordinator(
         return true
     }
 
+    fun sourcesFor(plan: BuiltStreamPlan): List<PlaybackSource> =
+        if (plan.streamKey != null && plan.streamKey in parserFallbacks) {
+            plan.sources.map(PlaybackSource::withFallbackParser)
+        } else plan.sources
+
+    // A warm candidate must be able to retry without replacing the currently playing plan.
+    fun retryParser(
+        candidates: List<PlaybackSource>, current: Int, key: StreamKey?, error: PlaybackException,
+    ): List<PlaybackSource>? {
+        val source = candidates[current]
+        if (source.videoTrack?.videoCodec != VideoCodec.HEVC || !supportsPlatformVideoParser() ||
+            !error.isVideoParserFailure()
+        ) return null
+        if (source.parserFallback) {
+            key?.let(parserFallbacks::forget)
+            return null
+        }
+        key?.let(parserFallbacks::remember)
+        return candidates.map(PlaybackSource::withFallbackParser)
+    }
+
     // Bypass mirrors of the same broken initialization segment, including later AAC pairs.
     // Keep ordinary CDN retries when no different codec or progressive source is available.
     fun nextSource(error: PlaybackException, avcFallbacks: AvcFallbacks): Int {
         if (sources.isEmpty() || index !in sources.indices) return sources.size
         if (index < aacIndex && error.isAudioFailure()) return aacIndex
+        retryParser(sources, index, streamKey, error)?.let {
+            sources = it
+            return index
+        }
         val codec = sources[index].videoTrack?.videoCodec
         if (codec != null && error.isVideoFormatFailure() && skipCodec(codec, avcFallbacks)) {
             if (sources.first().videoTrack?.videoCodec == VideoCodec.AVC) {
@@ -360,6 +403,7 @@ internal class PlayerRecoveryCoordinator(
         trackStablePlaybackForLowBufferBudget(sample, player, nowMs)
         val highBufferStalled = isStalled(sample, player, nowMs)
         val lowBufferStalled = isLowBufferBufferingStalled(sample, player, nowMs)
+        val trickling = isTrickling(sample, player, nowMs)
         if (!tick) return StallDecision.None
         if (highBufferStalled) {
             if (!canRecover) {
@@ -379,6 +423,7 @@ internal class PlayerRecoveryCoordinator(
         }
         if (lowBufferStalled) {
             lowBufferStalledSince = null
+            trickleSince = null
             resetStablePlaybackTracking()
             if (lowBufferRecoveries >= maxLowBufferRecoveries) {
                 stallPosition = sample.positionMs
@@ -395,6 +440,16 @@ internal class PlayerRecoveryCoordinator(
             } else {
                 StallDecision.Reprepare(attempt = lowBufferRecoveries, codec = codec)
             }
+        }
+        // A mirror that still delivers is only worth leaving while there is another one to try.
+        if (trickling && lowBufferRecoveries < maxLowBufferRecoveries && index + 1 < sources.size) {
+            trickleSince = null
+            lowBufferStalledSince = null
+            resetStablePlaybackTracking()
+            lowBufferRecoveries++
+            val codec = sources[index].videoTrack?.videoCodec
+            index++
+            return StallDecision.SwitchSource(nextIndex = index, attempt = lowBufferRecoveries, codec = codec)
         }
         return StallDecision.None
     }
@@ -482,6 +537,29 @@ internal class PlayerRecoveryCoordinator(
         return nowMs - since >= timeoutMs
     }
 
+    /**
+     * A slow mirror restarts the low-buffer timer with every segment it delivers. Frozen playback that
+     * buffers at less than half of real time for this long will not recover soon by itself.
+     */
+    private fun isTrickling(sample: Playback, player: Player, nowMs: Long): Boolean {
+        if (interacting || sample.error != null || player.playbackState != Player.STATE_BUFFERING ||
+            !player.playWhenReady || player.playerError != null ||
+            player.playbackSuppressionReason != Player.PLAYBACK_SUPPRESSION_REASON_NONE
+        ) {
+            trickleSince = null
+            return false
+        }
+        val since = trickleSince
+        if (since == null || tricklePositionMs != sample.positionMs || sample.bufferedMs < trickleBufferedMs) {
+            trickleSince = nowMs
+            tricklePositionMs = sample.positionMs
+            trickleBufferedMs = sample.bufferedMs
+            return false
+        }
+        val elapsed = nowMs - since
+        return elapsed >= TRICKLE_TIMEOUT_MS && (sample.bufferedMs - trickleBufferedMs) * 2 < elapsed
+    }
+
     private fun isStalled(sample: Playback, player: Player, nowMs: Long): Boolean {
         // A backward seek can briefly report the old position above the target.
         if (awaitingFirstProgress && sample.positionMs != preSeekPositionMs) {
@@ -524,6 +602,7 @@ internal class PlayerRecoveryCoordinator(
         stalledSince = null
         stallPosition = 0L
         lowBufferStalledSince = null
+        trickleSince = null
         lowBufferPositionMs = 0L
         lowBufferBufferedMs = 0L
         awaitingFirstProgress = false
@@ -543,6 +622,7 @@ internal class PlayerRecoveryCoordinator(
         private const val RUNNING_STALL_TIMEOUT_MS = 4_500L
         private const val EXHAUSTED_STALL_TIMEOUT_MS = 6_000L
         private const val INITIAL_PROGRESS_STALL_TIMEOUT_MS = 7_000L
+        internal const val TRICKLE_TIMEOUT_MS = 15_000L
         internal const val LOW_BUFFER_STALL_TIMEOUT_MS = 13_000L
         internal const val LOW_BUFFER_INITIAL_TIMEOUT_MS = 14_000L
         internal const val LOW_BUFFER_BACKOFF_STEP_MS = 5_000L

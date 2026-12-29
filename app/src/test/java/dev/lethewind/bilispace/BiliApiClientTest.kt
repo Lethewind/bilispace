@@ -337,6 +337,25 @@ class BiliApiClientTest {
         assertEquals(listOf("totalrank", "click", "pubdate"), orders)
     }
 
+    @Test fun duplicateCidAndMissingPageNumbersPreserveSourceIndices() = runBlocking {
+        val api = client { _, _ -> """{"code":0,"data":{"bvid":"BVpart","aid":42,"title":"分集","pages":[
+            {"cid":21,"page":1},{"cid":21},{"cid":0},{"cid":22,"page":0}]}}""" }
+        val parts = api.fetchVideoDetail("BVpart").parts
+        assertEquals(listOf(21L, 21L, 22L), parts.map { it.cid })
+        assertEquals(listOf(1, 2, 4), parts.map { it.page })
+    }
+
+    @Test fun queuedHeartbeatCannotUseTheNextLogin() = runBlocking {
+        cookies.importWebLogin("SESSDATA=first; bili_jct=first")
+        val api = client { request, _ ->
+            request.withBiliHeaders(cookies)
+            cookies.importWebLogin("SESSDATA=second; bili_jct=second")
+            assertThrows(java.io.IOException::class.java) { request.withBiliHeaders(cookies) }
+            """{"code":0}"""
+        }
+        api.reportHeartbeat(1, 2, 3)
+    }
+
     @Test fun archiveRelationAcceptsBooleansAndTwoCoins() = runBlocking {
         val api = client { req, _ ->
             assertEquals("/x/web-interface/archive/relation", req.url.encodedPath)
@@ -344,7 +363,7 @@ class BiliApiClientTest {
                 """{"like":true,"coin":2,"favorite":1,"attention":"1"}""" else """{"like":false,"coin":0}"""
             """{"code":0,"data":$result}"""
         }
-        assertEquals(ArchiveRelation(true, true, true, true), api.fetchRelation("BV1"))
+        assertEquals(ArchiveRelation(true, true, true, true, coinsGiven = 2), api.fetchRelation("BV1"))
         assertEquals(ArchiveRelation(), api.fetchRelation("BV2"))
     }
 
@@ -355,7 +374,7 @@ class BiliApiClientTest {
             if (req.method == "GET") {
                 assertEquals("/x/v3/fav/folder/created/list-all", req.url.encodedPath)
                 assertEquals("42", req.url.queryParameter("up_mid"))
-                """{"code":0,"data":{"list":[{"id":12,"title":"电影"},{"id":99,"title":"默认收藏夹"}]}}"""
+                """{"code":0,"data":{"list":[{"id":12,"title":"电影"},{"id":99,"title":"默认收藏夹","fav_state":${posts.size}}]}}"""
             } else {
                 val form = req.body as FormBody
                 val fields = (0 until form.size).associate { form.name(it) to form.value(it) }

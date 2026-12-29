@@ -42,7 +42,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.PlayerUiState
@@ -69,8 +68,8 @@ private fun RestartPill(message: String, label: String, onRestart: () -> Unit) {
     ) {
         Text(message, style = BiliType.body(), color = palette.primaryInk)
         Text(
-            label, style = BiliType.subtitle(), color = palette.pinkInk,
-            modifier = Modifier.background(palette.pinkSoft, CircleShape)
+            label, style = BiliType.subtitle(), color = palette.primaryInk,
+            modifier = Modifier.background(palette.selectFill, CircleShape)
                 .biliClickable(radius = BiliTokens.PillRadius, onClick = onRestart)
                 .padding(horizontal = 18.dp, vertical = 18.dp),
         )
@@ -91,10 +90,10 @@ internal fun UpNextCard(video: VideoCard, countdown: Int, watchLater: Boolean, a
         Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (watchLater) {
-                    Text("稍后再看连播", style = BiliType.caption(), color = palette.pinkInk, maxLines = 1,
-                        modifier = Modifier.background(palette.pinkSoft, CircleShape).padding(horizontal = 8.dp, vertical = 4.dp))
+                    Text("稍后再看连播", style = BiliType.caption(), color = palette.primaryInk, maxLines = 1,
+                        modifier = Modifier.background(palette.controlFill, CircleShape).padding(horizontal = 8.dp, vertical = 4.dp))
                 }
-                Text("$countdown 秒后即将播放", style = BiliType.meta(), color = palette.blueInk)
+                Text("$countdown 秒后即将播放", style = BiliType.meta(), color = palette.secondaryInk)
             }
             Text(video.title, style = BiliType.subtitle(), color = palette.primaryInk,
                 maxLines = 2, overflow = TextOverflow.Ellipsis)
@@ -135,7 +134,7 @@ internal fun CanvasInfoStrip(
                     modifier = Modifier
                         .heightIn(min = BiliTokens.HitMin)
                         .clip(RoundedCornerShape(BiliTokens.PillRadius))
-                        .background(BiliMediaColors.ScrimStrong)
+                        .background(BiliMediaColors.Plate)
                         .biliClickable(radius = BiliTokens.PillRadius, cue = BiliCue.Close, onClick = onClose)
                         .padding(start = 14.dp, end = 20.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -178,7 +177,7 @@ internal fun CanvasInfoStrip(
             val label = if (state.companionOpen) "收起详情" else "详情 / 评论"
             SpatialTooltipBox(label = label) {
                 Row(
-                    Modifier.height(BiliTokens.HitMin).clip(CircleShape).background(BiliMediaColors.ScrimStrong)
+                    Modifier.height(BiliTokens.HitMin).clip(CircleShape).background(BiliMediaColors.Plate)
                         .biliClickable(radius = BiliTokens.PillRadius, onClick = onDetails)
                         .padding(horizontal = 16.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -198,7 +197,7 @@ internal fun CanvasInfoStrip(
                 icon = R.drawable.ic_bili_companion,
                 active = state.companionOpen,
                 accent = LocalBiliPalette.current.blue,
-                container = BiliMediaColors.ScrimStrong,
+                container = BiliMediaColors.Plate,
                 contentColor = Color.White,
                 onClick = onDetails,
             )
@@ -243,7 +242,7 @@ internal fun ToastPill(message: String, compact: Boolean) {
             .padding(horizontal = if (compact) 10.dp else 24.dp, vertical = if (compact) 5.dp else 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(Modifier.size(8.dp).clip(CircleShape).background(palette.pink))
+        Box(Modifier.size(6.dp).clip(CircleShape).background(palette.pink))
         Spacer(Modifier.width(10.dp))
         Text(
             text = message, style = if (compact) BiliType.meta() else BiliType.body(),
@@ -257,7 +256,7 @@ internal fun ToastPill(message: String, compact: Boolean) {
 internal fun StageErrorCard(
     message: String,
     onRetry: () -> Unit,
-    onChangeQuality: () -> Unit,
+    onChangeQuality: (() -> Unit)?,
     onClose: () -> Unit,
     closeLabel: String,
     modifier: Modifier = Modifier,
@@ -303,7 +302,7 @@ internal fun StageErrorCard(
                         BiliTextButton(text = closeLabel, primary = false, cue = BiliCue.Close, onClick = onClose)
                     }
                 }
-                SpatialTooltipBox("切换清晰度") {
+                if (onChangeQuality != null) SpatialTooltipBox("切换清晰度") {
                     BiliTextButton(text = "切换清晰度", primary = false, onClick = onChangeQuality)
                 }
                 SpatialTooltipBox("重试") {

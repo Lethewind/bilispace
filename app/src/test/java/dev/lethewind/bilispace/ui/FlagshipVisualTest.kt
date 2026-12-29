@@ -77,7 +77,7 @@ class FlagshipVisualTest : VisualWindowTest() {
 
     @Test fun durationAndWatchLaterButtonsDoNotOpenVideo() {
         var opens = 0
-        data.browse = data.browse.copy(activeTab = MainNavTab.SEARCH, user = UserProfile(42, "云海观测员", ""))
+        data.browse = data.browse.copy(activeTab = MainNavTab.SEARCH, user = UserProfile(42, "云海观测员", ""), watchLaterSynced = true)
         data.submitSearch("山海")
         val actions = object : BiliSpaceActions by data {
             override fun selectSearchDuration(duration: SearchDuration) {
@@ -182,7 +182,10 @@ class FlagshipVisualTest : VisualWindowTest() {
         data.extra = data.extra.copy(settings = data.extra.settings.copy(alwaysShowPlayerControls = true))
         var resets = 0
         val actions = object : BiliSpaceActions by data {
-            override fun resetSettingsToDefault() { resets++ }
+            override fun resetSettingsToDefault() {
+                resets++
+                data.extra = data.extra.copy(settings = UiAppSettings())
+            }
         }
         window({ MainBrowseWindow(data.browse, actions, v2 = data.extra, v2Callbacks = data.callbacks) }) {
             val list = nodes.single { it.config.contains(SemanticsActions.ScrollToIndex) }

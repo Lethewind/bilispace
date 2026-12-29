@@ -4,8 +4,8 @@ import android.app.Application
 import dev.lethewind.bilispace.state.BiliSpaceController
 import dev.lethewind.bilispace.state.trimImageCache
 
-class Compat3dApp : Application() {
-    internal lateinit var controller: BiliSpaceController
+class Compat3dApp : Application(), PlayerHost {
+    override lateinit var controller: BiliSpaceController
         private set
 
     override fun onCreate() {

@@ -8,6 +8,8 @@ import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
 import java.time.Duration
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [35], application = Application::class)
@@ -55,21 +57,39 @@ class IntroOutroControllerTest : PlaybackControllerFixture() {
     }
 
     @Test fun decoderIntroSeekDoesNotSuppressAutoNextAndPartAndVideoChangesClearBanner() {
+        fun verifySourceHandoff(change: () -> Unit) {
+            // Observe the new cinema gesture session before a fast fixture response publishes its own banner.
+            val previousSession = ui.gestureSession
+            val allowStream = CountDownLatch(1)
+            reply = { request ->
+                if (request.url.pathSegments.last() == "playurl") allowStream.await(5, TimeUnit.SECONDS)
+                null
+            }
+            try {
+                change()
+                assertTrue(ui.gestureSession > previousSession)
+                assertTrue(ui.loading)
+                assertNull(ui.streamInfo)
+                assertNull(ui.skippedIntroSec)
+            } finally {
+                allowStream.countDown()
+            }
+            awaitStream()
+        }
+
         startWithSkips(intro = 12)
         assertEquals(12_000L, decoder.position)
         assertEquals(12, ui.skippedIntroSec)
         assertNull(ui.resumedFromMs)
         decoder.sample(74_999)
         assertEquals(0, ui.currentPartIndex)
-        decoder.sample(75_000)
-        assertEquals(1, ui.currentPartIndex)
-        assertNull(ui.skippedIntroSec)
-        awaitStream()
+        verifySourceHandoff {
+            decoder.sample(75_000)
+            assertEquals(1, ui.currentPartIndex)
+        }
         assertEquals(12_000L, decoder.position)
         assertEquals(12, ui.skippedIntroSec)
-        controller.openVideo(card.copy(bvid = "BVnext"))
-        assertNull(ui.skippedIntroSec)
-        awaitStream()
+        verifySourceHandoff { controller.openVideo(card.copy(bvid = "BVnext")) }
         assertEquals(12, ui.skippedIntroSec)
         controller.restartFromBeginning()
         assertEquals(0L, decoder.position)

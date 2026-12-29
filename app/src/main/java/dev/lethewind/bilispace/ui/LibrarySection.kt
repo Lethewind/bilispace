@@ -2,7 +2,6 @@ package dev.lethewind.bilispace.ui
 
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -20,12 +19,17 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.relocation.BringIntoViewRequester
 import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -39,15 +43,16 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.FavoriteFolder
 import dev.lethewind.bilispace.model.LibrarySubTab
 import dev.lethewind.bilispace.model.LibraryViewMode
 import dev.lethewind.bilispace.model.MainBrowseUiState
+import dev.lethewind.bilispace.model.MainNavTab
 import dev.lethewind.bilispace.model.VideoCard
 
 // =====================================================================================
@@ -55,28 +60,34 @@ import dev.lethewind.bilispace.model.VideoCard
 // =====================================================================================
 
 @Composable
-internal fun PopularCategoryRow(categories: List<UiPopularCategory>, selectedRid: Int, onSelect: (UiPopularCategory) -> Unit) {
-    if (categories.isEmpty()) return
-    LazyRow(
-        modifier = Modifier.fillMaxWidth().padding(bottom = BiliTokens.GapCozy),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
-        contentPadding = PaddingValues(horizontal = 2.dp),
-    ) {
-        items(categories, key = { "cat-${it.rid}" }) { category ->
-            BiliChoiceChip(
-                label = category.label,
-                selected = category.rid == selectedRid,
-                onClick = { if (category.rid != selectedRid) onSelect(category) },
-            )
+internal fun PopularCategoryRow(
+    categories: List<UiPopularCategory>,
+    selectedRid: Int,
+    onSelect: (UiPopularCategory) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    ChipStrip(modifier, gap = 4.dp) {
+        categories.forEach { category ->
+            key(category.rid) {
+                BiliChoiceChip(
+                    label = category.label,
+                    selected = category.rid == selectedRid,
+                    onClick = { onSelect(category) },
+                    minHeight = BiliTokens.HitMin,
+                    quiet = true,
+                )
+            }
         }
     }
 }
 
 @Composable
-internal fun DynamicUploaderRow(state: MainBrowseUiState, actions: BiliSpaceActions) {
+internal fun DynamicUploaderRow(state: MainBrowseUiState, actions: BiliSpaceActions, modifier: Modifier = Modifier) {
+    val row = rememberLazyListState()
     LazyRow(
-        modifier = Modifier.fillMaxWidth().padding(bottom = BiliTokens.GapCozy),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        state = row,
+        modifier = modifier.scrollEdgeFade({ row.canScrollBackward }, { row.canScrollForward }),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         contentPadding = PaddingValues(horizontal = 2.dp),
     ) {
         item(key = "all") {
@@ -105,17 +116,19 @@ internal fun filterLibraryVideos(items: List<VideoCard>, query: String): List<Vi
 
 /** Narrow toolbars scroll their chips and keep the text field usable, instead of squeezing it to zero. */
 @Composable
-internal fun ChipStrip(modifier: Modifier, content: @Composable (ScrollState) -> Unit) {
+internal fun ChipStrip(modifier: Modifier, gap: Dp = 8.dp, content: @Composable (ScrollState) -> Unit) {
     val scroll = rememberScrollState()
     Row(
-        modifier.scrollEdgeFade(scroll).horizontalScroll(scroll),
+        modifier.scrollEdgeFade({ scroll.canScrollBackward }, { scroll.canScrollForward })
+            // A small lateral movement during a pinch should only start a scroll if there is overflow.
+            .horizontalScroll(scroll, enabled = scroll.maxValue > 0),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(gap),
     ) { content(scroll) }
 }
 
 /** Fades the edge that still has content behind it: the only hint that a strip scrolls. */
-private fun Modifier.scrollEdgeFade(scroll: ScrollState): Modifier =
+private fun Modifier.scrollEdgeFade(back: () -> Boolean, forward: () -> Boolean): Modifier =
     graphicsLayer { compositingStrategy = CompositingStrategy.Offscreen }.drawWithCache {
         // No wider than a chip's own padding, so a revealed label is never dimmed.
         val width = 18.dp.toPx().coerceAtMost(size.width / 2)
@@ -123,8 +136,8 @@ private fun Modifier.scrollEdgeFade(scroll: ScrollState): Modifier =
         val right = Brush.horizontalGradient(listOf(Color.Black, Color.Transparent), size.width - width, size.width)
         onDrawWithContent {
             drawContent()
-            if (scroll.canScrollBackward) drawRect(left, blendMode = BlendMode.DstIn)
-            if (scroll.canScrollForward) drawRect(right, blendMode = BlendMode.DstIn)
+            if (back()) drawRect(left, blendMode = BlendMode.DstIn)
+            if (forward()) drawRect(right, blendMode = BlendMode.DstIn)
         }
     }
 
@@ -141,24 +154,75 @@ internal fun Modifier.revealWhen(active: Boolean, strip: ScrollState?): Modifier
 
 internal fun compactFieldWidth(available: Dp): Dp = (available * .38f).coerceIn(148.dp, 240.dp)
 
+/**
+ * The whole library header. One bar holds the tabs, the filter and the view switch; only favorites add a second,
+ * quiet line of folders. Where one bar cannot hold everything, the tools move down to that second line,
+ * so the header never grows past two.
+ */
 @Composable
-internal fun LibraryTabs(
+internal fun LibraryHeader(
     state: MainBrowseUiState,
     actions: BiliSpaceActions,
     query: String,
     onChange: (String) -> Unit,
+    barHeight: Dp,
     favViewMode: LibraryViewMode = LibraryViewMode.GRID,
     onFavViewModeChange: (LibraryViewMode) -> Unit = {},
+    /** Refresh and account, at the end of the first line. */
+    trailing: @Composable () -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().padding(bottom = BiliTokens.GapCozy)) {
-        BoxWithConstraints(Modifier.fillMaxWidth()) {
-            // Four tabs, a usable filter and the cleanup button need about 720 dp side by side.
-            val compact = maxWidth < BiliBreakpoints.LibraryBarInline
-            val fieldWidth = compactFieldWidth(maxWidth)
-            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy)) {
-                val filterable = state.librarySubTab != LibrarySubTab.FOLLOWINGS
-                val tabs: @Composable (ScrollState?) -> Unit = { strip ->
+    val palette = LocalBiliPalette.current
+    val favorites = state.librarySubTab == LibrarySubTab.FAVORITES
+    val filterable = state.librarySubTab != LibrarySubTab.FOLLOWINGS
+    val cleanable = state.librarySubTab == LibrarySubTab.WATCH_LATER && state.watchLaterItems.isNotEmpty()
+    var confirming by remember(cleanable, state.user?.mid, state.watchLaterItems.map { it.bvid }) { mutableStateOf(false) }
+    val prepareConfirmation = rememberOverlayBackHandler({ confirming }) { confirming = false }
+    val clearAll: @Composable () -> Unit = {
+        BiliChoiceChip("清空", false, {
+            prepareConfirmation()
+            confirming = true
+        }, option = false)
+    }
+    if (confirming) {
+        WindowOverlayPortal("clear-watch-later") {
+            ConfirmationDialog(
+                "清空稍后再看？", "将移除列表中的全部 ${state.watchLaterItems.size} 个视频。", "确认清空",
+                onDismiss = { confirming = false },
+                onConfirm = {
+                    if (confirming) {
+                        confirming = false
+                        actions.clearWatchLater()
+                    }
+                },
+            )
+        }
+    }
+    BoxWithConstraints(Modifier.fillMaxWidth()) {
+        val available = maxWidth
+        val inline = available >= BiliBreakpoints.LibraryHeaderInline
+        val filter: @Composable (Modifier) -> Unit = { LocalFilterField(query,
+            if (state.librarySubTab == LibrarySubTab.BANGUMI) "搜索追番…" else "筛选标题或 UP 主…", onChange, it) }
+        val folders: @Composable (Modifier) -> Unit = { slot ->
+            if (state.favoriteFolders.isEmpty()) Spacer(slot) else FavFolderRow(
+                folders = state.favoriteFolders,
+                selectedId = state.selectedFavoriteFolderId ?: state.favoriteFolders.first().id,
+                onSelect = actions::selectFavoriteFolder,
+                modifier = slot,
+            )
+        }
+        Column(Modifier.fillMaxWidth()) {
+            Row(
+                Modifier.fillMaxWidth().height(barHeight),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy),
+            ) {
+                if (available >= BiliBreakpoints.LibraryBarInline || tabTitleWidth > 0.dp) {
+                    Text(
+                        MainNavTab.LIBRARY.label, style = BiliType.pageTitle(), color = palette.primaryInk, maxLines = 1,
+                        modifier = Modifier.widthIn(min = tabTitleWidth).padding(start = 6.dp, end = 4.dp),
+                    )
+                }
+                ChipStrip(Modifier.weight(1f), gap = 2.dp) { strip ->
                     LibrarySubTab.entries.forEach { tab ->
                         val active = state.librarySubTab == tab
                         BiliChoiceChip(
@@ -166,52 +230,47 @@ internal fun LibraryTabs(
                             selected = active,
                             onClick = { actions.selectLibrarySubTab(tab) },
                             modifier = Modifier.revealWhen(active, strip),
+                            minHeight = BiliTokens.HitMin,
+                            quiet = true,
                         )
                     }
                 }
-                if (compact) {
-                    ChipStrip(Modifier.weight(1f)) { tabs(it) }
-                    if (filterable) {
-                        LocalFilterField(query, "筛选标题或 UP 主…", onChange, Modifier.width(fieldWidth))
+                if (inline) {
+                    if (filterable) filter(Modifier.width(236.dp))
+                    if (cleanable) {
+                        BiliTextButton("清理已看完", actions::clearWatchedFromWatchLater, primary = false)
+                        clearAll()
                     }
-                } else {
-                    tabs(null)
-                    if (filterable) {
-                        Box(Modifier.weight(1f), contentAlignment = Alignment.CenterEnd) {
-                            LocalFilterField(query, "筛选标题或 UP 主…", onChange, Modifier.widthIn(max = 380.dp).fillMaxWidth())
-                        }
-                    }
+                    if (favorites) LibraryViewModeToggle(mode = favViewMode, onChange = onFavViewModeChange)
                 }
-                if (state.librarySubTab == LibrarySubTab.WATCH_LATER && state.watchLaterItems.isNotEmpty()) {
-                    if (compact) {
+                trailing()
+            }
+            if (inline && favorites && state.favoriteFolders.isNotEmpty()) {
+                folders(Modifier.fillMaxWidth().padding(bottom = 8.dp))
+            } else if (!inline && filterable) {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = BiliTokens.GapCozy),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy),
+                ) {
+                    if (favorites) {
+                        folders(Modifier.weight(1f))
+                        LibraryViewModeToggle(
+                            mode = favViewMode, onChange = onFavViewModeChange,
+                            compact = available < BiliBreakpoints.SettingChipsInline - 40.dp,
+                        )
+                        filter(Modifier.width(compactFieldWidth(available)))
+                    } else {
+                        filter(Modifier.weight(1f))
+                    }
+                    if (cleanable) {
                         // Removing items is not undoable, so keep a word on it instead of a bare icon.
                         SpatialTooltipBox("清理已看完") {
                             BiliTextButton("清理", actions::clearWatchedFromWatchLater, primary = false)
                         }
-                    } else {
-                        BiliTextButton("清理已看完", actions::clearWatchedFromWatchLater, primary = false)
+                        clearAll()
                     }
                 }
-            }
-        }
-        if (state.librarySubTab == LibrarySubTab.FAVORITES) {
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                if (state.favoriteFolders.isNotEmpty()) {
-                    FavFolderRow(
-                        folders = state.favoriteFolders,
-                        selectedId = state.selectedFavoriteFolderId ?: state.favoriteFolders.first().id,
-                        onSelect = actions::selectFavoriteFolder,
-                        modifier = Modifier.weight(1f),
-                    )
-                } else {
-                    Spacer(Modifier.weight(1f))
-                }
-                LibraryViewModeToggle(mode = favViewMode, onChange = onFavViewModeChange)
             }
         }
     }
@@ -224,9 +283,11 @@ private fun FavFolderRow(
     onSelect: (Long) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val row = rememberLazyListState()
     LazyRow(
-        modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        state = row,
+        modifier = modifier.scrollEdgeFade({ row.canScrollBackward }, { row.canScrollForward }),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
         contentPadding = PaddingValues(horizontal = 2.dp),
     ) {
         items(folders, key = { it.id }) { folder ->
@@ -254,27 +315,26 @@ private fun BrowseFilterChip(
         modifier = Modifier
             .heightIn(min = BiliTokens.HitCompact)
             .widthIn(min = 72.dp)
-            .background(if (selected) palette.pinkSoft else palette.controlFill, shape)
-            .border(if (selected) 2.dp else 1.dp, if (selected) palette.pink else palette.hairline, shape)
+            .background(if (selected) palette.selectFill else Color.Transparent, shape)
             .semantics { this.selected = selected }
             .biliClickable(radius = BiliTokens.PillRadius, cue = BiliCue.Select, role = Role.Tab, onClick = onClick)
-            .padding(start = if (faceUrl == null) 18.dp else 8.dp, end = if (count == null) 18.dp else 10.dp),
+            .padding(start = if (faceUrl == null) 18.dp else 8.dp, end = 18.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
     ) {
         if (faceUrl != null) {
             BiliAvatarImage(url = faceUrl, name = label, size = 40.dp, modifier = Modifier.clearAndSetSemantics {})
         }
         Text(
             text = label,
-            style = BiliType.meta(),
-            color = if (selected) palette.pinkInk else palette.primaryInk,
+            style = BiliType.meta().copy(fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium),
+            color = if (selected) palette.primaryInk else palette.secondaryInk,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.widthIn(max = 200.dp),
         )
         if (count != null) {
-            BiliPill(text = count.toString(), container = palette.blueSoft, content = palette.blueInk)
+            Text(count.toString(), style = BiliType.caption(), color = palette.tertiaryInk, maxLines = 1)
         }
     }
 }

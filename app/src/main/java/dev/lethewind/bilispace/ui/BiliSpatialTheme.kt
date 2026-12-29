@@ -1,9 +1,6 @@
 package dev.lethewind.bilispace.ui
 
 import android.content.res.Configuration
-import androidx.compose.ui.platform.LocalContext
-import dev.lethewind.bilispace.BiliSpaceApp
-import dev.lethewind.bilispace.BuildConfig
 import androidx.annotation.DrawableRes
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.LinearEasing
@@ -15,28 +12,25 @@ import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.RowScope
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithCache
-import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -46,10 +40,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.graphics.drawscope.Stroke
-import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalConfiguration
-import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -62,31 +54,28 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pico.spatial.ui.design.Button
-import com.pico.spatial.ui.design.ButtonDefaults
-import com.pico.spatial.ui.design.ColorScheme
-import com.pico.spatial.ui.design.Icon
-import com.pico.spatial.ui.design.IconButton
-import com.pico.spatial.ui.design.IconButtonDefaults
-import com.pico.spatial.ui.design.LocalContentColor
-import com.pico.spatial.ui.design.PicoTheme
-import com.pico.spatial.ui.design.Switch
-import com.pico.spatial.ui.design.SwitchDefaults
-import com.pico.spatial.ui.design.Text
-import com.pico.spatial.ui.design.defaultColorScheme
-import com.pico.spatial.ui.foundation.hover.spatialHoverEffect
-import com.pico.spatial.ui.platform.HandController
-import com.pico.spatial.ui.platform.HandControllerHapticType
-import com.pico.spatial.ui.platform.LocalAudioEffectPlayer
-import com.pico.spatial.ui.platform.LocalHandControllerHaptic
-import com.pico.spatial.ui.platform.SpatialSoundEffect
+import dev.lethewind.bilispace.model.UserProfile
 import java.util.Locale
 
 // =====================================================================================
-//  BiliSpace Spatial Theme v0.2 — Cloud Light (frosted ice white) / Obsidian Dark glass
-//  × Bilibili Sakura Pink / Ice Blue. Appearance is fully decoupled from cinema theater dimming.
+//  BiliSpace Spatial Theme v1.2 — Spatial Cinema smoked glass (default) / pearl Cloud Light.
+//  Selection and primary actions are white glass. Bilibili pink is a point accent only: progress, live dots, lit glyphs.
+//  Appearance is fully decoupled from cinema theater dimming.
 //  See docs/SPATIAL_UI_DESIGN.md for rationale (1.75 m reading distance, gaze + pinch).
 // =====================================================================================
+
+@Immutable
+data class GlassColors(
+    val labelPrimary: Color,
+    val labelSecondary: Color,
+    val labelTertiary: Color,
+    val labelQuaternary: Color,
+    val labelPrimaryLight: Color,
+    val fillPrimary: Color,
+    val fillSecondary: Color,
+    val fillTertiary: Color,
+    val dividerLine: Color,
+)
 
 /** Cloud Crystal palette. Accents are used sparingly: pink = primary intent, blue = info/state. */
 @Immutable
@@ -97,7 +86,7 @@ data class BiliSpatialPalette(
     val windowTint: Color,
     /** Theater mode backdrop around the 16:9 canvas (near-opaque to kill passthrough glare). */
     val theaterBackdrop: Color,
-    /** Floating rail / toolbar / popover glass (the ONE glass layer per region). */
+    /** Rail plate. A thin tint that only works on the window canvas. Panels with no canvas behind use [floatingGlass]. */
     val railGlass: Color,
     val floatingGlass: Color,
     /** Reading surfaces inside glass: cards, list rows (opaque-ish tint, never another glass blur). */
@@ -137,7 +126,7 @@ data class BiliSpatialPalette(
     val trackBuffered: Color,
     val shadowAmbient: Color,
     val shadowSpot: Color,
-    val picoColorScheme: ColorScheme,
+    val picoColorScheme: GlassColors,
 ) {
     // v0.2 spec aliases (docs/SPATIAL_UI_DESIGN.md §2.1) — same tokens, design-review names.
     val cardHover: Color get() = cardSurfaceHover
@@ -148,19 +137,25 @@ data class BiliSpatialPalette(
 
     /** Full-depth press wash. Hover uses a fraction of it. */
     internal val interactionWash: Color get() = if (isLight) Color(0x24141821) else Color(0x33FFFFFF)
+    /** Selected tab, chip or row: neutral frosted glass, never a brand-coloured fill. */
+    internal val selectFill: Color get() = if (isLight) Color(0x24141821) else Color(0x2EFFFFFF)
+    /** Solid transport key: white on smoked glass, ink on pearl. */
+    internal val keyFill: Color get() = if (isLight) Color(0xFF1B1F29) else Color(0xFFF4F5F7)
+    internal val onKey: Color get() = if (isLight) Color.White else Color(0xFF12141A)
+    /** Video tiles sit straight on the canvas. The cover carries the weight, the plate is barely there. */
+    internal val tileSurface: Color get() = if (isLight) cardSurface else Color(0x0DFFFFFF)
+    internal val tileSurfaceHover: Color get() = if (isLight) cardSurfaceHover else Color(0x1FFFFFFF)
     /** Ray hover outline. Pink also reads on the dark pills over video in the light theme. */
     internal val hoverRim: Color get() = if (isLight) Color(0xB3E23873) else Color(0x73FFFFFF)
     /** Opaque hover ring drawn on a white halo by the light theme. */
     internal val hoverRing: Color get() = Color(0xFFE23873)
-    /** Ink on a solid [pinkInk] fill. */
-    internal val onPinkInk: Color get() = if (isLight) Color.White else Color(0xFF251623)
     /** Search suggestions float over covers, so they are nearly opaque. */
-    internal val suggestionFill: Color get() = if (isLight) Color(0xFAFFFFFF) else Color(0xF5191D28)
+    internal val suggestionFill: Color get() = if (isLight) Color(0xFAF8F9FB) else Color(0xF5181A21)
     internal val modalScrim: Color get() = if (isLight) Color(0x88141821) else Color(0xB8090B11)
     /** Flattened against a neutral backing so even high-contrast cover text cannot bleed through. */
     internal val modalFill: Color get() =
         if (isLight) Color(0xF8FFFFFF).compositeOver(Color(0xFF6A707A))
-        else Color(0xF5171B26).compositeOver(Color(0xFF090B11))
+        else Color(0xF516181F).compositeOver(Color(0xFF090A0E))
     /** High-energy curve above the scrubber: the outline of the played part, then the rest. */
     internal val wavePlayed: Color get() = if (isLight) Color(0xFFD63773) else Color(0xFFFFB4CE)
     internal val wavePending: Color get() = if (isLight) Color(0xFF506486) else Color(0xFFDBE9FF)
@@ -180,11 +175,9 @@ internal object BiliGradients {
     val Brand = listOf(BiliSpatialPalettes.Pink, Color(0xFFFF8FB1))
     /** Light end of the played range on scrubbers and cover progress bars. */
     val ProgressTip = Color(0xFFFF9DB9)
-    val HotRankFirst = listOf(Color(0xFFFF4D6D), BiliSpatialPalettes.Pink)
-    val HotRankSecond = listOf(Color(0xFFFF8A3D), Color(0xFFFFB224))
-    val HotRankThird = listOf(Color(0xFFFFB224), Color(0xFFFFD166))
     val AvatarPink = listOf(BiliSpatialPalettes.Pink, Color(0xFFB45BFF))
     val AvatarBlue = listOf(BiliSpatialPalettes.Blue, Color(0xFF4C6FFF))
+    val PreviewCover = listOf(Color(0xFF5F7DA6), Color(0xFFD9A887))
     /** Stand-in for the real room behind the appearance previews. */
     val PreviewRoom = listOf(Color(0xFF9DA7B5), Color(0xFFD9CFC2), Color(0xFF6F7A88))
 }
@@ -195,18 +188,25 @@ internal object BiliMediaColors {
     val ScrimStrong = Color(0xB3000000)
     val ScrimMid = Color(0x52000000)
     val Pill = Color(0x99000000)
-    val CoverPill = Color(0x8C000000)
-    val CoverAction = Color(0x990C1220)
+    /** Smoked button plate over the picture. */
+    val Plate = Color(0x8C14161C)
+    val CoverAction = Color(0x66101216)
+    /** Status tag on a cover (4K and so on). */
+    val CoverTag = Color(0x80101216)
     val PausedGlyph = Color(0x73000000)
     val Subtitle = Color(0xA6000000)
     val SponsorPill = Color(0xCC000000)
     val SponsorIcon = Color(0xFFFFC24D)
     val BoostPill = Color(0xE6161421)
     val GestureHint = Color(0xB0101118)
-    val CloseFill = Color(0x8C141821)
+    val CloseFill = Color(0x8C14161C)
     val SecondaryInk = Color(0xD9FFFFFF)
-    val QualityFill = Color(0xB3072A3D)
-    val QualityInk = Color(0xFF8FE0FF)
+    /** Eased vignette under cover metadata. It replaces the solid pills and has no visible upper edge. */
+    val CoverVignette = arrayOf(
+        0f to Color.Transparent, 0.35f to Color(0x1F000000), 0.68f to Color(0x80000000), 1f to Color(0xD1000000),
+    )
+    val QualityFill = Color(0x8C14161C)
+    val QualityInk = Color.White
 }
 
 /** Bilibili's login page and the QR code stay white in both themes. These sit on top of them. */
@@ -233,17 +233,17 @@ object BiliSpatialPalettes {
     private val darkMuted = Color(0xFFACB2BF)
 
     /**
-     * Cloud Light — clean frosted ice-white glass with deep ink. Built for bright living-room MR passthrough:
-     * high-alpha cool whites (never grey) so the room can't muddy the panel, ink ≥ 12:1 on cards.
+     * Cloud Light — pearl glass with deep ink for bright living-room MR passthrough. No surface is pure white:
+     * a full-field white panel glares inside a headset.
      */
     val CloudLight = BiliSpatialPalette(
         isLight = true,
-        windowTint = Color(0xC8F3F5FA),
+        windowTint = Color(0xD6E4E7ED),
         theaterBackdrop = Color(0xF2050608),
-        railGlass = Color(0xDCF7F9FC),
-        floatingGlass = Color(0xEBFFFFFF),
-        cardSurface = Color(0xE8FFFFFF),
-        cardSurfaceHover = Color(0xF8FFFFFF),
+        railGlass = Color(0x8CF7F8FA),
+        floatingGlass = Color(0xEBF8F9FB),
+        cardSurface = Color(0xE8F6F7F9),
+        cardSurfaceHover = Color(0xF8FDFDFE),
         insetSurface = Color(0xE6F4F6FA),
         controlFill = Color(0x0F141821),
         controlFillHover = Color(0x1A141821),
@@ -272,33 +272,33 @@ object BiliSpatialPalettes {
         trackBuffered = Color(0x33141821),
         shadowAmbient = Color(0x26141821),
         shadowSpot = Color(0x33141821),
-        picoColorScheme = defaultColorScheme(
+        picoColorScheme = GlassColors(
             labelPrimary = Color(0xFF141821),
             labelSecondary = lightSecondary,
             labelTertiary = lightMuted,
             labelQuaternary = Color(0xFF9AA2B2),
             labelPrimaryLight = Color.White,
-            fillPrimary = Pink,
+            fillPrimary = Color(0xFF1B1F29),
             fillSecondary = Color(0x1A141821),
             fillTertiary = Color(0x0F141821),
             dividerLine = Color(0x24141821),
         ),
     )
 
-    /** Obsidian Dark — translucent even over bright scenes, with headroom for the card highlight. */
+    /** Obsidian Dark — smoked cinema glass. [windowTint] is the mean of the [biliCinemaCanvas] gradient. */
     val ObsidianDark = BiliSpatialPalette(
         isLight = false,
-        windowTint = Color(0xC80C0E13),
+        windowTint = Color(0xF20F1015),
         theaterBackdrop = Color(0xF2050608),
-        railGlass = Color(0xBF171920),
-        floatingGlass = Color(0xEB1A1C24),
-        cardSurface = Color(0xE41E2028),
-        cardSurfaceHover = Color(0xEB292B35),
-        insetSurface = Color(0xB8262832),
-        controlFill = Color(0x1FFFFFFF),
-        controlFillHover = Color(0x33FFFFFF),
-        skeletonBase = Color(0x1AFFFFFF),
-        skeletonHighlight = Color(0x33FFFFFF),
+        railGlass = Color(0x12FFFFFF),
+        floatingGlass = Color(0xE6181A20),
+        cardSurface = Color(0xE41C1E25),
+        cardSurfaceHover = Color(0xEB282A32),
+        insetSurface = Color(0xB823252C),
+        controlFill = Color(0x14FFFFFF),
+        controlFillHover = Color(0x29FFFFFF),
+        skeletonBase = Color(0x12FFFFFF),
+        skeletonHighlight = Color(0x24FFFFFF),
         scrim = Color(0x99000000),
         pink = Pink,
         pinkSoft = Color(0x2EFB7299),
@@ -313,22 +313,22 @@ object BiliSpatialPalettes {
         primaryInk = Color(0xFFF4F5F7),
         secondaryInk = Color(0xFFC3C7CF),
         tertiaryInk = darkMuted,
-        onAccent = Color.White,
-        rimLight = Color(0x4DFFFFFF),
-        hairline = Color(0x1FFFFFFF),
+        onAccent = Color(0xFF12141A),
+        rimLight = Color(0x59FFFFFF),
+        hairline = Color(0x17FFFFFF),
         tooltipFill = Color(0xF5FFFFFF),
         tooltipInk = Color(0xFF141821),
         trackBase = Color(0x33FFFFFF),
         trackBuffered = Color(0x4DFFFFFF),
         shadowAmbient = Color(0x66000000),
         shadowSpot = Color(0x73000000),
-        picoColorScheme = defaultColorScheme(
+        picoColorScheme = GlassColors(
             labelPrimary = Color(0xFFF4F5F7),
             labelSecondary = Color(0xFFC3C7CF),
             labelTertiary = darkMuted,
             labelQuaternary = Color(0xFF6B7079),
             labelPrimaryLight = Color.White,
-            fillPrimary = Color(0xFFC63667),
+            fillPrimary = Color(0xFFF4F5F7),
             fillSecondary = Color(0x26FFFFFF),
             fillTertiary = Color(0x16FFFFFF),
             dividerLine = Color(0x24FFFFFF),
@@ -376,14 +376,14 @@ object BiliTokens {
     val CardRadius = 16.dp
     val ControlRadius = 14.dp
     val PillRadius = 999.dp
-    val RailWidth = 104.dp
+    val RailWidth = 88.dp
     val ContentInset = 28.dp
     val IconSize = 24.dp
     val IconSizeSmall = 18.dp
     val CardSpacing = 20.dp
-    /** v0.2 high-density grid: 14 dp between columns, 16 dp between rows. */
-    val GridGapH = 14.dp
-    val GridGapV = 16.dp
+    /** Following and hot-search grids. Video tiles size their own gaps, see [VideoGridLayout]. */
+    val GridGapH = 20.dp
+    val GridGapV = 20.dp
     val TopBarHeight = 72.dp
     val CompanionWidth = 460.dp
     val CompanionHeight = 760.dp
@@ -402,76 +402,20 @@ internal object BiliMotion {
 
 /** 1.75 m reading ladder: never below 13 sp, body 17 sp Medium, titles SemiBold. */
 object BiliType {
-    @Composable fun hero(): TextStyle = PicoTheme.typography.titleLarge.copy(fontSize = 30.sp, lineHeight = 38.sp, fontWeight = FontWeight.SemiBold)
-    @Composable fun title(): TextStyle = PicoTheme.typography.titleLarge.copy(fontSize = 22.sp, lineHeight = 29.sp, fontWeight = FontWeight.SemiBold)
-    @Composable fun subtitle(): TextStyle = PicoTheme.typography.titleMedium.copy(fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
-    @Composable fun body(): TextStyle = PicoTheme.typography.bodyLargeMultiline.copy(fontSize = 17.sp, lineHeight = 25.sp, fontWeight = FontWeight.Medium)
-    @Composable fun cardTitle(): TextStyle = PicoTheme.typography.bodyLargeMultiline.copy(fontSize = 17.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
+    @Composable fun hero(): TextStyle = platformTypography.titleLarge.copy(fontSize = 30.sp, lineHeight = 38.sp, fontWeight = FontWeight.SemiBold)
+    @Composable fun title(): TextStyle = platformTypography.titleLarge.copy(fontSize = 22.sp, lineHeight = 29.sp, fontWeight = FontWeight.SemiBold)
+    @Composable fun subtitle(): TextStyle = platformTypography.titleMedium.copy(fontSize = 18.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
+    @Composable fun body(): TextStyle = platformTypography.bodyLargeMultiline.copy(fontSize = 17.sp, lineHeight = 25.sp, fontWeight = FontWeight.Medium)
+    @Composable fun cardTitle(): TextStyle = platformTypography.bodyLargeMultiline.copy(fontSize = 17.sp, lineHeight = 24.sp, fontWeight = FontWeight.SemiBold)
     /** v0.2 high-density card title (4/5 columns): 16 sp SemiBold, tight 21 sp leading, fixed 2 lines. */
-    @Composable fun cardTitleDense(): TextStyle = PicoTheme.typography.bodyLargeMultiline.copy(fontSize = 16.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold)
+    @Composable fun cardTitleDense(): TextStyle = platformTypography.bodyLargeMultiline.copy(fontSize = 16.sp, lineHeight = 21.sp, fontWeight = FontWeight.SemiBold)
     /** Page heading in the v0.2 compact top bar (replaces the 30 sp hero to win back vertical space). */
-    @Composable fun pageTitle(): TextStyle = PicoTheme.typography.titleLarge.copy(fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.SemiBold)
+    @Composable fun pageTitle(): TextStyle = platformTypography.titleLarge.copy(fontSize = 24.sp, lineHeight = 30.sp, fontWeight = FontWeight.SemiBold)
     /** Gaze tooltip label. */
-    @Composable fun tooltip(): TextStyle = PicoTheme.typography.labelMedium.copy(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
-    @Composable fun meta(): TextStyle = PicoTheme.typography.labelMedium.copy(fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium)
-    @Composable fun caption(): TextStyle = PicoTheme.typography.labelMedium.copy(fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold)
-    @Composable fun mono(): TextStyle = PicoTheme.typography.labelMedium.copy(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
-}
-
-/**
- * Root theme for every BiliSpace window (main browse + cinema + modals).
- *
- * [appearanceMode] picks Cloud Light / Obsidian Dark (or follows the system). It never reacts to theater
- * dimming: dimming only swaps the cinema backdrop to [BiliSpatialPalette.theaterBackdrop].
- * The v0.1 call `BiliSpatialTheme { … }` still compiles (defaults to [UiAppearanceMode.SYSTEM]).
- */
-internal val hasPicoSpaceWindowAttributes: Boolean by lazy {
-    runCatching { Class.forName("android.view.ISpaceWindowAttributes") }.isSuccess
-}
-
-@Suppress("UNCHECKED_CAST")
-private val fallbackPicoColorSchemeLocal: androidx.compose.runtime.ProvidableCompositionLocal<ColorScheme>? by lazy {
-    runCatching {
-        Class.forName("com.pico.spatial.ui.design.ColorSchemeKt")
-            .getMethod("getLocalColorScheme")
-            .invoke(null) as? androidx.compose.runtime.ProvidableCompositionLocal<ColorScheme>
-    }.getOrNull()
-}
-
-@Composable
-fun BiliSpatialTheme(
-    appearanceMode: UiAppearanceMode = UiAppearanceMode.SYSTEM,
-    content: @Composable () -> Unit,
-) {
-    val palette = BiliSpatialPalettes.of(appearanceMode, isBiliSystemInDarkTheme())
-    CompositionLocalProvider(LocalBiliPalette provides palette, LocalBiliAppearance provides appearanceMode) {
-        if (hasPicoSpaceWindowAttributes) {
-            PicoTheme(colorScheme = palette.picoColorScheme) {
-                CompositionLocalProvider(LocalContentColor provides palette.primaryInk) {
-                    content()
-                }
-            }
-        } else {
-            // Without PicoTheme, buttons would show Compose's black debug overlay. See [picoFeedback].
-            val schemeLocal = fallbackPicoColorSchemeLocal
-            if (schemeLocal != null) {
-                CompositionLocalProvider(
-                    schemeLocal provides palette.picoColorScheme,
-                    LocalContentColor provides palette.primaryInk,
-                    LocalIndication provides SilentIndication,
-                ) {
-                    content()
-                }
-            } else {
-                CompositionLocalProvider(
-                    LocalContentColor provides palette.primaryInk,
-                    LocalIndication provides SilentIndication,
-                ) {
-                    content()
-                }
-            }
-        }
-    }
+    @Composable fun tooltip(): TextStyle = platformTypography.labelMedium.copy(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
+    @Composable fun meta(): TextStyle = platformTypography.labelMedium.copy(fontSize = 14.sp, lineHeight = 19.sp, fontWeight = FontWeight.Medium)
+    @Composable fun caption(): TextStyle = platformTypography.labelMedium.copy(fontSize = 13.sp, lineHeight = 17.sp, fontWeight = FontWeight.SemiBold)
+    @Composable fun mono(): TextStyle = platformTypography.labelMedium.copy(fontSize = 15.sp, lineHeight = 20.sp, fontWeight = FontWeight.SemiBold)
 }
 
 // ------------------------------------------------------------------------------------
@@ -534,11 +478,39 @@ fun Modifier.biliThemedGlass(
 /** Brightest point of the glass gradient beneath content, excluding the edge stroke. */
 internal fun Color.glassWash(): Color = copy(alpha = alpha * 0.18f)
 
-/** Top/left micro highlight stroke (“crystal edge”) fading out at ~82 % of the diagonal. */
+/**
+ * The window canvas. Smoked glass is a deep charcoal gradient with a faint overhead glow and a soft vignette,
+ * so covers read as lit exhibits. Pearl only darkens slightly towards the floor.
+ */
+internal fun Modifier.biliCinemaCanvas(palette: BiliSpatialPalette): Modifier =
+    if (palette.isLight) background(Brush.verticalGradient(listOf(PearlTop, PearlBottom))) else drawWithCache {
+        val base = Brush.verticalGradient(listOf(CanvasTop, CanvasBottom))
+        val reach = size.maxDimension.coerceAtLeast(1f)
+        val glow = Brush.radialGradient(
+            0f to Color(0x12DCE3F5), 0.45f to Color(0x08DCE3F5), 1f to Color.Transparent,
+            center = Offset(size.width * .42f, -size.height * .12f), radius = reach * .72f,
+        )
+        val vignette = Brush.radialGradient(
+            0f to Color.Transparent, 0.62f to Color.Transparent, 1f to Color(0x59000000),
+            center = Offset(size.width / 2f, size.height * .46f), radius = reach * .68f,
+        )
+        onDrawBehind {
+            drawRect(base)
+            drawRect(glow)
+            drawRect(vignette)
+        }
+    }
+
+private val PearlTop = Color(0xD6EDEFF4)
+private val PearlBottom = Color(0xD6DADEE6)
+private val CanvasTop = Color(0xF20B0C10)
+private val CanvasBottom = Color(0xF213151B)
+
+/** Directional mirror edge: lit along the top-left only, gone by the middle of the diagonal. */
 fun Modifier.biliRimHighlight(
     rim: Color,
     radius: Dp,
-    strokeWidth: Dp = 1.25.dp,
+    strokeWidth: Dp = 1.dp,
     /** Read while drawing, so an animated rim never recomposes or rebuilds the brushes. */
     strength: () -> Float = { 1f },
 ): Modifier = drawWithCache {
@@ -549,8 +521,8 @@ fun Modifier.biliRimHighlight(
     val lightEnd = biliReflectionEnd(size)
     val edge = Brush.linearGradient(
         0f to rim,
-        0.34f to rim.copy(alpha = rim.alpha * 0.55f),
-        0.82f to rim.copy(alpha = 0f),
+        0.18f to rim.copy(alpha = rim.alpha * 0.45f),
+        0.52f to rim.copy(alpha = 0f),
         start = Offset.Zero,
         end = lightEnd,
     )
@@ -583,65 +555,6 @@ fun Modifier.biliReadingSurface(fill: Color, radius: Dp = BiliTokens.CardRadius)
 
 enum class BiliCue { Click, Select, On, Off, Success, Close, Failure }
 
-/** Stable feedback dispatcher wrapping PICO `LocalAudioEffectPlayer` + `LocalHandControllerHaptic`. */
-class BiliFeedback internal constructor(
-    private val play: (SpatialSoundEffect) -> Unit,
-    private val buzz: () -> Unit,
-) {
-    operator fun invoke(cue: BiliCue = BiliCue.Click) {
-        val effect = when (cue) {
-            BiliCue.Click -> SpatialSoundEffect.OpClick
-            BiliCue.Select -> SpatialSoundEffect.StateSelected
-            BiliCue.On -> SpatialSoundEffect.StateOn
-            BiliCue.Off -> SpatialSoundEffect.StateOff
-            BiliCue.Success -> SpatialSoundEffect.StateSuccess
-            BiliCue.Close -> SpatialSoundEffect.OpClose
-            BiliCue.Failure -> SpatialSoundEffect.StateFailure
-        }
-        play(effect)
-        if (cue != BiliCue.Select) buzz()
-    }
-}
-
-@Composable
-fun rememberBiliFeedback(): BiliFeedback {
-    val player = LocalAudioEffectPlayer.current
-    val haptic = LocalHandControllerHaptic.current
-    return remember(player, haptic) {
-        BiliFeedback(
-            play = { effect ->
-                try {
-                    player.playSystem(effect)
-                } catch (_: Throwable) {
-                    // Non-PICO preview hosts degrade silently.
-                }
-            },
-            buzz = {
-                try {
-                    haptic.feedback(HandControllerHapticType.Press, HandController.Right)
-                } catch (_: Throwable) {
-                    // No 6DoF controller (pure hand tracking / preview) → silent.
-                }
-            },
-        )
-    }
-}
-
-// A flat Activity on a headset can still pass the SDK's platform check.
-@Composable
-private fun isSpatialHost(): Boolean =
-    BuildConfig.FLAVOR == "spatial" && LocalContext.current.applicationContext is BiliSpaceApp
-
-/** True only where PICO really renders its own hover glow. Everywhere else BiliSpace draws hover itself. */
-@Composable
-internal fun usesSystemHover(): Boolean = isSpatialHost() && hasPicoSpaceWindowAttributes
-
-@Composable
-internal fun Modifier.biliSpatialHover(enabled: Boolean): Modifier {
-    if (!enabled || !isSpatialHost()) return this
-    return spatialHoverEffect()
-}
-
 /**
  * Gaze-hover + pinch click wrapper: clip → hover / press / focus feedback → click with sound/haptic.
  * The PICO system glow is used in spatial windows. [BiliIndication] covers flat windows, presses and focus.
@@ -654,12 +567,13 @@ fun Modifier.biliClickable(
     cue: BiliCue = BiliCue.Click,
     role: Role = Role.Button,
     interactionSource: MutableInteractionSource? = null,
+    clipContent: Boolean = true,
     onClick: () -> Unit,
 ): Modifier {
     val feedback = rememberBiliFeedback()
     val source = interactionSource ?: remember { MutableInteractionSource() }
-    return this
-        .clip(RoundedCornerShape(radius))
+    val target = if (clipContent) clip(RoundedCornerShape(radius)) else this
+    return target
         .biliSpatialHover(enabled)
         .clickable(
             interactionSource = source,
@@ -681,23 +595,7 @@ val BiliCalmSpring = spring<Float>(dampingRatio = Spring.DampingRatioNoBouncy, s
 // Shared small primitives
 // ------------------------------------------------------------------------------------
 
-@Composable
-fun BiliIcon(
-    @DrawableRes res: Int,
-    modifier: Modifier = Modifier,
-    tint: Color = LocalContentColor.current,
-    size: Dp = BiliTokens.IconSize,
-    contentDescription: String? = null,
-) {
-    Icon(
-        painter = painterResource(res),
-        contentDescription = contentDescription,
-        modifier = modifier.size(size),
-        tint = tint,
-    )
-}
-
-/** Pink → blue rotating arc spinner (cheap Canvas, no indeterminate jank). */
+/** Neutral rotating arc spinner (cheap Canvas, no indeterminate jank). */
 @Composable
 fun BiliSpinner(modifier: Modifier = Modifier, size: Dp = 44.dp, strokeWidth: Dp = 4.dp) {
     val palette = LocalBiliPalette.current
@@ -729,7 +627,7 @@ fun BiliSpinner(modifier: Modifier = Modifier, size: Dp = 44.dp, strokeWidth: Dp
             style = Stroke(px),
         )
         drawArc(
-            brush = Brush.sweepGradient(listOf(palette.blue, palette.pink, palette.blue)),
+            brush = Brush.sweepGradient(listOf(Color.Transparent, palette.primaryInk)),
             startAngle = rotation,
             sweepAngle = sweep,
             useCenter = false,
@@ -745,7 +643,7 @@ fun BiliSpinner(modifier: Modifier = Modifier, size: Dp = 44.dp, strokeWidth: Dp
 fun BiliPill(
     text: String,
     modifier: Modifier = Modifier,
-    container: Color = Color(0x99000000),
+    container: Color = BiliMediaColors.CoverTag,
     content: Color = Color.White,
     style: TextStyle = BiliType.caption(),
     @DrawableRes leadingIcon: Int? = null,
@@ -761,6 +659,17 @@ fun BiliPill(
             BiliIcon(leadingIcon, tint = content, size = 14.dp, modifier = Modifier.padding(end = 4.dp))
         }
         Text(text = text, style = style, color = content, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
+
+@Composable
+internal fun RowScope.AccountBadges(user: UserProfile) {
+    val palette = LocalBiliPalette.current
+    if (user.level > 0) {
+        BiliPill("LV${user.level}", Modifier.padding(start = 8.dp), palette.controlFill, palette.secondaryInk)
+    }
+    if (user.isVip) {
+        BiliPill(user.vipLabel.ifBlank { "大会员" }, Modifier.padding(start = 6.dp), palette.selectFill, palette.secondaryInk)
     }
 }
 
@@ -788,18 +697,22 @@ fun BiliChoiceChip(
     trailing: String? = null,
     minHeight: Dp = BiliTokens.HitCompact,
     option: Boolean = true,
+    /** Tabs that sit straight on a bar: only the selected one has a plate. */
+    quiet: Boolean = false,
 ) {
     val palette = LocalBiliPalette.current
+    val fill = if (selected) palette.selectFill else if (quiet) Color.Transparent else palette.controlFill
     Box(
         modifier = modifier
-            .defaultMinSize(minWidth = 72.dp, minHeight = minHeight)
-            .clip(RoundedCornerShape(BiliTokens.PillRadius))
-            .background(if (selected) accent.copy(alpha = 0.22f) else palette.controlFill)
+            .defaultMinSize(minWidth = if (quiet) 80.dp else 72.dp, minHeight = minHeight)
+            .background(fill, RoundedCornerShape(BiliTokens.PillRadius))
             .semantics { if (option) this.selected = selected }
             .biliClickable(
                 radius = BiliTokens.PillRadius,
                 cue = BiliCue.Select,
                 role = if (option) Role.Tab else Role.Button,
+                // The tab owns its entire rectangle, including the corners outside the painted pill.
+                clipContent = !quiet,
                 onClick = onClick,
             )
             .padding(horizontal = 18.dp),
@@ -822,153 +735,6 @@ fun BiliChoiceChip(
                 )
             }
         }
-        if (selected) {
-            Box(
-                Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 6.dp)
-                    .size(width = 18.dp, height = 3.dp)
-                    .background(accent, CircleShape),
-            )
-        }
-    }
-}
-
-/**
- * 60 dp circular icon action on top of PICO `IconButton` (system gaze hover + press states),
- * plus commit-only sound/haptic. [active] tints the glyph with the accent and fills a soft halo.
- */
-@Composable
-fun BiliIconButton(
-    @DrawableRes icon: Int,
-    contentDescription: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    active: Boolean = false,
-    accent: Color = LocalBiliPalette.current.pink,
-    enabled: Boolean = true,
-    container: Color = LocalBiliPalette.current.controlFill,
-    cue: BiliCue = BiliCue.Click,
-    iconSize: Dp = BiliTokens.IconSize,
-    /** Degrees, read while drawing. */
-    iconRotation: (() -> Float)? = null,
-    /** Override glyph color (e.g. white on a solid pink play button). */
-    contentColor: Color? = null,
-) {
-    val palette = LocalBiliPalette.current
-    val feedback = rememberBiliFeedback()
-    val glyph = when {
-        !enabled -> palette.tertiaryInk
-        contentColor != null -> contentColor
-        active -> accent
-        else -> palette.primaryInk
-    }
-    val source = remember { MutableInteractionSource() }
-    IconButton(
-        interactionSource = source,
-        onClick = {
-            feedback(cue)
-            onClick()
-        },
-        modifier = modifier.size(BiliTokens.HitMin).picoFeedback(source),
-        enabled = enabled,
-        colors = IconButtonDefaults.iconButtonColors(
-            containerColor = if (active) accent.copy(alpha = 0.22f) else palette.buttonFill(container),
-            contentColor = glyph,
-        ),
-    ) {
-        Icon(
-            painter = painterResource(icon),
-            contentDescription = contentDescription,
-            modifier = Modifier.size(iconSize).then(
-                if (iconRotation == null) Modifier else Modifier.graphicsLayer { rotationZ = iconRotation() },
-            ),
-            tint = glyph,
-        )
-    }
-}
-
-/**
- * Theme-aware PICO [Switch]. In Cloud Light, strengthens the unchecked track fill and draws a
- * crisp 1 dp outline on the 32×20 dp pill track so off-state switches stay legible on white cards,
- * while leaving Obsidian Dark and checked/brand styling completely unchanged.
- */
-@Composable
-internal fun BiliSwitch(
-    checked: Boolean,
-    onCheckedChange: (Boolean) -> Unit,
-    modifier: Modifier = Modifier,
-    enabled: Boolean = true,
-) {
-    val palette = LocalBiliPalette.current
-    val colors = if (palette.isLight) {
-        SwitchDefaults.switchColors(uncheckedTrackColor = palette.switchUncheckedTrack)
-    } else {
-        SwitchDefaults.switchColors()
-    }
-    val trackBorder = if (palette.isLight && !checked) {
-        Modifier.drawWithContent {
-            drawContent()
-            val trackW = 32.dp.toPx()
-            val trackH = 20.dp.toPx()
-            val strokePx = 1.dp.toPx()
-            val left = (size.width - trackW) / 2f + strokePx / 2f
-            val top = (size.height - trackH) / 2f + strokePx / 2f
-            val radius = (trackH - strokePx) / 2f
-            drawRoundRect(
-                color = palette.switchUncheckedBorder,
-                topLeft = Offset(left, top),
-                size = Size((trackW - strokePx).coerceAtLeast(0f), (trackH - strokePx).coerceAtLeast(0f)),
-                cornerRadius = CornerRadius(radius, radius),
-                style = Stroke(strokePx),
-            )
-        }
-    } else Modifier
-    Switch(
-        checked = checked,
-        onCheckedChange = onCheckedChange,
-        modifier = modifier.then(trackBorder),
-        enabled = enabled,
-        colors = colors,
-    )
-}
-
-/** Primary / secondary text button on top of PICO `Button`, min 60 dp tall. */
-@Composable
-fun BiliTextButton(
-    text: String,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    @DrawableRes icon: Int? = null,
-    primary: Boolean = true,
-    accent: Color = LocalBiliPalette.current.pink,
-    enabled: Boolean = true,
-    cue: BiliCue = BiliCue.Click,
-) {
-    val palette = LocalBiliPalette.current
-    val feedback = rememberBiliFeedback()
-    val contentColor = if (primary) palette.onAccent else palette.primaryInk
-    val source = remember { MutableInteractionSource() }
-    Button(
-        interactionSource = source,
-        onClick = {
-            feedback(cue)
-            onClick()
-        },
-        modifier = modifier.defaultMinSize(minHeight = BiliTokens.HitMin).picoFeedback(source),
-        enabled = enabled,
-        size = ButtonDefaults.Regular,
-        colors = ButtonDefaults.buttonColors(
-            containerColor = if (primary) palette.buttonFill(accent) else palette.controlFill,
-            contentColor = contentColor,
-        ),
-        leadingIcon = if (icon != null) {
-            { BiliIcon(icon, tint = contentColor, size = 20.dp) }
-        } else {
-            null
-        },
-    ) {
-        Text(text = text, style = BiliType.body().copy(fontWeight = FontWeight.SemiBold), color = contentColor, maxLines = 1)
     }
 }
 

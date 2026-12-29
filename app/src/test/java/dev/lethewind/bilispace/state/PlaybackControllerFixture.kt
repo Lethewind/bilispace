@@ -7,6 +7,7 @@ import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlayer
 import dev.lethewind.bilispace.api.BiliApiClient
 import dev.lethewind.bilispace.api.BiliCookieStore
+import dev.lethewind.bilispace.deferredMockDispatcher
 import dev.lethewind.bilispace.model.*
 import dev.lethewind.bilispace.player.BiliMediaPlayerController
 import okhttp3.*
@@ -18,7 +19,7 @@ import java.lang.reflect.Proxy
 import java.util.concurrent.TimeUnit
 
 abstract class PlaybackControllerFixture {
-    protected class Decoder {
+    protected class Decoder(withSelectedAudio: Boolean = false) {
         var position = 0L
         var bufferAhead = 0L
         var duration = 90_000L
@@ -27,7 +28,10 @@ abstract class PlaybackControllerFixture {
         var state = Player.STATE_READY
         var volume = 1f
         var prepares = 0
-        var tracks = Tracks.EMPTY
+        var tracks = if (withSelectedAudio) {
+            val aac = Format.Builder().setSampleMimeType(MimeTypes.AUDIO_AAC).build()
+            Tracks(listOf(Tracks.Group(TrackGroup(aac), false, intArrayOf(C.FORMAT_HANDLED), booleanArrayOf(true))))
+        } else Tracks.EMPTY
         var released = false
         val seeks = mutableListOf<Long>()
         lateinit var listener: Player.Listener
@@ -94,11 +98,18 @@ abstract class PlaybackControllerFixture {
     protected var subtitleHttpCode: Int = 200
     protected var subtitleRequests = 0
 
+    protected var reply: (Request) -> String? = { null }
+    internal var testWindows: PlayerWindows? = null
+
     protected fun createController(warm: Boolean = false, signedIn: Boolean = false) {
         if (signedIn) BiliCookieStore(context).save(listOf("SESSDATA=fixture", "bili_jct=test"))
-        val http = OkHttpClient.Builder().addInterceptor { chain ->
+        val http = OkHttpClient.Builder().dispatcher(deferredMockDispatcher()).addInterceptor { chain ->
             val request = chain.request()
             val url = request.url
+            reply(request)?.let { body ->
+                return@addInterceptor Response.Builder().request(request).protocol(Protocol.HTTP_1_1)
+                    .code(200).message("OK").body(body.toResponseBody()).build()
+            }
             val subtitles = subtitleBody
             if (url.pathSegments.last() == "cues.json" && subtitles != null) {
                 subtitleRequests++
@@ -131,8 +142,8 @@ abstract class PlaybackControllerFixture {
             Response.Builder().request(request).protocol(Protocol.HTTP_1_1).code(200).message("OK")
                 .body("""{"code":0,"data":$data}""".toResponseBody()).build()
         }.build()
-        controller = BiliSpaceController(context, mediaFactory = { _, cookies, ended ->
-            BiliMediaPlayerController(cookies, { Decoder().also(decoders::add).player }, warm, ended)
+        controller = BiliSpaceController(context, windows = testWindows ?: createPlayerWindows(context), mediaFactory = { _, cookies, ended ->
+            BiliMediaPlayerController(cookies, { Decoder(withSelectedAudio = warm).also(decoders::add).player }, warm, ended)
         }) { BiliApiClient(it, http) }
     }
 

@@ -18,7 +18,6 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -51,7 +50,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalFocusManager
@@ -63,7 +63,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
+import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.FollowedUploader
@@ -80,8 +80,8 @@ import dev.lethewind.bilispace.model.VideoCard
  *
  * ```
  * ┌──────┐┌────────────────────────────────────────────────────────────┐
- * │ Rail ││ 标题 · 说明                         [🔍] [⟳] (账号胶囊)  │  ← 72 dp compact top bar
- * │ 推荐 ││ [热门分区胶囊 | 搜索框+联想 | 我的子标签]                 │
+ * │ Rail ││ 标题  [说明 | 热门分区 | 关注 UP | 我的子标签 · 筛选 · 视图]  [⟳] (账号) │  ← one 72 dp bar
+ * │ 推荐 ││ [收藏夹]  only under 我的 · 收藏夹                        │
  * │ 热门 ││ ┌────┐┌────┐┌────┐┌────┐  default 4 columns (3/4/5)       │
  * │ 动态 ││ └────┘└────┘└────┘└────┘  16:10 cover · 2-line title      │
  * │ 搜索 ││ ┌────┐┌────┐┌────┐┌────┐  14 dp column / 16 dp row gaps   │
@@ -125,7 +125,7 @@ fun MainBrowseWindow(
     }
 
     val updateSettings: (UiAppSettings) -> Unit = { next ->
-        localSettings = next
+        localSettings = next.copy(standaloneCinemaWindow = v2.settings.standaloneCinemaWindow)
         pinned = next.alwaysShowPlayerControls
         v2Callbacks.onSettingsChange(next)
     }
@@ -134,7 +134,7 @@ fun MainBrowseWindow(
         val embeddedSurface = embeddedVideoSurface?.takeIf { state.player.isOpen && !settings.standaloneCinemaWindow }
         val embeddedPlayer = embeddedSurface != null
         val overlayHost = remember { WindowOverlayHost() }
-        BoxWithConstraints(modifier.fillMaxSize().background(palette.windowTint)) {
+        BoxWithConstraints(modifier.fillMaxSize().biliCinemaCanvas(palette)) {
             val windowClass = BiliWindowClass.of(maxWidth, maxHeight)
             CompositionLocalProvider(
                 LocalBiliWindowClass provides windowClass,
@@ -324,13 +324,62 @@ private fun BrowseTree(
                     val isLoggedOutGate = state.user == null &&
                         (state.activeTab == MainNavTab.LIBRARY || state.activeTab == MainNavTab.DYNAMIC)
                     val showRefresh = state.activeTab != MainNavTab.SEARCH && !isLoggedOutGate
-                    // On short windows the search field and guest history already identify their page.
+                    val library = state.activeTab == MainNavTab.LIBRARY && state.user != null
+                    // The search field is its own header. On short windows so is the guest history.
                     val hasOwnHeader = state.activeTab == MainNavTab.SEARCH ||
-                        (state.activeTab == MainNavTab.LIBRARY && state.user == null)
-                    if (!short || !hasOwnHeader) {
+                        (short && state.activeTab == MainNavTab.LIBRARY && state.user == null)
+                    var query by remember(state.activeTab, state.librarySubTab, state.selectedFavoriteFolderId, state.user?.mid) {
+                        mutableStateOf(state.historyKeyword)
+                    }
+                    fun filterLibrary(value: String) {
+                        query = value
+                        if (state.librarySubTab == LibrarySubTab.HISTORY) actions.searchHistory(value)
+                    }
+                    var favViewMode by remember(state.user?.mid) { mutableStateOf(LibraryViewMode.GRID) }
+                    if (library) {
+                        val focus = LocalFocusManager.current
+                        val browseBackSuppressed = LocalBrowseBackSuppressed.current
+                        if (LocalOnBackPressedDispatcherOwner.current != null) {
+                            BackHandler(enabled = !browseBackSuppressed && query.isNotEmpty()) {
+                                filterLibrary("")
+                                focus.clearFocus()
+                            }
+                        }
+                        LibraryHeader(
+                            state = state,
+                            actions = actions,
+                            query = query,
+                            onChange = ::filterLibrary,
+                            barHeight = if (short) 60.dp else BiliTokens.TopBarHeight,
+                            favViewMode = favViewMode,
+                            onFavViewModeChange = { favViewMode = it },
+                        ) {
+                            RefreshButton(state.isActiveTabLoading(), actions, toTop)
+                            AccountCapsule(state.user, actions::openQrLogin, actions::logout, avatarOnly = true)
+                        }
+                    } else if (!hasOwnHeader) {
+                        val filters: (@Composable (Modifier) -> Unit)? = when {
+                            state.activeTab == MainNavTab.POPULAR && v2.popularCategories.isNotEmpty() -> { slot ->
+                                PopularCategoryRow(
+                                    categories = v2.popularCategories,
+                                    selectedRid = popularRid,
+                                    onSelect = { category ->
+                                        if (category.rid != popularRid) {
+                                            popularRid = category.rid
+                                            v2Callbacks.onPopularCategorySelect(category)
+                                        }
+                                    },
+                                    modifier = slot,
+                                )
+                            }
+                            state.activeTab == MainNavTab.DYNAMIC && state.user != null && state.dynamicUploaders.isNotEmpty() -> { slot ->
+                                DynamicUploaderRow(state, actions, slot)
+                            }
+                            else -> null
+                        }
                         BrowseTopBar(
                             title = state.activeTab.label,
-                            subtitle = if (state.activeTab == MainNavTab.LIBRARY && state.user == null) {
+                            subtitle = if (state.activeTab == MainNavTab.LIBRARY) {
                                 "本机观看历史 · 登录后解锁云端同步"
                             } else {
                                 tabSubtitle(state.activeTab)
@@ -341,6 +390,7 @@ private fun BrowseTree(
                             showAccount = !isLoggedOutGate,
                             user = state.user,
                             actions = actions,
+                            filters = filters,
                             onRefresh = toTop,
                         )
                     }
@@ -360,67 +410,36 @@ private fun BrowseTree(
                                 v2Callbacks.onSearchOrderChange(order)
                             },
                             modifier = Modifier.weight(1f).fillMaxWidth(),
+                            account = if (short) null else ({
+                                AccountCapsule(state.user, actions::openQrLogin, actions::logout, avatarOnly = true)
+                            }),
                         )
-                        MainNavTab.POPULAR -> {
-                            PopularCategoryRow(
-                                categories = v2.popularCategories,
-                                selectedRid = popularRid,
-                                onSelect = { category ->
-                                    popularRid = category.rid
-                                    v2Callbacks.onPopularCategorySelect(category)
-                                },
+                        MainNavTab.LIBRARY -> if (state.user == null) {
+                            LocalHistorySection(
+                                state = state,
+                                actions = actions,
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                onRestoreEntry = actions::restoreLocalHistory,
+                                topRequest = topRequest,
                             )
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
-                                BrowseContent(topRequest, grids, state, actions, settings.safeGridColumns, v2Callbacks.onOpenUploaderSpace, keySuffix = "-$popularRid")
-                            }
-                        }
-                        MainNavTab.DYNAMIC -> {
-                            if (state.user != null && state.dynamicUploaders.isNotEmpty()) {
-                                DynamicUploaderRow(state, actions)
-                            }
-                            Box(Modifier.weight(1f).fillMaxWidth()) {
-                                BrowseContent(topRequest, grids, state, actions, settings.safeGridColumns, v2Callbacks.onOpenUploaderSpace)
-                            }
-                        }
-                        MainNavTab.LIBRARY -> {
-                            if (state.user == null) {
-                                LocalHistorySection(
-                                    state = state,
-                                    actions = actions,
-                                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                                    onRestoreEntry = actions::restoreLocalHistory,
-                                )
-                            } else {
-                                var query by remember(state.librarySubTab, state.selectedFavoriteFolderId, state.user.mid) {
-                                    mutableStateOf("")
-                                }
-                                var favViewMode by remember(state.user.mid) {
-                                    mutableStateOf(LibraryViewMode.GRID)
-                                }
-                                val focus = LocalFocusManager.current
-                                val browseBackSuppressed = LocalBrowseBackSuppressed.current
-                                if (LocalOnBackPressedDispatcherOwner.current != null) {
-                                    BackHandler(enabled = !browseBackSuppressed && query.isNotEmpty()) {
-                                        query = ""
-                                        focus.clearFocus()
+                        } else {
+                            if (query.isNotBlank() && state.librarySubTab in listOf(LibrarySubTab.FAVORITES, LibrarySubTab.BANGUMI)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text("仅筛选已加载的内容", style = BiliType.meta(), color = LocalBiliPalette.current.secondaryInk)
+                                    if (state.libraryHasMore) {
+                                        BiliTextButton(if (state.libraryAppendFailed) "重试加载" else "继续加载",
+                                            actions::loadMoreCurrentTab, enabled = !state.libraryLoading)
                                     }
                                 }
-                                LibraryTabs(
-                                    state = state,
-                                    actions = actions,
-                                    query = query,
-                                    onChange = { query = it },
-                                    favViewMode = favViewMode,
-                                    onFavViewModeChange = { favViewMode = it },
-                                )
-                                Box(Modifier.weight(1f).fillMaxWidth()) {
-                                    BrowseContent(topRequest, grids, state, actions, settings.safeGridColumns, v2Callbacks.onOpenUploaderSpace,
-                                        libraryQuery = query, clearFilter = { query = "" }, favViewMode = favViewMode)
-                                }
+                            }
+                            Box(Modifier.weight(1f).fillMaxWidth()) {
+                                BrowseContent(topRequest, grids, state, actions, settings.safeGridColumns, v2Callbacks.onOpenUploaderSpace,
+                                    libraryQuery = query, clearFilter = { filterLibrary("") }, favViewMode = favViewMode)
                             }
                         }
                         else -> Box(Modifier.weight(1f).fillMaxWidth()) {
-                            BrowseContent(topRequest, grids, state, actions, settings.safeGridColumns, v2Callbacks.onOpenUploaderSpace)
+                            BrowseContent(topRequest, grids, state, actions, settings.safeGridColumns, v2Callbacks.onOpenUploaderSpace,
+                                keySuffix = if (state.activeTab == MainNavTab.POPULAR) "-$popularRid" else "")
                         }
                     }
                 }
@@ -473,9 +492,9 @@ private fun NavRail(
             modifier = Modifier
                 .fillMaxSize()
                 .then(if (tight) Modifier.verticalScroll(rememberScrollState()) else Modifier)
-                .padding(vertical = if (tight) 8.dp else 14.dp, horizontal = 12.dp),
+                .padding(vertical = if (tight) 8.dp else 14.dp, horizontal = 8.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(if (tight) 3.dp else 6.dp),
+            verticalArrangement = Arrangement.spacedBy(if (tight) 3.dp else 8.dp),
         ) {
             if (showBrand) {
                 BrandMark(compact = tight)
@@ -516,12 +535,12 @@ private fun BrandMark(compact: Boolean = false) {
     val palette = LocalBiliPalette.current
     Box(
         modifier = Modifier
-            .size(if (compact) 42.dp else 48.dp)
+            .size(if (compact) 42.dp else 46.dp)
             .clip(RoundedCornerShape(BiliTokens.ControlRadius))
-            .background(Brush.linearGradient(BiliGradients.Brand)),
+            .background(palette.controlFill),
         contentAlignment = Alignment.Center,
     ) {
-        BiliIcon(R.drawable.ic_bili_spark_tv, tint = Color.White, size = if (compact) 24.dp else 28.dp, contentDescription = "哔哩空间")
+        BiliIcon(R.drawable.ic_bili_spark_tv, tint = palette.primaryInk, size = if (compact) 22.dp else 26.dp, contentDescription = "哔哩空间")
     }
 }
 
@@ -540,9 +559,14 @@ private fun NavRailItem(
     SpatialTooltipBox(label = tooltip) {
         Column(
             modifier = Modifier
-                .size(width = 80.dp, height = if (compact) 52.dp else 62.dp)
+                .size(width = 72.dp, height = if (compact) 52.dp else 62.dp)
                 .clip(RoundedCornerShape(18.dp))
-                .background(palette.pink.copy(alpha = 0.18f * selection))
+                .drawBehind {
+                    if (selection == 0f) return@drawBehind
+                    drawRect(palette.selectFill, alpha = selection)
+                    // The only brand colour in the rail: a lit dot beside the active icon.
+                    drawCircle(palette.pink, 3.dp.toPx(), Offset(size.width - 13.dp.toPx(), 13.dp.toPx()), alpha = selection)
+                }
                 .semantics {
                     this.selected = selected
                     if (origin) stateDescription = "正在浏览 UP 主空间，点按返回"
@@ -551,7 +575,7 @@ private fun NavRailItem(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            BiliIcon(icon, tint = if (selected) palette.pink else palette.secondaryInk, size = 24.dp, contentDescription = label)
+            BiliIcon(icon, tint = if (selected) palette.primaryInk else palette.secondaryInk, size = 24.dp, contentDescription = label)
             Spacer(Modifier.height(2.dp))
             Text(
                 text = label,
@@ -569,18 +593,16 @@ private fun RailAccountEntry(user: UserProfile?, onLogin: () -> Unit, onOpenLibr
     SpatialTooltipBox(label = if (user != null) "我的账号" else "登录") {
         Column(
             modifier = Modifier
-                .width(80.dp)
+                .width(72.dp)
                 .biliClickable(radius = 20.dp, onClick = if (user != null) onOpenLibrary else onLogin)
                 .padding(vertical = 6.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             if (user != null) {
-                val ring = if (user.isVip) palette.pink else palette.hairline
                 BiliAvatarImage(
                     url = user.faceUrl,
                     name = user.name,
                     size = 42.dp,
-                    modifier = Modifier.border(2.dp, ring, CircleShape),
                 )
                 Spacer(Modifier.height(3.dp))
                 Text(text = user.name, style = BiliType.caption(), color = palette.secondaryInk, maxLines = 1, overflow = TextOverflow.Ellipsis)
@@ -601,6 +623,12 @@ private fun RailAccountEntry(user: UserProfile?, onLogin: () -> Unit, onOpenLibr
 // =====================================================================================
 // Compact top bar: title · subtitle ··· [搜索] [刷新] (账号)
 // =====================================================================================
+
+// The PICO drag handle intercepts x=182..300 dp in the first 104 dp of the window.
+// Reserve the space over the title so even the first scrolled tab clears the handle.
+internal val tabTitleWidth = if (BuildConfig.FLAVOR == "spatial") {
+    308.dp - 16.dp - BiliTokens.RailWidth - BiliTokens.GapMin - BiliTokens.GapCozy
+} else 0.dp
 
 private fun tabSubtitle(tab: MainNavTab): String = when (tab) {
     MainNavTab.RECOMMEND -> "为你精选 · 首页推荐"
@@ -628,7 +656,8 @@ private fun BrowseTopBar(
     compact: Boolean = false,
     user: UserProfile?,
     actions: BiliSpaceActions,
-    leading: (@Composable () -> Unit)? = null,
+    /** Page filters. They take the place of the subtitle, so a page never needs a second bar. */
+    filters: (@Composable (Modifier) -> Unit)? = null,
     onRefresh: () -> Unit = {},
 ) {
     val palette = LocalBiliPalette.current
@@ -639,53 +668,68 @@ private fun BrowseTopBar(
             .padding(start = 6.dp, end = 2.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (leading != null) {
-            leading()
-            Spacer(Modifier.width(BiliTokens.GapCozy))
-        }
-        Row(Modifier.weight(1f), verticalAlignment = Alignment.Bottom) {
+        if (filters != null) {
+            Text(
+                text = title, style = BiliType.pageTitle(), color = palette.primaryInk, maxLines = 1,
+                modifier = Modifier.widthIn(min = tabTitleWidth),
+            )
+            filters(Modifier.weight(1f).padding(horizontal = BiliTokens.GapMin))
+        } else Row(Modifier.weight(1f), verticalAlignment = Alignment.Bottom) {
             Text(text = title, style = BiliType.pageTitle(), color = palette.primaryInk, maxLines = 1)
             Spacer(Modifier.width(14.dp))
             Text(
                 text = subtitle,
                 style = BiliType.meta(),
-                color = palette.secondaryInk,
+                color = palette.tertiaryInk,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f, fill = false).padding(bottom = 3.dp),
             )
         }
-        if (showRefresh) {
-            // Keep the State itself. Reading the angle here would recompose the whole bar every frame.
-            val angle = if (loading) {
-                rememberInfiniteTransition(label = "refresh-spin").animateFloat(
-                    0f, 360f, infiniteRepeatable(tween(BiliMotion.SpinMs, easing = LinearEasing)), label = "refresh-angle",
-                )
-            } else null
-            SpatialTooltipIconButton(
-                label = if (loading) "正在刷新" else "刷新",
-                icon = R.drawable.ic_bili_refresh,
-                onClick = {
-                    BiliImageCache.retryFailed()
-                    onRefresh()
-                    actions.refreshCurrentTab()
-                },
-                enabled = !loading,
-                iconRotation = angle?.let { { it.value } },
-            )
-        }
+        if (showRefresh) RefreshButton(loading, actions, onRefresh)
         if (showAccount) {
-            if (showRefresh) Spacer(Modifier.width(BiliTokens.GapMin))
-            AccountCapsule(user = user, onLogin = actions::openQrLogin, onLogout = actions::logout)
+            if (showRefresh) Spacer(Modifier.width(BiliTokens.GapCozy))
+            AccountCapsule(user = user, onLogin = actions::openQrLogin, onLogout = actions::logout, avatarOnly = filters != null)
         }
     }
 }
 
 @Composable
-private fun AccountCapsule(user: UserProfile?, onLogin: () -> Unit, onLogout: () -> Unit) {
+private fun RefreshButton(loading: Boolean, actions: BiliSpaceActions, onRefresh: () -> Unit) {
+    // Keep the State itself. Reading the angle here would recompose the whole bar every frame.
+    val angle = if (loading) {
+        rememberInfiniteTransition(label = "refresh-spin").animateFloat(
+            0f, 360f, infiniteRepeatable(tween(BiliMotion.SpinMs, easing = LinearEasing)), label = "refresh-angle",
+        )
+    } else null
+    SpatialTooltipIconButton(
+        label = if (loading) "正在刷新" else "刷新",
+        icon = R.drawable.ic_bili_refresh,
+        onClick = {
+            BiliImageCache.retryFailed()
+            onRefresh()
+            actions.refreshCurrentTab()
+        },
+        enabled = !loading,
+        iconRotation = angle?.let { { it.value } },
+    )
+}
+
+@Composable
+private fun AccountCapsule(
+    user: UserProfile?,
+    onLogin: () -> Unit,
+    onLogout: () -> Unit,
+    /** Bars that also carry filters keep the avatar alone. It still opens "退出登录". */
+    avatarOnly: Boolean = false,
+) {
     val palette = LocalBiliPalette.current
     if (user == null) {
-        BiliTextButton(text = "登录", icon = R.drawable.ic_bili_qr, onClick = onLogin, accent = palette.pink)
+        if (avatarOnly && tabTitleWidth > 0.dp && LocalBiliWindowClass.current.width == BiliWindowWidthClass.Compact) {
+            SpatialTooltipIconButton("登录", R.drawable.ic_bili_qr, onLogin)
+        } else {
+            BiliTextButton(text = "登录", icon = R.drawable.ic_bili_qr, onClick = onLogin, accent = palette.pink)
+        }
         return
     }
     var expanded by remember(user.mid) { mutableStateOf(false) }
@@ -694,7 +738,7 @@ private fun AccountCapsule(user: UserProfile?, onLogin: () -> Unit, onLogout: ()
     val logoutVisible = expanded || logoutTransition.currentState || !logoutTransition.isIdle
     val windowClass = LocalBiliWindowClass.current
     // Beside "退出登录" a narrow bar has no room for the whole capsule. The avatar alone still folds it back.
-    val iconOnly = logoutVisible && windowClass.foldsAccount
+    val iconOnly = avatarOnly || (logoutVisible && windowClass.foldsAccount)
     // In compact widths (< 760 dp), drop secondary level/VIP badges on the collapsed capsule so the page title stays whole.
     val compactCapsule = windowClass.width == BiliWindowWidthClass.Compact
     Row(verticalAlignment = Alignment.CenterVertically) {
@@ -722,14 +766,7 @@ private fun AccountCapsule(user: UserProfile?, onLogin: () -> Unit, onLogout: ()
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.widthIn(max = if (compactCapsule) 92.dp else 140.dp),
             )
-            if (!compactCapsule && user.level > 0) {
-                Spacer(Modifier.width(8.dp))
-                BiliLevelBadge(user.level)
-            }
-            if (!compactCapsule && user.isVip) {
-                Spacer(Modifier.width(6.dp))
-                BiliPill(text = user.vipLabel.ifBlank { "大会员" }, container = palette.pinkSoft, content = palette.pinkInk)
-            }
+            if (!compactCapsule) AccountBadges(user)
         }
         AnimatedVisibility(
             visibleState = logoutTransition,
@@ -813,7 +850,9 @@ private fun MainBrowseUiState.resolveContent(): TabContent = when (activeTab) {
     MainNavTab.DYNAMIC -> TabContent("dynamic-$selectedDynamicUploaderMid", dynamicItems, dynamicLoading, false, "关注的 UP 主还没有新投稿", "去推荐页发现更多宝藏 UP 主吧", R.drawable.ic_bili_dynamic)
     MainNavTab.SEARCH -> TabContent("search", searchResults, searchLoading, false, "没有找到相关视频", "换个关键词试试", R.drawable.ic_bili_search)
     MainNavTab.LIBRARY -> when (librarySubTab) {
-        LibrarySubTab.HISTORY -> TabContent("history", historyItems, libraryLoading, true, "还没有观看记录", "看过的视频会出现在这里，并记住进度", R.drawable.ic_bili_history)
+        LibrarySubTab.BANGUMI -> TabContent("bangumi", emptyList(), libraryLoading, true,
+            "还没有追番", "追过的番剧和国创会出现在这里", R.drawable.ic_bili_spark_tv)
+        LibrarySubTab.HISTORY -> TabContent("history", if (historyKeyword.isBlank()) historyItems else historyMatches, libraryLoading, true, "还没有观看记录", "看过的视频会出现在这里，并记住进度", R.drawable.ic_bili_history)
         LibrarySubTab.WATCH_LATER -> TabContent("later", watchLaterItems, libraryLoading, true, "稍后再看是空的", "播放时点一下「稍后再看」即可收藏到这里", R.drawable.ic_bili_watch_later)
         LibrarySubTab.FAVORITES -> TabContent(
             "fav-${selectedFavoriteFolderId ?: favoriteFolders.firstOrNull()?.id ?: 0L}",
@@ -848,9 +887,17 @@ private fun BrowseContent(
     }
     val content = state.resolveContent()
     val filtering = libraryQuery.isNotBlank()
-    val videos = remember(content.items, libraryQuery) { filterLibraryVideos(content.items, libraryQuery) }
+    val historySearch = content.key == "history" && state.historyKeyword.isNotBlank()
+    val videos = remember(content.items, libraryQuery, historySearch) {
+        if (historySearch) content.items else filterLibraryVideos(content.items, libraryQuery)
+    }
     val gridState = if (filtering) remember(content.key, libraryQuery) { LazyGridState() }
         else grids.of(content.key + keySuffix)
+    if (content.key == "bangumi" && state.followedSeasons.isNotEmpty()) {
+        ScrollToTopOnReselect(gridState, topRequest)
+        BangumiGrid(state, gridState, libraryQuery, actions, clearFilter)
+        return
+    }
     if (content.items.isEmpty() && content.creators.isEmpty()) SideEffect { grids.forget(content.key + keySuffix) }
     ScrollToTopOnReselect(gridState, topRequest)
     when {
@@ -858,7 +905,7 @@ private fun BrowseContent(
             content.creators, content.loading, gridState, actions,
         )
         content.loading && content.items.isEmpty() -> SkeletonGrid(columns)
-        filtering && videos.isEmpty() -> EmptyState(
+        filtering && videos.isEmpty() && state.errorBanner == null -> EmptyState(
             icon = R.drawable.ic_bili_search,
             title = "没有匹配的视频",
             hint = "试试其他标题或 UP 主",
@@ -884,6 +931,8 @@ private fun BrowseContent(
             favViewMode == LibraryViewMode.VINYL -> {
             VinylRecordShelf(
                 items = videos,
+                topRequest = topRequest,
+                appendFailed = !filtering && state.libraryAppendFailed,
                 loadingMore = content.loading,
                 onWatch = actions::openVideo,
                 onListenAudioOnly = actions::openVideoAudioOnly,
@@ -904,11 +953,12 @@ private fun BrowseContent(
                 showProgress = content.showProgress,
                 gridState = gridState,
                 watchLaterItems = state.watchLaterItems,
+                watchLaterSynced = state.user == null || state.watchLaterSynced,
                 actions = actions,
                 onOpenUploader = onOpenUploader,
                 onOpen = if (state.activeTab == MainNavTab.LIBRARY && state.librarySubTab == LibrarySubTab.WATCH_LATER)
                     actions::openWatchLaterVideo else actions::openVideo,
-                onLoadMore = { if (!filtering) actions.loadMoreCurrentTab() },
+                onLoadMore = { if (!filtering || historySearch) actions.loadMoreCurrentTab() },
             )
         }
     }

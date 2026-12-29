@@ -19,7 +19,7 @@ class SettingsAndLoginTest {
 
     @Test fun firstLaunchUsesEmbeddedAndProductDefaults() {
         val settings = store().load()
-        assertEquals(AppearanceMode.SYSTEM, settings.appearanceMode)
+        assertEquals(AppearanceMode.DARK, settings.appearanceMode)
         assertEquals(4, settings.gridColumns)
         assertTrue(settings.autoPlayNextPart && settings.preferHevc)
         val player = settings.newPlayer()
@@ -42,6 +42,18 @@ class SettingsAndLoginTest {
             assertEquals(settings.danmakuSettings, player.danmakuSettings)
             assertFalse(player.inMainWindow || player.subtitlesEnabled || player.sponsorBlockEnabled)
         }
+    }
+
+    @Test fun oldFollowSystemDefaultMovesToSmokedGlassOnce() {
+        // 1.1 wrote its default out with every save, so SYSTEM without a marker was not a choice.
+        stored = """{"appearanceMode":"SYSTEM","gridColumns":5}"""
+        assertEquals(AppSettings(AppearanceMode.DARK, 5), store().load())
+        // An explicit light choice survives the upgrade.
+        stored = """{"appearanceMode":"LIGHT"}"""
+        assertEquals(AppearanceMode.LIGHT, store().load().appearanceMode)
+        // Following the system stays available from now on.
+        store().save(AppSettings(AppearanceMode.SYSTEM))
+        assertEquals(AppearanceMode.SYSTEM, store().load().appearanceMode)
     }
 
     @Test fun invalidAndFutureSettingsHaveSafeDefaults() {
@@ -193,7 +205,7 @@ class SettingsAndLoginTest {
         val login = LoginSession(this, state, BiliCookieStore(emptyMap()) {}, {
             starts++
             LanLoginCompanionServer {
-                WifiSubnet(loopbackV4, 8)
+                WifiSubnet(java.net.InetAddress.getByName("127.0.0.1") as java.net.Inet4Address, 8)
             }
         }, { BiliApiClient(it, http) }, { error("unexpected login") })
         login.select(LoginMethod.HEADSET_QR)

@@ -209,17 +209,23 @@ class CinemaDeepFixesTest : VisualWindowTest() {
             hostMode = UiPlayerHostMode.EMBEDDED,
             theaterStageActive = false,
         )
-        val stageItem = toolsMenu(player, extra, dev.lethewind.bilispace.model.AppSettings(), ControlLayout.Medium)
+        val compat = BuildConfig.FLAVOR == "compat3d"
+        val action = if (compat) MoreMenuAction.Theater else MoreMenuAction.Stage
+        val items = toolsMenu(player, extra, dev.lethewind.bilispace.model.AppSettings(), ControlLayout.Medium)
             .flatMap { it.items }
-            .single { it.action == MoreMenuAction.Stage }
-        assertEquals(BuildConfig.FLAVOR == "compat3d", stageItem.active)
+        val button = items.single { it.action == action }
+        assertEquals(compat, button.active)
+        assertEquals(if (compat) "环境调暗" else "全屏影院", button.label)
+        assertEquals(if (compat) "退出环境调暗" else "全屏影院环境", button.tooltip)
+        if (compat) assertTrue(items.none { it.action == MoreMenuAction.Stage })
 
         val stageActiveItem = toolsMenu(
             player.copy(theaterDimming = false, theaterStageActive = true),
             extra.copy(theaterStageActive = true),
             dev.lethewind.bilispace.model.AppSettings(),
             ControlLayout.Medium,
-        ).flatMap { it.items }.single { it.action == MoreMenuAction.Stage }
-        assertEquals(BuildConfig.FLAVOR != "compat3d", stageActiveItem.active)
+        ).flatMap { it.items }.single { it.action == action }
+        assertEquals(!compat, stageActiveItem.active)
+        assertEquals(if (compat) "调暗播放环境" else "全屏影院环境", stageActiveItem.tooltip)
     }
 }

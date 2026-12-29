@@ -11,11 +11,13 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyGridState
@@ -39,7 +41,6 @@ import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.LocalHistoryEntry
@@ -55,6 +56,7 @@ fun LocalHistorySection(
     actions: BiliSpaceActions,
     modifier: Modifier = Modifier,
     onRestoreEntry: ((LocalHistoryEntry) -> Unit)? = null,
+    topRequest: Int = 0,
 ) {
     val palette = LocalBiliPalette.current
     val history = state.localHistory
@@ -96,6 +98,7 @@ fun LocalHistorySection(
     }
 
     val gridState = remember(keyword) { LazyGridState() }
+    ScrollToTopOnReselect(gridState, topRequest)
     var restoreBvid by remember(keyword) { mutableStateOf<String?>(null) }
     LaunchedEffect(entries, restoreBvid) {
         val bvid = restoreBvid ?: return@LaunchedEffect
@@ -116,35 +119,37 @@ fun LocalHistorySection(
         val compact = maxHeight < 500.dp
         val gap = if (compact) BiliTokens.GapCozy else BiliTokens.GapMin
         Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(gap)) {
-            Row(
-                Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy),
-            ) {
-                BiliIcon(R.drawable.ic_bili_history, tint = palette.pinkInk, size = 32.dp)
+            val tools: @Composable (Modifier) -> Unit = { slot ->
+                LocalFilterField(query, "搜索本机历史", { query = it }, slot)
+                Spacer(Modifier.width(BiliTokens.DestructiveGap))
+                BiliTextButton("清空本机历史", onClick = {
+                    if (pendingUndoStack.isNotEmpty()) {
+                        pausedRemainingMs = (undoDeadline - SystemClock.uptimeMillis()).coerceAtLeast(0L)
+                    }
+                    prepareConfirmation()
+                    confirming = true
+                }, primary = false)
+            }
+            // Wide windows keep the tools beside the heading, so the page has two bars at most.
+            val inline = history.isNotEmpty() && this@BoxWithConstraints.maxWidth >= BiliBreakpoints.LibraryHeaderInline
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                BiliIcon(R.drawable.ic_bili_history, tint = palette.secondaryInk, size = 28.dp)
+                Spacer(Modifier.width(BiliTokens.GapCozy))
                 Column(Modifier.weight(1f)) {
-                    Text("本机历史", style = BiliType.title(), color = palette.primaryInk)
-                    Text("仅存于本机 · 登录后可同步云端", style = BiliType.meta(), color = palette.secondaryInk)
+                    Text("本机历史", style = BiliType.title(), color = palette.primaryInk, maxLines = 1)
+                    Text(
+                        "仅存于本机 · 登录后可同步云端", style = BiliType.meta(), color = palette.secondaryInk,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    )
                 }
+                if (inline) tools(Modifier.width(260.dp))
                 if (state.user == null) {
+                    Spacer(Modifier.width(BiliTokens.GapCozy))
                     BiliTextButton("登录哔哩哔哩", actions::openQrLogin, icon = R.drawable.ic_bili_qr)
                 }
             }
-            if (history.isNotEmpty()) {
-                Row(
-                    Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(BiliTokens.DestructiveGap),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LocalFilterField(query, "搜索本机历史", { query = it }, Modifier.weight(1f))
-                    BiliTextButton("清空本机历史", onClick = {
-                        if (pendingUndoStack.isNotEmpty()) {
-                            pausedRemainingMs = (undoDeadline - SystemClock.uptimeMillis()).coerceAtLeast(0L)
-                        }
-                        prepareConfirmation()
-                        confirming = true
-                    }, primary = false)
-                }
+            if (history.isNotEmpty() && !inline) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) { tools(Modifier.weight(1f)) }
             }
             if (entries.isEmpty()) {
                 LocalHistoryEmpty(filtered = history.isNotEmpty(), onReset = { query = "" })
@@ -213,8 +218,10 @@ fun LocalHistorySection(
         }
         if (confirming) {
             WindowOverlayPortal("clear-local-history") {
-                ClearLocalHistoryDialog(
-                    count = history.size,
+                ConfirmationDialog(
+                    title = "清空本机历史？",
+                    message = "将删除本机全部 ${history.size} 条观看记录，清空后无法恢复。",
+                    confirmLabel = "确认清空",
                     onDismiss = { confirming = false },
                     onConfirm = {
                         pendingUndoStack = emptyList()
@@ -255,7 +262,7 @@ private fun LocalHistoryCard(entry: LocalHistoryEntry, compact: Boolean, onOpen:
         else -> "${formatPlaybackTime(position)} / ${formatBiliDuration(entry.durationSec)}"
     }
     Row(
-        Modifier.fillMaxWidth().biliReadingSurface(palette.cardSurface)
+        Modifier.fillMaxWidth().biliReadingSurface(palette.tileSurface)
             .biliClickable(radius = BiliTokens.CardRadius, onClick = onOpen)
             .padding(if (compact) BiliTokens.CardInset else 16.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -324,7 +331,13 @@ private fun LocalHistoryEmpty(filtered: Boolean, onReset: () -> Unit) {
 }
 
 @Composable
-private fun ClearLocalHistoryDialog(count: Int, onDismiss: () -> Unit, onConfirm: () -> Unit) {
+internal fun ConfirmationDialog(
+    title: String,
+    message: String,
+    confirmLabel: String,
+    onDismiss: () -> Unit,
+    onConfirm: () -> Unit,
+) {
     val palette = LocalBiliPalette.current
     val scroll = rememberScrollState()
     Box(
@@ -341,14 +354,14 @@ private fun ClearLocalHistoryDialog(count: Int, onDismiss: () -> Unit, onConfirm
                 .padding(BiliTokens.GapSection),
             verticalArrangement = Arrangement.spacedBy(BiliTokens.GapMin),
         ) {
-            Text("清空本机历史？", style = BiliType.title(), color = palette.primaryInk)
-            Text("将删除本机全部 ${count} 条观看记录，清空后无法恢复。", style = BiliType.body(), color = palette.secondaryInk)
+            Text(title, style = BiliType.title(), color = palette.primaryInk)
+            Text(message, style = BiliType.body(), color = palette.secondaryInk)
             Row(
                 Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(BiliTokens.DestructiveGap, Alignment.End),
             ) {
                 BiliTextButton("取消", onDismiss, primary = false)
-                BiliTextButton("确认清空", onConfirm, accent = palette.danger)
+                BiliTextButton(confirmLabel, onConfirm, accent = palette.danger)
             }
         }
     }

@@ -27,6 +27,79 @@ class DanmakuPerformanceTest {
         clock.setPlayback(playing = true, playbackSpeed = 1f, nowNanos = startNanos)
     }
 
+    @Test fun liveAndPausedResizeRemeasuresActiveLinesWithoutRestartingOrStackingThem() {
+        for (protect in listOf(false, true)) {
+            val engine = newEngine()
+            val settings = DanmakuSettings(protectPicture = protect, fontScale = .8f)
+            val items = listOf(DanmakuMode.SCROLL, DanmakuMode.SCROLL, DanmakuMode.TOP, DanmakuMode.BOTTOM)
+                .mapIndexed { i, mode -> DanmakuItem(i + 1L, 0, mode, 25, 0xffffff, "在屏弹幕$i") }
+            engine.setSource(items)
+            engine.step(1_000_000_000, settings, 2f, 1f)
+            engine.step(4_000_000_000, settings.copy(fontScale = 1f), 2f, 1f)
+            assertEquals(3_000L, engine.currentDisplayMs)
+            assertTrue(engine.activeSnapshots().all { it.textSizePx == 44f })
+            engine.clock.setPlayback(false, 1f, 4_000_000_000)
+            for (scale in listOf(1.25f, .8f, 1f)) {
+                engine.step(6_000_000_000, settings.copy(fontScale = scale), 2f, 1f)
+                val rows = engine.activeSnapshots()
+                assertEquals(items, engine.activeItems)
+                assertEquals(3_000L, engine.currentDisplayMs)
+                assertTrue(rows.all { it.startMs == 0L && it.textSizePx == 44f * scale })
+                assertEquals(2, engine.occupiedScrollTrackCount())
+                assertEquals(items.size, engine.emittedIdCount)
+            }
+            engine.clock.setPlayback(true, 1f, 6_000_000_000)
+            engine.step(7_100_000_000, settings, 2f, 1f)
+            assertEquals(items.take(2), engine.activeItems)
+            engine.step(11_100_000_000, settings, 2f, 1f)
+            assertTrue(engine.activeItems.isEmpty())
+        }
+    }
+
+    @Test fun protectedRowsShareSpaceRespectBothSafeBandsAndReflowOnResize() {
+        val engine = newEngine()
+        val settings = DanmakuSettings(displayAreaFraction = 1f, protectPicture = true, maxOnScreen = 12)
+        val items = List(300) { i ->
+            DanmakuItem(i + 1L, 0, DanmakuMode.entries[i % 3], 64, 0xffffff, "弹幕$i", isSelf = i > 150)
+        }
+        engine.setSource(items)
+        fun frame(w: Int, h: Int) {
+            engine.viewport = IntSize(w, h)
+            engine.step(1_000_000_000, settings, 1f, 1f)
+            val rows = engine.activeSnapshots()
+            assertTrue(rows.size <= 12)
+            assertEquals(rows.size, rows.distinctBy { it.track }.size)
+            for (row in rows) {
+                val top = row.baselineY - 1.1f * row.textSizePx
+                val bottom = row.baselineY + .4f * row.textSizePx
+                assertTrue(top >= 0 && (bottom <= .42f * h || top >= .60f * h && bottom <= .78f * h))
+            }
+        }
+        engine.step(1_000_000_000, settings.copy(protectPicture = false), 1f, 1f)
+        frame(1920, 1080)
+        val rows = engine.activeSnapshots()
+        assertEquals(setOf(.9f, .68f, .52f), rows.map { it.alphaFactor }.toSet())
+        assertTrue(rows.count { it.item.mode == DanmakuMode.BOTTOM } <= 2)
+        assertTrue(rows.count { it.item.mode == DanmakuMode.TOP } <= 3)
+        frame(960, 540)
+        frame(100, 50)
+        assertTrue(engine.activeItems.isEmpty())
+    }
+
+    @Test fun protectedScrollRejectsCatchUpAndReleasesLanesAfterSeek() {
+        val engine = newEngine(viewport = IntSize(640, 200))
+        val settings = DanmakuSettings(protectPicture = true, displayAreaFraction = 1f)
+        val first = DanmakuItem(1, 0, DanmakuMode.SCROLL, 25, 0xffffff, "短")
+        engine.setSource(listOf(first, first.copy(id = 2, timeMs = 800, text = "很长".repeat(200)),
+            first.copy(id = 3, timeMs = 20_000)))
+        engine.step(1_000_000_000, settings, 1f, 1f)
+        engine.step(1_800_000_000, settings, 1f, 1f)
+        assertEquals(listOf(1L), engine.activeItems.map { it.id })
+        engine.onPositionReported(20_000, 2_000_000_000)
+        engine.step(2_000_000_000, settings, 1f, 1f)
+        assertEquals(listOf(3L), engine.activeItems.map { it.id })
+    }
+
     @Test
     fun highDensityScrollTopBottomAvoidCollisionsAndExpandTrackArrays() {
         // Tall viewport + small fontScale forces trackCount > 16 to verify automatic track array expansion.

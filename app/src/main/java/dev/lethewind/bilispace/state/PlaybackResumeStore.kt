@@ -18,6 +18,7 @@ internal data class PlaybackResumeEntry(
     val positionMs: Long = -1L,
     val durationMs: Long = 0L,
     val updatedAtMs: Long = -1L,
+    val account: Long = 0L,
 )
 
 internal class PlaybackResumeStore(
@@ -34,9 +35,14 @@ internal class PlaybackResumeStore(
 
     private val json = Json { ignoreUnknownKeys = true }
     private var entries = load(read)
+    private var account = 0L
+
+    @Synchronized fun selectAccount(mid: Long?) {
+        account = mid ?: 0L
+    }
 
     @Synchronized fun get(bvid: String, cid: Long): PlaybackResumeEntry? =
-        entries.firstOrNull { it.bvid == bvid && it.cid == cid }
+        entries.firstOrNull { it.account == account && it.bvid == bvid && it.cid == cid }
 
     @Synchronized fun save(bvid: String, cid: Long, positionMs: Long, durationMs: Long) {
         if (bvid.isBlank() || cid < 0L || positionMs < 0L || durationMs < 0L) return
@@ -44,10 +50,15 @@ internal class PlaybackResumeStore(
             remove(bvid, cid)
             return
         }
-        val entry = PlaybackResumeEntry(bvid, cid, positionMs, durationMs, nowMs())
+        val entry = PlaybackResumeEntry(bvid, cid, positionMs, durationMs, nowMs(), account)
         // Stable sorting keeps the latest save first even when timestamps tie.
-        val others = entries.filterNot { it.bvid == bvid && it.cid == cid }
+        val others = entries.filterNot { it.account == account && it.bvid == bvid && it.cid == cid }
         persist((listOf(entry) + others).sortedByDescending { it.updatedAtMs }.take(MAX_ENTRIES))
+    }
+
+    @Synchronized fun forgetVideo(bvid: String) {
+        val remaining = entries.filterNot { it.account == account && it.bvid == bvid }
+        if (remaining.size != entries.size) persist(remaining)
     }
 
     @Synchronized fun remove(bvid: String, cid: Long) {
@@ -69,7 +80,7 @@ internal class PlaybackResumeStore(
             it.bvid.isNotBlank() && it.cid >= 0L && it.updatedAtMs >= 0L && it.durationMs >= 0L &&
                 it.positionMs in 0L..(it.durationMs - END_MARGIN_MS)
         }.sortedByDescending { it.updatedAtMs }
-            .distinctBy { it.bvid to it.cid }
+            .distinctBy { Triple(it.account, it.bvid, it.cid) }
             .take(MAX_ENTRIES)
     }
 }

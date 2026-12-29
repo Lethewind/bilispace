@@ -49,7 +49,9 @@ class BrowseNavigationTest {
         val data = when (endpoint) {
             "nav" -> """{"isLogin":$signedIn,"mid":42,"wbi_img":{"img_url":"${"1".repeat(32)}","sub_url":"${"2".repeat(32)}"}}"""
             "view" -> """{"title":"clip","bvid":"BVrcmd1","aid":18,"cid":23,"owner":{"mid":99}}"""
-            "list-all" -> """{"list":[{"id":7,"is_default":true}]}"""
+            "list-all" -> """{"list":[{"id":7,"is_default":true,"fav_state":0}]}"""
+            "relation" -> if (calls["triple"] != null) """{"like":true,"coin":1,"favorite":true}"""
+                else """{"like":false,"coin":0,"favorite":false,"attention":false}"""
             "rcmd" -> """{"item":$card}"""
             "all" -> """{"items":$card}"""
             "search" -> """{"list":{"vlist":$card}}"""
@@ -310,6 +312,7 @@ class BrowseNavigationTest {
     @Test fun independentActionsStartTogetherAndRepeatedLikesCoalesceUntilCompletion() {
         val c = signedInPlayer()
         try {
+            await { c.state.value.player.defaultFavorite != null }
             c.toggleLike()
             c.toggleLike()
             c.giveCoin()

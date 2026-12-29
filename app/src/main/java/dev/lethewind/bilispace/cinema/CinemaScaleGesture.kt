@@ -2,9 +2,17 @@ package dev.lethewind.bilispace.cinema
 
 import android.os.SystemClock
 import androidx.compose.runtime.*
+import dev.lethewind.bilispace.state.diagnostic
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 internal val cinemaScaleRange = 0.75f..1.45f
+
+internal const val CINEMA_PANEL_METERS_PER_DP = .00125f
+
+internal data class PanelPose(val x: Float = 0f, val y: Float = 0f, val yaw: Float = 0f)
+
+internal enum class PanelHandle { MOVE, ROTATE }
 
 /** Only the in-flight size lives here. Dropping it reveals the last committed size. */
 internal class CinemaScaleGesture(private val now: () -> Long = SystemClock::elapsedRealtime) {
@@ -14,26 +22,39 @@ internal class CinemaScaleGesture(private val now: () -> Long = SystemClock::ela
         private set
     var savedPercent by mutableStateOf<Int?>(null)
         private set
+    var panel by mutableStateOf(PanelPose())
+        private set
+    private var originalPanel = PanelPose()
+    private var handle: PanelHandle? = null
+    private var rotationSamples = 0
     private var start = 1f
+    private var accumulated = 1f
+    private var scaling = false
     private var ignoreTapsUntil = 0L
 
     fun setAdjustmentMode(enabled: Boolean) {
         cancel()
+        finishPanel(commit = false)
         adjusting = enabled
     }
 
     fun begin(scale: Float) {
-        if (!adjusting || preview != null || !scale.isFinite()) return
+        if (!adjusting || preview != null || handle != null || !scale.isFinite()) return
         savedPercent = null
         start = scale.coerceIn(cinemaScaleRange)
+        accumulated = start
+        scaling = false
         preview = start
     }
 
     fun adjust(factor: Float) {
-        val current = preview ?: return
-        if (factor.isFinite() && factor > 0f) {
-            preview = (current * factor).coerceIn(cinemaScaleRange)
-        }
+        if (preview == null || !factor.isFinite() || factor <= 0f) return
+        // Check motion before clamping: an older 75% preference must survive a stationary pinch.
+        accumulated *= factor
+        if (!scaling && abs(accumulated / start - 1f) < .05f - 1e-6f) return
+        scaling = true
+        accumulated = accumulated.coerceIn(.8f, 1.4f)
+        preview = accumulated
     }
 
     fun cancel() {
@@ -43,8 +64,10 @@ internal class CinemaScaleGesture(private val now: () -> Long = SystemClock::ela
     }
 
     fun finish(save: (Float) -> Unit) {
-        val scale = preview ?: return
+        val value = preview ?: return
         cancel()
+        if (!scaling || value == start) return
+        val scale = (value * 5f).roundToInt().coerceIn(4, 7) / 5f
         if (scale == start) return
         save(scale)
         savedPercent = (scale * 100).roundToInt()
@@ -52,5 +75,62 @@ internal class CinemaScaleGesture(private val now: () -> Long = SystemClock::ela
 
     fun clearHint() { savedPercent = null }
 
-    fun canTap() = preview == null && now() >= ignoreTapsUntil
+    fun beginPanel(target: PanelHandle) {
+        if (!adjusting || preview != null || handle != null) return
+        originalPanel = panel
+        rotationSamples = 0
+        handle = target
+    }
+
+    fun movePanel(dxDp: Float, dyDp: Float) {
+        if (handle != PanelHandle.MOVE || !dxDp.isFinite() || !dyDp.isFinite()) return
+        panel = panel.copy(
+            x = (panel.x + dxDp * CINEMA_PANEL_METERS_PER_DP).coerceIn(-.4f, .4f),
+            y = (panel.y - dyDp * CINEMA_PANEL_METERS_PER_DP).coerceIn(-.25f, .25f),
+        )
+    }
+
+    fun rotatePanel(degrees: Float, axisY: Float = 1f) {
+        if (handle != PanelHandle.ROTATE) return
+        // Quaternion decomposition carries direction in the axis. Project each delta onto Y.
+        val signedDegrees = degrees * axisY
+        if (!signedDegrees.isFinite() || signedDegrees == 0f) return
+        val previousYaw = panel.yaw
+        val nextYaw = (previousYaw + signedDegrees).coerceIn(-25f, 25f)
+        panel = panel.copy(yaw = nextYaw)
+        rotationSamples++
+        if (rotationSamples <= 2) {
+            diagnostic(
+                "cinema rotate degree=$degrees axisY=$axisY signed=$signedDegrees " +
+                    "previousYaw=$previousYaw nextYaw=$nextYaw",
+            )
+        }
+    }
+
+    fun finishPanel(commit: Boolean, target: PanelHandle? = handle) {
+        if (handle == null || target != handle) return
+        val previousYaw = panel.yaw
+        if (!commit) panel = originalPanel
+        else if (abs(panel.yaw) <= 3f) panel = panel.copy(yaw = 0f)
+        if (handle == PanelHandle.ROTATE) {
+            val action = if (commit) "commit" else "cancel"
+            diagnostic("cinema rotate $action samples=$rotationSamples previousYaw=$previousYaw nextYaw=${panel.yaw}")
+        }
+        handle = null
+        ignoreTapsUntil = now() + 300
+    }
+
+    fun nudge(degrees: Float) {
+        if (adjusting && canTap() && degrees.isFinite()) {
+            panel = panel.copy(yaw = (panel.yaw + degrees).coerceIn(-25f, 25f))
+        }
+    }
+
+    fun centerPanel() {
+        cancel()
+        finishPanel(commit = false)
+        panel = PanelPose()
+    }
+
+    fun canTap() = preview == null && handle == null && now() >= ignoreTapsUntil
 }

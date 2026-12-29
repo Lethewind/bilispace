@@ -17,11 +17,11 @@ private fun MainBrowseUiState.loading(tab: MainNavTab, value: Boolean) = when (t
     MainNavTab.LIBRARY -> copy(libraryLoading = value)
 }
 
-internal fun MainBrowseUiState.withWatchLater(cards: List<VideoCard>): MainBrowseUiState {
+internal fun MainBrowseUiState.withWatchLater(cards: List<VideoCard>, synced: Boolean = true): MainBrowseUiState {
     val items = cards.distinctBy { it.bvid }
     val bvid = player.detail?.bvid
-    return copy(watchLaterItems = items, watchLaterCount = items.size,
-        player = player.copy(isInWatchLater = items.any { it.bvid == bvid }))
+    return copy(watchLaterItems = items, watchLaterCount = items.size, watchLaterSynced = synced,
+        player = player.copy(watchLaterSynced = synced, isInWatchLater = items.any { it.bvid == bvid }))
 }
 
 /** Each tab can finish in the background. A new refresh supersedes its own in-flight page. */
@@ -30,8 +30,9 @@ internal class BrowsePager(
     private val api: BiliApiClient,
     private val state: MutableStateFlow<MainBrowseUiState>,
     notify: (String) -> Unit = {},
+    forgetProgress: (String) -> Unit = {},
 ) {
-    val libraryActions = LibraryActions(scope, api, state, notify)
+    val libraryActions = LibraryActions(scope, api, state, notify, forgetProgress)
     private val jobs = mutableMapOf<MainNavTab, Job>()
     private data class Feed(
         val tab: MainNavTab,
@@ -40,6 +41,7 @@ internal class BrowsePager(
         val category: VideoCategory? = null,
         val searchOrder: SearchOrder? = null,
         val searchDuration: SearchDuration? = null,
+        val historySearch: Boolean = false,
     )
     private val folderItems = mutableMapOf<Long, List<VideoCard>>()
     private var allDynamics = emptyList<VideoCard>()
@@ -62,10 +64,13 @@ internal class BrowsePager(
         watchLaterJob = scope.launch {
             try {
                 libraryActions.loadWatchLater()
+                pages[Feed(MainNavTab.LIBRARY, LibrarySubTab.WATCH_LATER)] = 1
+                exhausted.add(Feed(MainNavTab.LIBRARY, LibrarySubTab.WATCH_LATER))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 diagnostic("watch later", e)
+                state.update { it.withWatchLater(it.watchLaterItems, synced = false) }
             }
         }
     }
@@ -82,7 +87,7 @@ internal class BrowsePager(
         spaceExhausted = false
         state.update {
             it.copy(upSpaceMid = null, upSpaceName = "", upSpaceQuery = "",
-                upSpaceProfile = null, upSpaceOrder = UpSpaceOrder.PUBDATE,
+                upSpaceProfile = null, upProfileFailed = false, upSpaceOrder = UpSpaceOrder.PUBDATE,
                 upSpaceItems = emptyList(), upSpaceLoading = false,
                 errorBanner = if (it.upSpaceMid == null) it.errorBanner else null)
         }
@@ -98,13 +103,18 @@ internal class BrowsePager(
 
     private fun loadUpProfile(mid: Long, forceRefresh: Boolean) {
         profileJob?.cancel()
+        state.update { it.copy(upProfileFailed = false) }
         profileJob = scope.launch {
             val changedFollowing = libraryActions.trackFollowWrites(mid)
-            val profile = api.fetchUpProfile(mid, forceRefresh = forceRefresh) ?: return@launch
+            val profile = api.fetchUpProfile(mid, forceRefresh = forceRefresh)
             state.update {
-                if (it.upSpaceMid == mid) it.copy(upSpaceProfile = profile.withFollowing(changedFollowing())) else it
+                if (it.upSpaceMid == mid) it.copy(upSpaceProfile = profile?.withFollowing(changedFollowing()), upProfileFailed = profile == null) else it
             }
         }
+    }
+
+    fun retryUpProfile() {
+        state.value.upSpaceMid?.let { loadUpProfile(it, forceRefresh = true) }
     }
 
     fun refresh() {
@@ -185,7 +195,9 @@ internal class BrowsePager(
         if (mid == null) allDynamics else allDynamics.filter { it.authorMid == mid }
 
     fun invalidateFavoriteFolders(folders: List<FavoriteFolderOption>, changed: Set<Long>) {
-        for (id in changed) {
+        val invalidateAll = folders.isEmpty()
+        val invalidated = if (invalidateAll) folderItems.keys.toSet() else changed
+        for (id in invalidated) {
             folderItems.remove(id)
             val feed = Feed(MainNavTab.LIBRARY, LibrarySubTab.FAVORITES, id)
             pages.remove(feed)
@@ -193,7 +205,7 @@ internal class BrowsePager(
         }
         val current = state.value
         val favorites = current.librarySubTab == LibrarySubTab.FAVORITES
-        val affected = current.selectedFavFolderId == null || current.selectedFavFolderId in changed
+        val affected = invalidateAll || current.selectedFavFolderId == null || current.selectedFavFolderId in changed
         if (favorites && affected) leaveLibrarySection()
         val updated = folders.map { FavoriteFolder(it.id, it.title, it.mediaCount) }
         state.update { it.copy(favFolders = updated, favItems = if (affected) emptyList() else it.favItems) }
@@ -210,7 +222,21 @@ internal class BrowsePager(
 
     fun leaveLibrarySection() {
         jobs.remove(MainNavTab.LIBRARY)?.cancel()
-        state.update { it.copy(libraryLoading = false) }
+        state.update { it.copy(libraryLoading = false, libraryAppendFailed = false, libraryHasMore = false, historyKeyword = "", historyMatches = emptyList()) }
+    }
+
+    fun searchHistory(keyword: String) {
+        val query = keyword.trim()
+        val current = state.value
+        if (current.activeTab != MainNavTab.LIBRARY || current.librarySubTab != LibrarySubTab.HISTORY ||
+            current.user == null || current.historyKeyword == query) return
+        leaveLibrarySection()
+        if (query.isEmpty()) {
+            state.update { it.copy(errorBanner = null) }
+            return loadIfEmpty()
+        }
+        state.update { it.copy(historyKeyword = query) }
+        load()
     }
 
     private fun skipGuestTab(current: MainBrowseUiState): Boolean {
@@ -226,8 +252,19 @@ internal class BrowsePager(
         val current = state.value
         if (current.upSpaceMid != null || skipGuestTab(current) || jobs[current.activeTab]?.isActive == true) return
         if (current.activeTab == MainNavTab.LIBRARY && current.librarySubTab == LibrarySubTab.FAVORITES &&
-            current.selectedFavoriteFolderId in folderItems) return
-        if (current.items().isEmpty()) load(refreshFolders = false)
+            current.selectedFavoriteFolderId in folderItems) {
+            val feed = Feed(MainNavTab.LIBRARY, LibrarySubTab.FAVORITES, current.selectedFavFolderId)
+            state.update { it.copy(libraryHasMore = feed !in exhausted) }
+            return
+        }
+        if (current.activeTab == MainNavTab.LIBRARY && current.librarySubTab == LibrarySubTab.BANGUMI) {
+            val feed = Feed(MainNavTab.LIBRARY, LibrarySubTab.BANGUMI)
+            state.update { it.copy(libraryHasMore = feed in pages && feed !in exhausted) }
+        }
+        val needsSync = current.activeTab == MainNavTab.LIBRARY &&
+            current.librarySubTab in setOf(LibrarySubTab.HISTORY, LibrarySubTab.BANGUMI, LibrarySubTab.WATCH_LATER) &&
+            pages.keys.none { it.library == current.librarySubTab && !it.historySearch }
+        if (current.items().isEmpty() || needsSync) load(refreshFolders = false)
     }
 
     private fun MainBrowseUiState.items() = when (activeTab) {
@@ -236,7 +273,8 @@ internal class BrowsePager(
         MainNavTab.DYNAMIC -> allDynamics
         MainNavTab.SEARCH -> searchResults
         MainNavTab.LIBRARY -> when (librarySubTab) {
-            LibrarySubTab.HISTORY -> historyItems
+            LibrarySubTab.HISTORY -> if (historyKeyword.isBlank()) historyItems else historyMatches
+            LibrarySubTab.BANGUMI -> followedSeasons
             LibrarySubTab.WATCH_LATER -> watchLaterItems
             LibrarySubTab.FAVORITES -> favItems
             LibrarySubTab.FOLLOWINGS -> followingUploaders
@@ -252,6 +290,7 @@ internal class BrowsePager(
         var feed = Feed(
             tab = tab,
             library = library,
+            historySearch = library == LibrarySubTab.HISTORY && current.historyKeyword.isNotBlank(),
             folderId = current.selectedFavoriteFolderId.takeIf { library == LibrarySubTab.FAVORITES },
             category = current.selectedCategory.takeIf { tab == MainNavTab.POPULAR },
             searchOrder = current.searchOrder.takeIf { tab == MainNavTab.SEARCH },
@@ -303,13 +342,33 @@ internal class BrowsePager(
                     }
                     MainNavTab.LIBRARY -> when (current.librarySubTab) {
                         LibrarySubTab.HISTORY -> {
-                            val result = libraryActions.loadHistory(if (append) historyMax else 0, if (append) viewAt else 0)
-                            if (result.max == 0L || append && result.max == historyMax && result.viewAt == viewAt) {
-                                lastPage = true
+                            if (feed.historySearch) {
+                                if (!append) delay(300)
+                                val result = libraryActions.searchHistory(current.historyKeyword, page)
+                                val merged = state.value.historyMatches.mergePage(result.items, append)
+                                lastPage = !result.hasMore || append && merged.size == current.historyMatches.size
+                                state.update { it.copy(historyMatches = merged) }
+                            } else {
+                                val result = libraryActions.loadHistory(if (append) historyMax else 0, if (append) viewAt else 0)
+                                val merged = state.value.historyItems.mergePage(result.items, append)
+                                lastPage = result.max == 0L || result.items.isEmpty() ||
+                                    append && (result.max == historyMax && result.viewAt == viewAt ||
+                                        merged.size == state.value.historyItems.size)
+                                historyMax = result.max
+                                viewAt = result.viewAt
+                                state.update { it.copy(historyItems = merged) }
                             }
-                            historyMax = result.max
-                            viewAt = result.viewAt
-                            state.update { it.copy(historyItems = it.historyItems.mergePage(result.items, append)) }
+                        }
+                        LibrarySubTab.BANGUMI -> {
+                            val mid = current.user?.mid ?: error("请先登录")
+                            val rows = api.fetchFollowedSeasons(mid, page)
+                            val existing = state.value.followedSeasons
+                            val previous = if (append) existing else emptyList()
+                            val local = existing.associateBy { it.id }
+                            val refreshed = rows.map { it.withLocalProgress(local[it.id]) }
+                            val merged = (previous + refreshed).distinctBy { it.id }
+                            lastPage = rows.isEmpty() || append && previous.size == merged.size
+                            state.update { it.copy(followedSeasons = merged) }
                         }
                         LibrarySubTab.WATCH_LATER -> {
                             watchLaterJob?.cancel()
@@ -326,11 +385,13 @@ internal class BrowsePager(
                             feed = feed.copy(folderId = folder)
                             val items = folder?.let { api.fetchFavoriteFolderItems(it, page) }.orEmpty()
                             val merged = folderItems[folder].orEmpty().mergePage(items, append)
-                            lastPage = items.isEmpty()
+                            lastPage = items.isEmpty() || append && merged.size == folderItems[folder]?.size
                             if (refreshFolders) folderItems.keys.retainAll(folders.map { it.id }.toSet())
                             if (folder != null) folderItems[folder] = merged
                             state.update {
-                                it.copy(favFolders = folders, selectedFavFolderId = folder, favItems = merged)
+                                // A write to another folder can update counts while this page loads.
+                                val latest = if (it.favFolders === current.favFolders) folders else it.favFolders
+                                it.copy(favFolders = latest, selectedFavFolderId = folder, favItems = merged)
                             }
                         }
                         LibrarySubTab.FOLLOWINGS -> {
@@ -341,11 +402,13 @@ internal class BrowsePager(
                 }
                 if (lastPage) exhausted.add(feed) else exhausted.remove(feed)
                 pages[feed] = page
+                if (library != null) state.update { it.copy(libraryHasMore = !lastPage, libraryAppendFailed = false) }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 state.update {
-                    if (it.activeTab == tab && it.upSpaceMid == null) it.copy(errorBanner = e.uiMessage()) else it
+                    if (it.activeTab == tab && it.upSpaceMid == null) it.copy(errorBanner = e.uiMessage(),
+                        libraryAppendFailed = if (library != null) append else it.libraryAppendFailed) else it
                 }
             } finally {
                 if (isActive) state.update { it.loading(tab, false) }

@@ -53,7 +53,6 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.AppSettings
 import dev.lethewind.bilispace.model.BiliSpaceActions
@@ -63,6 +62,8 @@ import kotlinx.coroutines.delay
 
 @Composable
 internal fun CinemaCanvas(
+    gesturesBlocked: Boolean,
+    detailsFocused: Boolean,
     state: PlayerUiState,
     actions: BiliSpaceActions,
     v2: UiV2PlayerExtra,
@@ -105,7 +106,7 @@ internal fun CinemaCanvas(
     val feedbackInMenu = panel == CinemaPanel.More && menuWidth >= 340.dp
     var brightness by remember { mutableFloatStateOf(1f) }
     // Outlives the composer, which closes on send. A rejected message is still there when it reopens.
-    val danmakuDraft = remember(state.detail?.bvid, state.currentPartIndex) { DanmakuDraft() }
+    val danmakuDraft = remember(state.accountMid, state.detail?.bvid, state.currentPartIndex) { DanmakuDraft() }
     DraftDelivery(danmakuDraft.message, state.danmakuSent, danmakuDraft::resetStyle)
     Box(
         modifier = modifier
@@ -127,9 +128,9 @@ internal fun CinemaCanvas(
             )
         }
 
-        if (panel != null) {
-            Box(Modifier.fillMaxSize().pointerInput(panel) { detectTapGestures { latestTap() } })
-        } else if (!state.audioOnlyMode && state.isOpen && !state.theaterStageActive && state.error == null &&
+        if (panel != null || detailsFocused && !gesturesBlocked) {
+            Box(Modifier.fillMaxSize().pointerInput(panel, detailsFocused) { detectTapGestures { latestTap() } })
+        } else if (!gesturesBlocked && !state.audioOnlyMode && state.isOpen && !state.theaterStageActive && state.error == null &&
             !state.loading && LocalWindowInfo.current.isWindowFocused
         ) {
             key(state.gestureSession, state.detail?.bvid, state.currentPartIndex, v2.hostMode) {
@@ -217,7 +218,7 @@ internal fun CinemaCanvas(
             StageErrorCard(
                 message = state.error,
                 onRetry = onRetry,
-                onChangeQuality = { onSelectPanel(CinemaPanel.Quality) },
+                onChangeQuality = if (state.hasPart) ({ onSelectPanel(CinemaPanel.Quality) }) else null,
                 onClose = actions::closePlayer,
                 closeLabel = if (v2.hostMode == UiPlayerHostMode.EMBEDDED) "返回列表" else "关闭",
                 modifier = Modifier.align(Alignment.Center)
@@ -495,7 +496,7 @@ private fun CenterPopover(
             onInteraction()
         }
     } else if (panel == CinemaPanel.Composer) {
-        DanmakuComposer(state.danmakuSending, danmakuDraft, state.danmakuSent) { message, mode, color ->
+        DanmakuComposer(state.danmakuSending || !state.hasPart, danmakuDraft, state.danmakuSent) { message, mode, color ->
             actions.sendDanmaku(message, mode, color)
             onDismissPanel()
             onInteraction()
@@ -522,6 +523,7 @@ private fun PausedGlyph(modifier: Modifier, onPlay: () -> Unit) {
 @Composable
 private fun StereoPanel(current: UiVideo3dMode, onSelect: (UiVideo3dMode) -> Unit) {
     PanelTitle("3D 模式")
+    Text("立体效果进入空间影院后生效", style = BiliType.meta(), color = LocalBiliPalette.current.secondaryInk)
     Row(horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy)) {
         UiVideo3dMode.entries.forEach { mode ->
             SpatialTooltipBox(mode.label) {

@@ -35,12 +35,14 @@ internal class PlayerGestureRouter(
     var level: Float? = null
         private set
     private var finished = false
-    private var releaseCancelsSeek = false
+    var releaseCancelsSeek = false
+        private set
 
     // dx/dy are always measured from the first contact, even when crossing a region boundary.
     fun move(dx: Float, dy: Float) {
         if (finished || axis == DragAxis.REJECTED) return
-        if (!dx.isFinite() || !dy.isFinite() || width <= 0 || height <= 0) {
+        if (!dx.isFinite() || !dy.isFinite() || width <= 0 || height <= 0 ||
+            !startX.isFinite() || startX !in 0f..width.toFloat() || !slop.isFinite() || slop <= 0f) {
             finish(cancelled = true)
             axis = DragAxis.REJECTED
             return
@@ -68,7 +70,7 @@ internal class PlayerGestureRouter(
                     .coerceIn(0.0, duration.toDouble()).toLong()
             }
             DragAxis.VOLUME, DragAxis.BRIGHTNESS ->
-                level = initialLevel()?.let { (it - dy / (.7f * height)).coerceIn(0f, 1f) }
+                level = initialLevel()?.takeIf { it.isFinite() }?.let { (it - dy / (.7f * height)).coerceIn(0f, 1f) }
             else -> Unit
         }
     }
@@ -88,28 +90,30 @@ internal class PlayerGestureRouter(
 
 internal fun dimAlpha(brightness: Float) = .45f * (1f - brightness.coerceIn(0f, 1f))
 
-internal data class VolumeRange(val min: Int, val max: Int) {
-    fun fraction(index: Int) = (index.coerceIn(min, max) - min).toFloat() / (max - min)
-    fun index(fraction: Float) = min + ((max - min) * fraction.coerceIn(0f, 1f)).roundToInt()
+// A held boost owns the pointer until release. Each eighth of the canvas adds one quarter step.
+internal fun holdSpeed(base: Float, dy: Float, height: Int, slop: Float): Float {
+    if (height <= 0 || !dy.isFinite() || abs(dy) <= slop) return base
+    val steps = (-dy / height * 8f).coerceIn(-12f, 12f).roundToInt()
+    return (base + steps * .25f).coerceIn(.5f, 3f)
 }
 
 internal enum class LikeAction { LIKE, TRIPLE }
 
-internal class LikeHold(private val downMs: Long) {
+internal class LikeHold(private val downMs: Long, timeoutMs: Long = 700L) {
+    val thresholdMs = timeoutMs.coerceAtLeast(1)
     private var done = false
-    fun progress(nowMs: Long) = ((nowMs - downMs) / HOLD_MS.toFloat()).coerceIn(0f, 1f)
+    fun progress(nowMs: Long) = ((nowMs - downMs) / thresholdMs.toFloat()).coerceIn(0f, 1f)
 
     fun advance(nowMs: Long, released: Boolean = false, cancelled: Boolean = false): LikeAction? {
         if (done) return null
         val elapsed = nowMs - downMs
-        done = cancelled || released || elapsed >= HOLD_MS
+        done = cancelled || released || elapsed >= thresholdMs
         return when {
             cancelled -> null
-            elapsed >= HOLD_MS -> LikeAction.TRIPLE
+            elapsed >= thresholdMs -> LikeAction.TRIPLE
             released && elapsed < 350L -> LikeAction.LIKE
             else -> null // An abandoned hold must not toggle like.
         }
     }
 
-    companion object { const val HOLD_MS = 700L }
 }

@@ -128,6 +128,18 @@ class StoryboardWallUiTest : VisualWindowTest() {
         assertEquals(1, lit().size)
     }
 
+    @Test fun pendingQueryCannotJumpToThePreviousHit() = player {
+        key(KeyEvent.KEYCODE_G)
+        type("价格")
+        assertEquals(1, lit().size)
+        assertTrue(field().config[SemanticsActions.SetText].action!!(AnnotatedString("另一个主题")))
+        settle(32)
+        assertTrue(lit().isEmpty())
+        click(cards().first())
+        assertTrue(jumps.isEmpty())
+        assertTrue(wallOpen)
+    }
+
     @Test fun anOrdinaryFrameJumpsToItsOwnTimeAndMayKeepTheWall() = player {
         key(KeyEvent.KEYCODE_G)
         click(all { it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == "跳转后保留" } == true }.first())

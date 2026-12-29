@@ -89,8 +89,8 @@ class V21CinemaMenuTest : VisualWindowTest() {
 
     private fun tools(controls: String) = listOf("连播", "适应", "A-B", "镜像") +
         (if (spatial) listOf("3D · 2D") else emptyList()) +
-        listOf("影院调暗", "躺平听播", "跳过片头", "跳过片尾", "跳过恰饭", "定时", "统计", "扫码接力", "手势指南") +
-        (if (controls == "wide") emptyList() else listOf("全屏影院")) + (if (spatial) listOf("独立窗口") else emptyList())
+        listOf(if (spatial) "影院调暗" else "环境调暗", "躺平听播", "跳过片头", "跳过片尾", "跳过恰饭", "定时", "统计", "扫码接力", "手势指南") +
+        (if (spatial && controls != "wide") listOf("全屏影院") else emptyList()) + (if (spatial) listOf("独立窗口") else emptyList())
 
     private fun menuTargets(controls: String, split: Boolean = false, scrolls: Boolean = false) {
         val frame = landscape(0, 1280, 800).asImageBitmap()
@@ -164,7 +164,7 @@ class V21CinemaMenuTest : VisualWindowTest() {
             val body = scroller(text("弹幕设置"))
             capture("v21_danmaku_${view.width}x${view.height}_$split", view.height, view.width)
             for (label in listOf("30%", "55%", "85%", "100%", "小", "大", "特大", "1/4", "半屏", "3/4", "满屏", "慢", "快",
-                "极快", "24", "48", "96", "不限", "顶部", "底部", "彩色", "管理屏蔽词（0）")) {
+                "极快", "24", "48", "96", "200", "顶部", "底部", "彩色", "管理屏蔽词（0）")) {
                 body.reveal(label)
                 assertOneLine(label)
                 assertTarget(clickable(text(label)), label, 48f)
@@ -190,6 +190,7 @@ class V21CinemaMenuTest : VisualWindowTest() {
             }
             override fun toggleLike() { events += "like" }
             override fun tripleAction() { events += "triple" }
+            override fun toggleSponsorBlock() { events += "sponsor" }
             override fun giveCoin() { events += "coin" }
             override fun toggleWatchLater() { events += "later" }
             override fun jumpChapter(delta: Int) { events += "chapter $delta" }
@@ -212,7 +213,7 @@ class V21CinemaMenuTest : VisualWindowTest() {
         }
         val callbacks = UiV2Callbacks(
             onToggleSubtitle = { events += "subtitle" }, onToggleFavorite = { events += "favorite" },
-            onSkipSponsorSegment = { events += "sponsor" }, onEnterCinemaStage = { events += "stage" },
+            onSkipSponsorSegment = { events += "skip" }, onEnterCinemaStage = { events += "stage" },
         )
         data.player = data.player.copy(isPlaying = false, chapters = chapters)
         window({
@@ -231,14 +232,16 @@ class V21CinemaMenuTest : VisualWindowTest() {
                 "下一章" to "chapter 1", "后退 10 秒" to "seek -10000", "前进 10 秒" to "seek 10000", "静音" to "mute")) {
                 open("常用")
                 tap(label)
+                if (event == "triple") tap("确认三连")
                 assertEquals(label, listOf(event), events)
                 events.clear()
             }
             for ((label, event) in listOf("连播" to "loop", "适应" to "aspect", "A-B" to "ab", "镜像" to "mirror",
-                "影院调暗" to "dim", "躺平听播" to "audio", "跳过片头" to "settings", "跳过片尾" to "settings", "跳过恰饭" to "sponsor",
-                "统计" to "stats", "全屏影院" to "stage") + (if (spatial) listOf("独立窗口" to "settings") else emptyList())) {
+                (if (spatial) "影院调暗" else "环境调暗") to "dim", "躺平听播" to "audio", "跳过片头" to "settings", "跳过片尾" to "settings", "跳过恰饭" to "sponsor",
+                "统计" to "stats") + (if (spatial) listOf("全屏影院" to "stage", "独立窗口" to "settings") else emptyList())) {
                 open("画面与工具")
                 tap(label)
+                if (event == "triple") tap("确认三连")
                 assertEquals(label, listOf(event), events)
                 events.clear()
             }

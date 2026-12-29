@@ -1,6 +1,5 @@
 package dev.lethewind.bilispace
 
-import com.pico.spatial.core.ecs.video.VideoDimensionMode
 import dev.lethewind.bilispace.cinema.*
 import dev.lethewind.bilispace.model.*
 import dev.lethewind.bilispace.state.BiliSettingsStore
@@ -14,12 +13,102 @@ import java.nio.ByteOrder
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class CinemaStageTest {
+    private fun CinemaStageHost.mount(mixed: Boolean = false): StageSession {
+        val session = checkNotNull(current)
+        return checkNotNull(claimSession(session.requestId, mixed, Any()))
+    }
+
+    private fun StageSession.onReady(live: () -> Boolean = { true }) = onSceneReady {
+        CinemaVideoSample(if (live()) CinemaVideoStatus.VideoReady else CinemaVideoStatus.Detached)
+    }
+
+    @Test fun panelAndScreenAreExclusiveAndInterruptedHandsRestoreTheirOwnSnapshot() {
+        var now = 0L
+        val g = CinemaScaleGesture { now }
+        g.beginPanel(PanelHandle.MOVE)
+        g.movePanel(100f, 100f)
+        assertEquals(PanelPose(), g.panel)
+        g.setAdjustmentMode(true)
+        g.beginPanel(PanelHandle.MOVE)
+        g.begin(1f)
+        assertNull(g.preview)
+        g.beginPanel(PanelHandle.ROTATE)
+        g.finishPanel(commit = false, target = PanelHandle.ROTATE)
+        g.movePanel(1_000f, -500f)
+        g.movePanel(Float.NaN, 2f)
+        g.rotatePanel(8f)
+        assertEquals(PanelPose(.4f, .25f), g.panel)
+        g.finishPanel(true)
+        g.finishPanel(false)
+        now = 299
+        assertFalse(g.canTap())
+        now++
+        assertTrue(g.canTap())
+        g.beginPanel(PanelHandle.ROTATE)
+        g.rotatePanel(-28f)
+        g.rotatePanel(Float.POSITIVE_INFINITY)
+        assertEquals(-25f, g.panel.yaw)
+        g.finishPanel(false)
+        assertEquals(0f, g.panel.yaw)
+        g.beginPanel(PanelHandle.ROTATE)
+        g.rotatePanel(3f)
+        g.finishPanel(true)
+        assertEquals(0f, g.panel.yaw)
+        now += 300
+        repeat(9) { g.nudge(5f) }
+        assertEquals(25f, g.panel.yaw)
+        g.beginPanel(PanelHandle.MOVE)
+        g.movePanel(-1000f, 1000f)
+        assertEquals(PanelPose(-.4f, -.25f, 25f), g.panel)
+        g.setAdjustmentMode(false)
+        assertEquals(PanelPose(.4f, .25f, 25f), g.panel)
+        g.centerPanel()
+        assertEquals(PanelPose(), g.panel)
+    }
+
+    @Test fun pinchDeadZoneAccumulatesAndSnapsOnlyOnce() {
+        val g = CinemaScaleGesture { 0L }
+        g.setAdjustmentMode(true)
+        g.begin(1f)
+        g.adjust(1.049f)
+        assertEquals(1f, g.preview)
+        g.finish { fail("jitter committed") }
+        for (legacy in listOf(.75f, 1.45f)) {
+            g.begin(legacy)
+            g.adjust(1.01f)
+            g.adjust(.99f)
+            assertEquals(legacy, g.preview)
+            g.finish { fail("stationary old preference changed") }
+        }
+        g.begin(1f)
+        g.adjust(1.05f)
+        assertEquals(1.05f, g.preview)
+        g.adjust(1.1f)
+        g.beginPanel(PanelHandle.MOVE)
+        g.movePanel(100f, 100f)
+        assertEquals(PanelPose(), g.panel)
+        val saved = mutableListOf<Float>()
+        repeat(2) { g.finish { saved += it } }
+        assertEquals(listOf(1.2f), saved)
+    }
+
     @Test fun oldPreferencesAndUnknownEnvironmentsRemainUsable() {
         var data = """{"gridColumns":5,"subtitlesEnabled":false}"""
         val store = BiliSettingsStore({ data }, { data = it })
         val old = store.load()
         assertEquals(AppSettings(gridColumns = 5, subtitlesEnabled = false), old)
         assertFalse(old.alwaysShowPlayerControls)
+        assertFalse(old.danmakuSettings.protectPicture)
+        store.save(old.copy(danmakuSettings = old.danmakuSettings.copy(protectPicture = true)))
+        assertTrue(store.load().newPlayer().danmakuSettings.protectPicture)
+        // Settings saved before 1.5.1 have no such key and keep the curve.
+        assertTrue(old.danmakuSettings.curved)
+        store.save(old.copy(danmakuSettings = old.danmakuSettings.copy(curved = false, fontScale = 1.25f, opacity = 0.55f)))
+        with(store.load().newPlayer().danmakuSettings) {
+            assertFalse(curved)
+            assertEquals(1.25f, fontScale, 0f)
+            assertEquals(0.55f, opacity, 0f)
+        }
         assertEquals(CinemaEnvironment.THEATER, old.cinemaEnvironment)
         assertEquals(1f, old.cinemaScreenScale)
         data = """{"cinemaEnvironment":"future","cinemaScreenScale":0.1,"gridColumns":3}"""
@@ -46,14 +135,14 @@ class CinemaStageTest {
         }
         assertEquals(1.188f, checkNotNull(gesture.preview), 0.00001f)
         gesture.adjust(Float.MAX_VALUE)
-        assertEquals(1.45f, gesture.preview)
+        assertEquals(1.4f, gesture.preview)
         gesture.adjust(0.9f)
-        assertEquals(1.305f, checkNotNull(gesture.preview), 0.00001f)
+        assertEquals(1.26f, checkNotNull(gesture.preview), 0.00001f)
         gesture.adjust(Float.MIN_VALUE)
-        assertEquals(0.75f, gesture.preview)
+        assertEquals(0.8f, gesture.preview)
     }
 
-    @Test fun releaseSavesContinuousSizeOnceAndSuppressesResidualTaps() {
+    @Test fun releaseSavesSnappedSizeOnceAndSuppressesResidualTaps() {
         var now = 100L
         var writes = 0
         var data = """{"cinemaScreenScale":1.2,"gridColumns":5}"""
@@ -71,9 +160,9 @@ class CinemaStageTest {
         gesture.cancel()
         assertEquals(1, writes)
         assertNull(gesture.preview)
-        assertEquals(1.428f, store.load().newPlayer().cinemaScreenScale, 0.00001f)
+        assertEquals(1.4f, store.load().newPlayer().cinemaScreenScale, 0.00001f)
         assertEquals(5, store.load().gridColumns)
-        assertEquals(143, gesture.savedPercent)
+        assertEquals(140, gesture.savedPercent)
         now += 299
         assertFalse(gesture.canTap())
         now++
@@ -117,10 +206,7 @@ class CinemaStageTest {
         }
     }
 
-    @Test fun sdkDimensionsAndPerEyeAspect() {
-        assertEquals(VideoDimensionMode.MONO, Video3dMode.MONO.dimension())
-        assertEquals(VideoDimensionMode.SIDE_BY_SIDE, Video3dMode.SIDE_BY_SIDE.dimension())
-        assertEquals(VideoDimensionMode.TOP_AND_DOWN, Video3dMode.TOP_AND_DOWN.dimension())
+    @Test fun perEyeAspect() {
         for (mode in Video3dMode.entries) {
             assertEquals(DEFAULT_ASPECT, screenAspect(0, 0, 1f, mode))
             assertEquals(DEFAULT_ASPECT, screenAspect(1920, 1080, 1f, mode))
@@ -148,18 +234,20 @@ class CinemaStageTest {
     @Test fun stageReopensOnlyAfterOldSurfaceIsDisposed() = runTest {
         val events = mutableListOf<String>()
         val host = CinemaStageHost(this, { events.add("finish $it") },
-            { events.add("mixed $it"); true }, { events.add("close") })
+            { events.add("mixed ${it.mixed}"); CinemaOpenResult.Allowed }, { events.add("close") })
         host.show(false)
+        host.mount()
         host.show(false)
         host.show(true)
         runCurrent()
         assertEquals(listOf("mixed false", "close"), events)
-        host.onDisposed()
+        checkNotNull(host.current).onDisposed()
         runCurrent()
         assertTrue(host.active)
+        host.mount(true)
         host.exit()
         runCurrent()
-        host.onDisposed()
+        checkNotNull(host.current).onDisposed()
         advanceUntilIdle()
         assertFalse(host.active)
         assertEquals(listOf("mixed false", "close", "mixed true", "close", "finish false"), events)
@@ -167,9 +255,9 @@ class CinemaStageTest {
 
     @Test fun systemBackAndDeniedEntryResetWithoutDoubleClose() = runTest {
         val results = mutableListOf<Boolean>()
-        val host = CinemaStageHost(this, { results.add(it) }, { !it }, { fail("extra close") })
+        val host = CinemaStageHost(this, { results.add(it) }, { if (it.mixed) CinemaOpenResult.NotAllowed else CinemaOpenResult.Allowed }, { fail("extra close") })
         host.show(false)
-        host.onDisposed()
+        checkNotNull(host.current).onDisposed()
         advanceUntilIdle()
         assertFalse(host.active)
         host.show(true)
@@ -247,13 +335,13 @@ class CinemaStageTest {
     @Test fun readyAndRapidStyleChangesAreScopedToOneOpening() = runTest {
         val styles = mutableListOf<Boolean>()
         val result = mutableListOf<Boolean>()
-        val host = CinemaStageHost(this, { result.add(it) }, { styles.add(it); true }, {})
+        val host = CinemaStageHost(this, { result.add(it) }, { styles.add(it.mixed); CinemaOpenResult.Allowed }, {})
         host.show(false)
         assertEquals(CinemaStageHost.State.Opening, host.state)
-        val first = checkNotNull(CinemaStageHost.sceneSession(false))
+        val first = host.mount()
         first.onReady()
         runCurrent()
-        assertEquals(CinemaStageHost.State.Open, host.state)
+        assertEquals(CinemaStageHost.State.Presenting, host.state)
         host.show(true)
         runCurrent()
         assertEquals(CinemaStageHost.State.Closing, host.state)
@@ -261,12 +349,12 @@ class CinemaStageTest {
         host.show(true)
         first.onDisposed()
         runCurrent()
-        val second = checkNotNull(CinemaStageHost.sceneSession(true))
+        val second = host.mount(true)
         first.onFailed()
         first.onDisposed()
         second.onReady()
         runCurrent()
-        assertEquals(CinemaStageHost.State.Open, host.state)
+        assertEquals(CinemaStageHost.State.Presenting, host.state)
         assertEquals(listOf(false, true), styles)
         second.onDisposed()
         advanceUntilIdle()
@@ -279,9 +367,10 @@ class CinemaStageTest {
             var closes = 0
             val results = mutableListOf<Boolean>()
             lateinit var host: CinemaStageHost
-            host = CinemaStageHost(this, { results.add(it) }, { if (hang) awaitCancellation() else true },
-                { closes++; host.onDisposed() })
+            host = CinemaStageHost(this, { results.add(it) }, { if (hang) awaitCancellation() else CinemaOpenResult.Allowed },
+                { closes++; checkNotNull(host.current).onDisposed() })
             host.show(false)
+            host.mount()
             advanceUntilIdle()
             assertFalse(host.active)
             assertEquals(1, closes)
@@ -293,11 +382,11 @@ class CinemaStageTest {
         var live = true
         val results = mutableListOf<Boolean>()
         lateinit var host: CinemaStageHost
-        host = CinemaStageHost(this, { results.add(it) }, { true }, { host.onDisposed() })
+        host = CinemaStageHost(this, { results.add(it) }, { CinemaOpenResult.Allowed }, { checkNotNull(host.current).onDisposed() })
         host.show(false)
-        checkNotNull(CinemaStageHost.sceneSession(false)).onReady { live }
+        host.mount().onReady { live }
         advanceTimeBy(90_001)
-        assertEquals(CinemaStageHost.State.Open, host.state)
+        assertEquals(CinemaStageHost.State.Presenting, host.state)
         live = false
         advanceUntilIdle()
         assertEquals(listOf(true), results)
@@ -308,53 +397,62 @@ class CinemaStageTest {
         var closes = 0
         val results = mutableListOf<Boolean>()
         lateinit var host: CinemaStageHost
-        host = CinemaStageHost(this, { results.add(it) }, { true }, {
+        host = CinemaStageHost(this, { results.add(it) }, { CinemaOpenResult.Allowed }, {
             if (++closes == 1) error("busy")
-            host.onDisposed()
+            checkNotNull(host.current).onDisposed()
         })
         host.show(false)
-        checkNotNull(CinemaStageHost.sceneSession(false)).onFailed()
+        host.mount().onFailed()
         advanceUntilIdle()
         assertEquals(2, closes)
         assertEquals(listOf(true), results)
         assertFalse(host.active)
     }
 
-    @Test fun stuckCloseOrMissingDisposeForcesReleaseWithoutReopening() = runTest {
+    @Test fun stuckCloseOrMissingDisposeKeepsRecoveryOwnerWithoutReopening() = runTest {
         for (hang in listOf(true, false)) {
             var opens = 0
             var closes = 0
             var releases = 0
             val results = mutableListOf<Boolean>()
-            val host = CinemaStageHost(this, { results.add(it) }, { opens++; true }, {
+            val host = CinemaStageHost(this, { results.add(it) }, { opens++; CinemaOpenResult.Allowed }, {
                 closes++
                 if (hang) awaitCancellation()
             })
             host.show(false)
-            val scene = checkNotNull(CinemaStageHost.sceneSession(false))
+            val scene = host.mount()
             scene.releaseScene = { releases++ }
             scene.onReady()
             runCurrent()
             host.show(true)
             advanceUntilIdle()
             assertEquals(1, opens)
-            assertEquals(2, closes)
+            assertEquals(1, closes)
             assertEquals(1, releases)
-            assertEquals(listOf(true), results)
+            assertEquals(CinemaStageHost.State.Recovery, host.state)
+            assertTrue(host.active)
+            assertSame(scene, host.current)
+            assertTrue(results.isEmpty())
+            host.exit()
+            runCurrent()
+            assertEquals(2, closes)
+            scene.onDisposed()
+            advanceUntilIdle()
+            assertEquals(listOf(false), results)
             assertFalse(host.active)
-            assertNull(CinemaStageHost.sceneSession(false))
+            assertNull(host.current)
         }
     }
 
     @Test fun stageCloseDetachesPanelsSynchronouslyAndAwaitsPanelDisposalBeforeCloseStage() = runTest {
         val events = mutableListOf<String>()
         lateinit var host: CinemaStageHost
-        host = CinemaStageHost(this, { events.add("finish $it") }, { true }, {
+        host = CinemaStageHost(this, { events.add("finish $it") }, { CinemaOpenResult.Allowed }, {
             events.add("closeStage")
-            host.onDisposed()
+            checkNotNull(host.current).onDisposed()
         })
         host.show(false)
-        val session = checkNotNull(CinemaStageHost.sceneSession(false))
+        val session = host.mount()
         session.retirePanels = { events.add("retirePanels") }
         session.onReady()
         runCurrent()
@@ -375,15 +473,15 @@ class CinemaStageTest {
     @Test fun environmentSwitchDetachesOldPanelsBeforeClosingAndReopeningStage() = runTest {
         val events = mutableListOf<String>()
         lateinit var host: CinemaStageHost
-        host = CinemaStageHost(this, { events.add("finish $it") }, { mixed ->
-            events.add("open:$mixed")
-            true
+        host = CinemaStageHost(this, { events.add("finish $it") }, { session ->
+            events.add("open:${session.mixed}")
+            CinemaOpenResult.Allowed
         }, {
             events.add("closeStage")
-            host.onDisposed()
+            checkNotNull(host.current).onDisposed()
         })
         host.show(false)
-        val first = checkNotNull(CinemaStageHost.sceneSession(false))
+        val first = host.mount()
         first.retirePanels = {
             events.add("retire:false")
             first.onPanelsDetached()
@@ -394,7 +492,7 @@ class CinemaStageTest {
         // Switch from full theater to passthrough mixed mode.
         host.show(true)
         runCurrent()
-        val second = checkNotNull(CinemaStageHost.sceneSession(true))
+        val second = host.mount(true)
         second.retirePanels = {
             events.add("retire:true")
             second.onPanelsDetached()
@@ -413,15 +511,15 @@ class CinemaStageTest {
 
     @Test fun earlyExitDuringOpeningDoesNotLatchAndRetiresPanelsOnMount() = runTest {
         val events = mutableListOf<String>()
-        val openGate = CompletableDeferred<Boolean>()
+        val openGate = CompletableDeferred<CinemaOpenResult>()
         lateinit var host: CinemaStageHost
         host = CinemaStageHost(this, { events.add("finish $it") }, { openGate.await() }, {
             events.add("closeStage")
-            host.onDisposed()
+            checkNotNull(host.current).onDisposed()
         })
 
         host.show(false)
-        val session = checkNotNull(CinemaStageHost.sceneSession(false))
+        val session = host.mount()
 
         // Exit while stage is still opening and before CinemaStageScene has registered retirePanels.
         host.exit()
@@ -429,7 +527,7 @@ class CinemaStageTest {
         assertFalse(session.panelsDetached.isCompleted)
 
         // Stage finishes opening and scene mounts; registering callbacks must immediately retire panels.
-        openGate.complete(true)
+        openGate.complete(CinemaOpenResult.Allowed)
         session.releaseScene = { events.add("releaseScene") }
         session.retirePanels = { events.add("retirePanels") }
         assertEquals(listOf("retirePanels"), events)
@@ -447,13 +545,13 @@ class CinemaStageTest {
     @Test fun stageCloseDetachesPanelsBeforeDestroyingSceneRootAndClosingStage() = runTest {
         val events = mutableListOf<String>()
         lateinit var host: CinemaStageHost
-        host = CinemaStageHost(this, { events.add("finish $it") }, { true }, {
+        host = CinemaStageHost(this, { events.add("finish $it") }, { CinemaOpenResult.Allowed }, {
             events.add("closeStage")
-            host.onDisposed()
+            checkNotNull(host.current).onDisposed()
         })
 
         host.show(false)
-        val session = checkNotNull(CinemaStageHost.sceneSession(false))
+        val session = host.mount()
         session.releaseScene = { events.add("releaseScene") }
         session.retirePanels = { events.add("retirePanels") }
         session.onReady()
@@ -474,13 +572,13 @@ class CinemaStageTest {
         var closes = 0
         val results = mutableListOf<Boolean>()
         lateinit var host: CinemaStageHost
-        host = CinemaStageHost(this, { results.add(it) }, { true }, {
+        host = CinemaStageHost(this, { results.add(it) }, { CinemaOpenResult.Allowed }, {
             closes++
-            host.onDisposed()
+            checkNotNull(host.current).onDisposed()
         })
 
         host.show(false)
-        val session = checkNotNull(CinemaStageHost.sceneSession(false))
+        val session = host.mount()
         // Simulate active opening encountering null media and calling onFailed() immediately.
         assertFalse(session.exitRequested)
         session.onFailed()
@@ -523,11 +621,11 @@ class CinemaStageTest {
         host = CinemaStageHost(
             this,
             { events.add("finish $it") },
-            { mixed -> events.add("open:$mixed"); true },
-            { events.add("close"); host.onDisposed() },
+            { session -> events.add("open:${session.mixed}"); CinemaOpenResult.Allowed },
+            { events.add("close"); checkNotNull(host.current).onDisposed() },
         )
         host.show(false)
-        val session = checkNotNull(CinemaStageHost.sceneSession(false))
+        val session = host.mount()
         session.retirePanels = { events.add("retire") }
         session.onReady()
         runCurrent()
@@ -543,7 +641,7 @@ class CinemaStageTest {
         advanceUntilIdle()
 
         assertFalse(host.active)
-        assertNull("Disposed session must not be exposed via sceneSession", CinemaStageHost.sceneSession(false))
+        assertNull("Disposed session must not be exposed via sceneSession", host.current)
         assertEquals(listOf("open:false", "retire", "close", "finish false"), events)
     }
 }

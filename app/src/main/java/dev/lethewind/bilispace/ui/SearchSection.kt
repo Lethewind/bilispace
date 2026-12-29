@@ -71,12 +71,12 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.MainBrowseUiState
@@ -103,6 +103,8 @@ internal fun SearchSection(
     searchOrder: UiSearchOrder,
     onSearchOrderChange: (UiSearchOrder) -> Unit,
     modifier: Modifier = Modifier,
+    /** The search bar is the page header, so the account sits at its end. */
+    account: (@Composable () -> Unit)? = null,
 ) {
     var localSubmittedQuery by remember { mutableStateOf<String?>(null) }
     var suggestionsCollapsed by remember { mutableStateOf(false) }
@@ -176,13 +178,20 @@ internal fun SearchSection(
                     modifier = Modifier.weight(1f),
                 )
                 Spacer(Modifier.width(BiliTokens.GapMin))
-                Box(Modifier.onSizeChanged { searchButtonWidth = it.width }) {
+                Row(
+                    Modifier.onSizeChanged { searchButtonWidth = it.width },
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
                     BiliTextButton(
                         text = "搜索",
                         icon = R.drawable.ic_bili_search,
                         enabled = state.searchQuery.isNotBlank(),
                         onClick = { submit(state.searchQuery) },
                     )
+                    if (account != null) {
+                        Spacer(Modifier.width(BiliTokens.GapCozy))
+                        account()
+                    }
                 }
             }
             if (showSort) {
@@ -238,6 +247,7 @@ internal fun SearchSection(
                     showHot -> HotSearchBoard(
                         topRequest = topRequest,
                         keywords = state.hotKeywords,
+                        loading = state.hotKeywordsLoading, failed = state.hotKeywordsFailed,
                         history = state.searchHistory,
                         actions = actions,
                         onHistoryPick = submit,
@@ -256,6 +266,7 @@ internal fun SearchSection(
                             showProgress = false,
                             gridState = gridState,
                             watchLaterItems = state.watchLaterItems,
+                            watchLaterSynced = state.user == null || state.watchLaterSynced,
                             actions = actions,
                             onOpenUploader = v2Callbacks.onOpenUploaderSpace,
                             onLoadMore = actions::loadMoreCurrentTab,
@@ -323,8 +334,7 @@ internal fun CenteredSearchField(
         modifier = modifier
             .height(BiliTokens.HitMin)
             .clip(RoundedCornerShape(BiliTokens.PillRadius))
-            .background(palette.cardSurface)
-            .border(1.dp, palette.hairline, RoundedCornerShape(BiliTokens.PillRadius))
+            .background(palette.controlFill)
             .padding(start = 22.dp, end = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -419,10 +429,9 @@ private fun SuggestionList(query: String, suggestions: List<String>, onPick: (St
             ) {
                 BiliIcon(R.drawable.ic_bili_search, tint = palette.tertiaryInk, size = 18.dp)
                 Spacer(Modifier.width(14.dp))
-                Text(
+                androidx.compose.foundation.text.BasicText(
                     text = highlightMatches(keyword, query, highlight),
-                    style = BiliType.body(),
-                    color = palette.primaryInk,
+                    style = BiliType.body().copy(color = palette.primaryInk),
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
@@ -466,7 +475,7 @@ private fun RecentSearches(history: List<String>, actions: BiliSpaceActions, onP
     val palette = LocalBiliPalette.current
     Column(Modifier.fillMaxWidth().padding(bottom = BiliTokens.GapMin)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            BiliIcon(R.drawable.ic_bili_history, tint = palette.pinkInk, size = 22.dp)
+            BiliIcon(R.drawable.ic_bili_history, tint = palette.secondaryInk, size = 22.dp)
             Spacer(Modifier.width(8.dp))
             Text(text = "最近搜索", style = BiliType.subtitle(), color = palette.primaryInk, modifier = Modifier.weight(1f))
             BiliTextButton(text = "清空", primary = false, onClick = actions::clearSearchHistory)
@@ -480,8 +489,7 @@ private fun RecentSearches(history: List<String>, actions: BiliSpaceActions, onP
                 Row(
                     modifier = Modifier
                         .widthIn(max = 360.dp)
-                        .background(palette.controlFill, CircleShape)
-                        .border(1.dp, palette.hairline, CircleShape),
+                        .background(palette.controlFill, CircleShape),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
@@ -528,6 +536,8 @@ private fun RecentSearches(history: List<String>, actions: BiliSpaceActions, onP
 private fun HotSearchBoard(
     topRequest: Int,
     keywords: List<String>,
+    loading: Boolean,
+    failed: Boolean,
     history: List<String>,
     actions: BiliSpaceActions,
     onHistoryPick: (String) -> Unit,
@@ -551,7 +561,11 @@ private fun HotSearchBoard(
         }
         if (keywords.isEmpty()) {
             item(span = { GridItemSpan(maxLineSpan) }) {
-                SearchIdleHint(text = "输入关键词开始搜索", hint = "热搜榜加载中，稍后即可注视直达")
+                when {
+                    loading -> SearchIdleHint(text = "输入关键词开始搜索", hint = "正在加载热搜榜")
+                    failed -> BiliTextButton("热搜加载失败，点击重试", actions::refreshCurrentTab)
+                    else -> SearchIdleHint(text = "输入关键词开始搜索", hint = "暂无热搜")
+                }
             }
             return@LazyVerticalGrid
         }
@@ -570,24 +584,23 @@ private fun HotSearchBoard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(min = BiliTokens.HitMin)
-                    .biliReadingSurface(palette.cardSurface, BiliTokens.CardRadius)
+                    .biliReadingSurface(palette.tileSurface, BiliTokens.CardRadius)
                     .biliClickable(radius = BiliTokens.CardRadius) { onPick(keyword) }
                     .padding(horizontal = 18.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                val rankBrush = when (rank) {
-                    1 -> Brush.linearGradient(BiliGradients.HotRankFirst)
-                    2 -> Brush.linearGradient(BiliGradients.HotRankSecond)
-                    3 -> Brush.linearGradient(BiliGradients.HotRankThird)
-                    else -> Brush.linearGradient(listOf(palette.tertiaryInk.copy(alpha = 0.55f), palette.tertiaryInk.copy(alpha = 0.55f)))
-                }
-                val rankInk = if (rank == 2 || rank == 3) BiliSpatialPalettes.CloudLight.primaryInk else Color.White
-                Box(
-                    modifier = Modifier.size(30.dp).clip(RoundedCornerShape(9.dp)).background(rankBrush),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(text = "$rank", style = BiliType.caption().copy(fontWeight = FontWeight.Bold), color = rankInk)
-                }
+                // The leader carries the brand colour. The rest are plain numerals.
+                Text(
+                    text = "$rank",
+                    style = BiliType.subtitle().copy(fontWeight = FontWeight.Bold),
+                    color = when {
+                        rank == 1 -> palette.pinkInk
+                        rank <= 3 -> palette.primaryInk
+                        else -> palette.tertiaryInk
+                    },
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.width(30.dp),
+                )
                 Spacer(Modifier.width(14.dp))
                 Text(text = keyword, style = BiliType.body(), color = palette.primaryInk, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
                 BiliIcon(R.drawable.ic_bili_chevron_right, tint = palette.tertiaryInk, size = 18.dp)

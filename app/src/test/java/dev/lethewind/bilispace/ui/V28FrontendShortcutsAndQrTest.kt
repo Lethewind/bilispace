@@ -199,7 +199,7 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
 
     private var login by mutableStateOf(QrLoginState())
     private var method by mutableStateOf(UiLoginMethod.HEADSET_QR)
-    private var address by mutableStateOf("http://device.invalid:8080")
+    private var address by mutableStateOf("http://192.168.31.108:8080")
 
     private fun dialog(mode: UiAppearanceMode, verify: () -> Unit) {
         val backdrop = landscape(0, 1280, 800).asImageBitmap()
@@ -336,7 +336,7 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
     @Test @Config(qualifiers = SHORT) fun loginInAShortWindow() = everyState()
 
     @Test @Config(qualifiers = PORTRAIT) fun longestAddressStaysOnOneLine() {
-        address = "http://example.invalid:65535/abcdef"
+        address = "http://192.168.100.100:65535/abcdef"
         dialog(UiAppearanceMode.LIGHT) {
             show(UiLoginMethod.LAN_COMPANION, QrLoginStatus.WAITING_SCAN)
             assertDialogFits("Long address")

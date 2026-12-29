@@ -17,7 +17,7 @@
     {"id": "home_no_failure", "action": "assert_gone", "selector": {"text": "内容没有加载出来"}},
     {"id": "snap_01_recommend", "action": "snapshot", "name": "01_recommend", "audit": true, "mode": "window", "pkg": "dev.lethewind.bilispace"},
     {"id": "popular_open", "action": "click", "selector": {"desc": "热门"}, "timeout_ms": 5000},
-    {"id": "popular_title", "action": "assert_exists", "selector": {"text": "全站热门 · 分区精选"}},
+    {"id": "popular_title", "action": "assert_exists", "selector": {"text": "知识"}},
     {"id": "popular_cards", "action": "wait", "selector": {"desc": "加入稍后再看"}, "timeout_ms": 20000},
     {"id": "snap_02_popular", "action": "snapshot", "name": "02_popular", "audit": true, "mode": "window", "pkg": "dev.lethewind.bilispace"},
     {"id": "search_open", "action": "click", "selector": {"desc": "搜索"}, "timeout_ms": 5000},

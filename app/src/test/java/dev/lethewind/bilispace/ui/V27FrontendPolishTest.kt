@@ -6,6 +6,9 @@ import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.view.KeyEvent
+import androidx.compose.ui.graphics.Color as ComposeColor
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -300,10 +303,10 @@ class V27FrontendPolishTest : VisualWindowTest() {
 
     /** With no danmaku at all, a keyword is not to blame and clearing it would not help. */
     @Test fun missingDanmakuOffersAnotherRequestEvenWithAKeyword() {
-        data.player = data.player.copy(danmakuList = emptyList())
+        data.player = data.player.copy(danmakuList = emptyList(), danmakuLoadFailed = true)
         details(UiAppearanceMode.LIGHT, CompanionTab.DANMAKU) {
             type("日出")
-            text("暂无弹幕")
+            text("弹幕加载失败")
             assertTrue(texts("清空筛选").isEmpty())
             tap("重试")
             assertEquals(listOf("danmaku"), events)
@@ -459,11 +462,17 @@ class V27FrontendPolishTest : VisualWindowTest() {
         for (mode in modes) {
             data.extra = data.extra.copy(settings = data.extra.settings.copy(appearanceMode = mode))
             browse {
-                val dark = BiliSpatialPalettes.CloudLight.primaryInk
-                for (rank in 1..3) {
-                    val ink = text("$rank").lines().layoutInput.style.color
-                    assertEquals("Rank $rank", rank != 1, ink == dark)
+                // The medals are gone. Every numeral is read straight off its row, over any room behind the glass.
+                val palette = if (mode == UiAppearanceMode.LIGHT) BiliSpatialPalettes.CloudLight else BiliSpatialPalettes.ObsidianDark
+                val inks = (1..6).map { text("$it").lines().layoutInput.style.color }
+                for (room in listOf(ComposeColor.Black, ComposeColor.White)) {
+                    val row = palette.tileSurface.compositeOver(palette.windowTint.compositeOver(room)).luminance()
+                    inks.forEachIndexed { i, ink ->
+                        val ratio = (maxOf(ink.luminance(), row) + .05f) / (minOf(ink.luminance(), row) + .05f)
+                        assertTrue("Rank ${i + 1} in $mode is $ratio:1", ratio >= 4.5f)
+                    }
                 }
+                assertTrue("The leader stands out", inks[0] !in inks.drop(1))
                 shot("hot_search", mode)
             }
         }

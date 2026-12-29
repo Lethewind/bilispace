@@ -57,7 +57,7 @@ class MultiCardOfflineCall {
 @Config(
     sdk = [35],
     qualifiers = "zh-rCN-w698dp-h393dp-land-440dpi",
-    shadows = [MultiCardOfflineCall::class, SpatialNavigationProbe::class],
+    shadows = [MultiCardOfflineCall::class],
     instrumentedPackages = ["okhttp3.internal.connection"],
 )
 @GraphicsMode(GraphicsMode.Mode.NATIVE)

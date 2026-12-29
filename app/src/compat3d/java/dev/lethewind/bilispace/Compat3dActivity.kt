@@ -37,6 +37,7 @@ class Compat3dActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         controller.backLayers.attach(this)
+        bindVideoDeepLinks(savedInstanceState, controller::openLink)
         setContentView(ComposeView(this).apply {
             setContent {
                 controller.WindowLocals {
@@ -52,9 +53,8 @@ class Compat3dActivity : ComponentActivity() {
         // The independent cinema preference expands the player inside this same Android window.
         val prefs = remember { getPreferences(MODE_PRIVATE) }
         var expanded by remember { mutableStateOf(prefs.getBoolean("expanded", false)) }
-        val actions = remember { Compat3dActions(controller.windowActions) }
-        val callbacks = remember {
-            actions.compatCallbacks { enabled ->
+        val actions = remember {
+            Compat3dActions(controller.windowActions) { enabled ->
                 if (enabled != expanded) {
                     expanded = enabled
                     prefs.edit { putBoolean("expanded", enabled) }
@@ -62,6 +62,7 @@ class Compat3dActivity : ComponentActivity() {
                 }
             }
         }
+        val callbacks = remember(actions) { actions.compatCallbacks() }
         val fullscreen = expanded
         val extra = remember(state, fullscreen) { state.compatExtra(fullscreen) }
         var loginMethod by remember(extra.loginMethod) { mutableStateOf(extra.loginMethod) }

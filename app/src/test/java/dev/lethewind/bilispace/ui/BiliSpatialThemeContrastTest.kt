@@ -14,7 +14,9 @@ class BiliSpatialThemeContrastTest {
         // Search and follow use the default pink, login passes the same accent explicitly.
         val fill = dark.buttonFill(dark.pink)
         assertEquals(dark.picoColorScheme.fillPrimary, fill)
-        assertEquals(Color.White, dark.onAccent)
+        // Smoked glass primary buttons are white with ink content. Brand pink never fills a button here.
+        assertTrue(dark.onAccent.luminance() < 0.02f && fill.luminance() > 0.8f)
+        assertTextContrast(dark.onKey, dark.keyFill)
         assertTextContrast(dark.onAccent, fill)
     }
 
@@ -25,9 +27,20 @@ class BiliSpatialThemeContrastTest {
         assertTextContrast(dark.pinkInk, dark.pinkSoft.compositeOver(card))
     }
 
+    /** The companion panel is a window of its own: nothing but the room is behind it. */
+    @Test fun standalonePanelsStayReadableOverAnyRoom() {
+        for (palette in listOf(BiliSpatialPalettes.CloudLight, dark)) for (room in listOf(Color.Black, Color.White)) {
+            val panel = palette.floatingGlass.compositeOver(room)
+            for (plate in listOf(palette.controlFill, palette.selectFill)) {
+                assertTextContrast(palette.primaryInk, plate.compositeOver(panel))
+            }
+            assertTextContrast(palette.secondaryInk, palette.controlFill.compositeOver(panel))
+        }
+    }
+
     @Test fun otherFillsKeepTheirOriginalColors() {
         val light = BiliSpatialPalettes.CloudLight
-        assertEquals(light.pink, light.buttonFill(light.pink))
+        assertEquals(light.blue, light.buttonFill(light.blue))
         assertEquals(dark.blue, dark.buttonFill(dark.blue))
         assertEquals(dark.controlFill, dark.buttonFill(dark.controlFill))
     }
@@ -46,10 +59,12 @@ class BiliSpatialThemeContrastTest {
         }
     }
 
-    @Test fun lightPrimaryButtonKeepsTheBrandPink() {
+    @Test fun lightKeepsTheBrandPinkAsAPointAccentOnly() {
         val light = BiliSpatialPalettes.CloudLight
         assertEquals(Color(0xFFFB7299), light.pink)
-        assertEquals(Color(0xFFFB7299), light.picoColorScheme.fillPrimary)
+        // White on #FB7299 was only 2.7:1. Primary buttons are ink now, like the white ones on smoked glass.
+        assertEquals(light.picoColorScheme.fillPrimary, light.buttonFill(light.pink))
+        assertTextContrast(light.onAccent, light.buttonFill(light.pink))
     }
 
     @Test fun lightUncheckedSwitchTrackAndBorderHaveClearContrastWhileDarkStaysUnchanged() {

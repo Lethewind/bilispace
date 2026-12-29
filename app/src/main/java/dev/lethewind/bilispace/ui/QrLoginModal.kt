@@ -3,9 +3,15 @@ package dev.lethewind.bilispace.ui
 import android.annotation.SuppressLint
 import android.content.Context
 import android.graphics.Bitmap
+import android.net.http.SslError
 import android.view.KeyEvent
+import android.view.View
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.SslErrorHandler
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -48,6 +54,8 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -55,6 +63,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -92,7 +101,6 @@ import com.google.zxing.BarcodeFormat
 import com.google.zxing.EncodeHintType
 import com.google.zxing.qrcode.QRCodeWriter
 import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.QrLoginState
 import dev.lethewind.bilispace.model.QrLoginStatus
@@ -104,6 +112,9 @@ import kotlinx.coroutines.withContext
 
 /** QR module pixel size; 1:1 module mapping is drawn with `FilterQuality.None` for razor-sharp edges. */
 private const val QR_BITMAP_PX = 600
+
+internal val LocalLoginWebViewFactory = staticCompositionLocalOf<(Context) -> WebView> { { WebView(it) } }
+internal val LocalLoginQrRenderer = staticCompositionLocalOf<(String) -> ImageBitmap?> { { generateBiliQrBitmap(it) } }
 
 /**
  * Generates a high-contrast (pure black on white, quiet zone = 1 module) QR [ImageBitmap] for [content].
@@ -331,9 +342,11 @@ private fun LoginCard(
     }
     val selectedTab = remember { FocusRequester() }
     val lanScroll = rememberScrollState()
+    var webFailure by remember(open, tab, webLoginUrl, state.status) { mutableStateOf<String?>(null) }
+    val webState = webFailure?.let { state.copy(status = QrLoginStatus.ERROR, message = it) } ?: state
     // Mirrors WebLoginPanel: these are the states that show a status page instead of the browser.
-    val browsing = tab == UiLoginMethod.WEB_LOGIN && state.status != QrLoginStatus.ERROR &&
-        state.status != QrLoginStatus.LOADING && state.status != QrLoginStatus.SUCCESS
+    val browsing = tab == UiLoginMethod.WEB_LOGIN && webState.status != QrLoginStatus.ERROR &&
+        webState.status != QrLoginStatus.LOADING && webState.status != QrLoginStatus.SUCCESS
     val tabs: @Composable (Modifier) -> Unit = { slot ->
         Row(
             modifier = slot
@@ -410,10 +423,18 @@ private fun LoginCard(
         ) {
             Crossfade(targetState = tab, animationSpec = tween(180), label = "login-tab") { method ->
                 when (method) {
-                    UiLoginMethod.WEB_LOGIN -> WebLoginPanel(
-                        url = webLoginUrl, state = state, onCookies = onWebCookiesCaptured, onRetry = onRefresh,
-                        showHint = !short,
-                    )
+                    // Crossfade keeps the outgoing tab composed. Retire its browser immediately.
+                    UiLoginMethod.WEB_LOGIN -> if (open && tab == method) {
+                        WebLoginPanel(
+                            url = webLoginUrl, state = webState, onCookies = onWebCookiesCaptured,
+                            onFailure = { webFailure = it },
+                            onRetry = {
+                                webFailure = null
+                                onRefresh()
+                            },
+                            showHint = !short,
+                        )
+                    }
                     UiLoginMethod.LAN_COMPANION -> LanCompanionPanel(
                         url = lanCompanionUrl,
                         loading = lanCompanionLoading,
@@ -430,9 +451,33 @@ private fun LoginCard(
     }
 }
 
+private sealed interface LoginQrImage {
+    data object Rendering : LoginQrImage
+    data object Failed : LoginQrImage
+    class Ready(val bitmap: ImageBitmap) : LoginQrImage
+}
+
 /** The code stays whole and as large as the window allows. Short windows move the status beside it. */
 @Composable
 private fun HeadsetQrPanel(state: QrLoginState, short: Boolean, onRefresh: () -> Unit) {
+    val render = LocalLoginQrRenderer.current
+    var attempt by remember(state.qrUrl, state.qrcodeKey) { mutableIntStateOf(0) }
+    // Drop the previous image immediately, including when rebuilding the same code.
+    val image by key(state.qrUrl, state.qrcodeKey, attempt) {
+        produceState<LoginQrImage>(LoginQrImage.Rendering) {
+            if (state.qrUrl.isBlank()) return@produceState
+            val bitmap = withContext(Dispatchers.Default) { render(state.qrUrl) }
+            value = if (bitmap == null) LoginQrImage.Failed else LoginQrImage.Ready(bitmap)
+        }
+    }
+    val waiting = state.status == QrLoginStatus.WAITING_SCAN
+    val shown = if (waiting && state.qrUrl.isBlank()) {
+        state.copy(status = QrLoginStatus.ERROR, message = "未获取到二维码，请重新获取")
+    } else state
+    val imageFailed = waiting && image == LoginQrImage.Failed
+    val code: @Composable (Dp) -> Unit = { side ->
+        QrCodePanel(shown.status, image, side, onRefresh, onRebuild = { attempt++ })
+    }
     if (short) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val side = minOf(320.dp, maxHeight, maxWidth * .52f)
@@ -441,8 +486,8 @@ private fun HeadsetQrPanel(state: QrLoginState, short: Boolean, onRefresh: () ->
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapSection, Alignment.CenterHorizontally),
             ) {
-                QrCodePanel(state, onRefresh, side)
-                Box(Modifier.weight(1f, fill = false)) { QrStatusLine(state, beside = true) }
+                code(side)
+                Box(Modifier.weight(1f, fill = false)) { QrStatusLine(shown, imageFailed, beside = true) }
             }
         }
     } else {
@@ -451,9 +496,9 @@ private fun HeadsetQrPanel(state: QrLoginState, short: Boolean, onRefresh: () ->
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            QrCodePanel(state, onRefresh, 320.dp)
+            code(320.dp)
             Spacer(Modifier.height(BiliTokens.GapSection))
-            QrStatusLine(state)
+            QrStatusLine(shown, imageFailed)
         }
     }
 }
@@ -530,6 +575,7 @@ private fun WebLoginPanel(
     url: String,
     state: QrLoginState,
     onCookies: (String) -> Unit,
+    onFailure: (String) -> Unit,
     onRetry: () -> Unit,
     showHint: Boolean,
 ) {
@@ -556,7 +602,7 @@ private fun WebLoginPanel(
             Spacer(Modifier.height(14.dp))
             Text(text = "正在验证登录信息…", style = BiliType.subtitle(), color = palette.primaryInk)
         }
-        else -> PassportBrowser(url, onCookies, showHint)
+        else -> key(url, state.status) { PassportBrowser(url, onCookies, onFailure, showHint) }
     }
 }
 
@@ -568,27 +614,17 @@ private fun Modifier.webStatusSurface(palette: BiliSpatialPalette): Modifier {
 }
 
 @Composable
-private fun PassportBrowser(url: String, onCookies: (String) -> Unit, showHint: Boolean) {
+private fun PassportBrowser(url: String, onCookies: (String) -> Unit, onFailure: (String) -> Unit, showHint: Boolean) {
     val palette = LocalBiliPalette.current
+    val createView = LocalLoginWebViewFactory.current
     val latestOnCookies by rememberUpdatedState(onCookies)
-    var browser by remember { mutableStateOf<WebView?>(null) }
-    var pageLoading by remember { mutableStateOf(true) }
-    var captured by remember { mutableStateOf(false) }
-    val capture: () -> Unit = {
-        if (!captured && isLoginOrigin(browser?.url.orEmpty())) {
-            readBiliWebCookieHeader()?.let { header ->
-                captured = true
-                latestOnCookies(header)
-            }
-        }
-    }
-    val latestCapture by rememberUpdatedState(capture)
+    val client = remember { PassportClient(url, onFailure) { latestOnCookies(it) } }
     // SMS / password login finishes via XHR on some flows (no navigation) → light polling as a safety net.
-    LaunchedEffect(Unit) {
-        while (!captured) {
+    LaunchedEffect(client) {
+        do {
             delay(1_500L)
-            latestCapture()
-        }
+            client.capture()
+        } while (client.active)
     }
     Column(Modifier.fillMaxSize()) {
         Box(
@@ -600,24 +636,11 @@ private fun PassportBrowser(url: String, onCookies: (String) -> Unit, showHint: 
                 .border(1.dp, palette.hairline, RoundedCornerShape(BiliTokens.CardRadius + 2.dp)),
         ) {
             AndroidView(
-                factory = { context ->
-                    createPassportWebView(context, onLoading = { pageLoading = it }, onNavigated = { latestCapture() })
-                        .also { view ->
-                            browser = view
-                            // Never load a stale session or access a WebView released during cookie removal.
-                            CookieManager.getInstance().removeAllCookies {
-                                if (browser === view && isLoginOrigin(url)) view.loadUrl(url)
-                            }
-                        }
-                },
-                onRelease = { view ->
-                    browser = null
-                    view.stopLoading()
-                    view.destroy()
-                },
+                factory = { context -> client.create(context, createView) },
+                onRelease = client::release,
                 modifier = Modifier.fillMaxSize(),
             )
-            if (pageLoading && !captured) {
+            if (client.loading) {
                 Row(
                     modifier = Modifier
                         .align(Alignment.TopCenter)
@@ -648,41 +671,113 @@ private fun PassportBrowser(url: String, onCookies: (String) -> Unit, showHint: 
     }
 }
 
-@SuppressLint("SetJavaScriptEnabled")
-private fun createPassportWebView(
-    context: Context,
-    onLoading: (Boolean) -> Unit,
-    onNavigated: () -> Unit,
-): WebView {
-    val cookies = CookieManager.getInstance()
-    cookies.setAcceptCookie(true)
-    return WebView(context).apply {
-        cookies.setAcceptThirdPartyCookies(this, false)
-        settings.allowFileAccess = false
-        settings.allowContentAccess = false
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-        settings.javaScriptEnabled = true
-        settings.domStorageEnabled = true
-        settings.loadWithOverviewMode = true
-        settings.useWideViewPort = true
-        setBackgroundColor(android.graphics.Color.WHITE)
-        webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
-                request.isForMainFrame && !isLoginOrigin(request.url.toString())
+/** One browser attempt. Only the active view can load a page, report an error or hand off cookies. */
+private class PassportClient(
+    private val url: String,
+    private val onFailure: (String) -> Unit,
+    private val onCookies: (String) -> Unit,
+) : WebViewClient() {
+    private var browser: WebView? = null
+    private var mainUrl = url
+    val active get() = browser != null
+    var loading by mutableStateOf(true)
+        private set
 
-            override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
-                onLoading(true)
+    @SuppressLint("SetJavaScriptEnabled")
+    fun create(context: Context, createView: (Context) -> WebView): View {
+        try {
+            val view = createView(context)
+            browser = view
+            val cookies = CookieManager.getInstance()
+            cookies.setAcceptCookie(true)
+            cookies.setAcceptThirdPartyCookies(view, false)
+            view.settings.apply {
+                allowFileAccess = false
+                allowContentAccess = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                loadWithOverviewMode = true
+                useWideViewPort = true
             }
-
-            override fun onPageFinished(view: WebView, url: String?) {
-                onLoading(false)
-                onNavigated()
+            view.setBackgroundColor(android.graphics.Color.WHITE)
+            view.webViewClient = this
+            cookies.removeAllCookies {
+                if (browser === view && isLoginOrigin(url)) {
+                    runCatching { view.loadUrl(url) }.onFailure { fail(view) }
+                }
             }
-
-            override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
-                onNavigated()
-            }
+            return view
+        } catch (failure: Throwable) {
+            browser?.let(::release)
+            onFailure("网页组件不可用，请重试或切换到手机辅助、头显二维码")
+            // AndroidView requires a view until the status card replaces it.
+            return View(context)
         }
+    }
+
+    fun release(view: View) {
+        browser = null
+        if (view is WebView) {
+            runCatching { view.stopLoading() }
+            runCatching { view.destroy() }
+        }
+    }
+
+    private fun fail(view: WebView) {
+        if (browser !== view) return
+        browser = null
+        onFailure("登录页加载失败，请重试或切换到手机辅助、头显二维码")
+    }
+
+    fun capture() {
+        val view = browser ?: return
+        val header = runCatching {
+            if (isLoginOrigin(view.url.orEmpty())) readBiliWebCookieHeader() else null
+        }.getOrElse {
+            fail(view)
+            return
+        } ?: return
+        browser = null
+        loading = false
+        onCookies(header)
+    }
+
+    override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean =
+        request.isForMainFrame && !isLoginOrigin(request.url.toString())
+
+    override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
+        if (browser !== view) return
+        if (url != null) mainUrl = url
+        loading = true
+    }
+
+    override fun onPageFinished(view: WebView, url: String?) {
+        if (browser !== view) return
+        loading = false
+        capture()
+    }
+
+    override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
+        if (browser === view) capture()
+    }
+
+    override fun onReceivedError(view: WebView, request: WebResourceRequest, error: WebResourceError?) {
+        if (request.isForMainFrame) fail(view)
+    }
+
+    override fun onReceivedHttpError(view: WebView, request: WebResourceRequest, errorResponse: WebResourceResponse) {
+        if (request.isForMainFrame) fail(view)
+    }
+
+    override fun onReceivedSslError(view: WebView, handler: SslErrorHandler, error: SslError) {
+        handler.cancel()
+        if (error.url == mainUrl) fail(view)
+    }
+
+    override fun onRenderProcessGone(view: WebView, detail: RenderProcessGoneDetail): Boolean {
+        fail(view)
+        return true
     }
 }
 
@@ -834,11 +929,14 @@ private fun LanStep(index: Int, text: String) {
 }
 
 @Composable
-private fun QrCodePanel(state: QrLoginState, onRefresh: () -> Unit, side: Dp) {
+private fun QrCodePanel(
+    status: QrLoginStatus,
+    image: LoginQrImage,
+    side: Dp,
+    onRefresh: () -> Unit,
+    onRebuild: () -> Unit,
+) {
     val palette = LocalBiliPalette.current
-    val qr by produceState<ImageBitmap?>(initialValue = null, state.qrUrl) {
-        value = withContext(Dispatchers.Default) { generateBiliQrBitmap(state.qrUrl) }
-    }
     Box(
         modifier = Modifier
             .size(side)
@@ -849,23 +947,29 @@ private fun QrCodePanel(state: QrLoginState, onRefresh: () -> Unit, side: Dp) {
             .padding(16.dp),
         contentAlignment = Alignment.Center,
     ) {
-        val image = qr
-        val preparing = state.status == QrLoginStatus.LOADING || state.status == QrLoginStatus.IDLE
-        if (image != null && !preparing) {
+        if (status == QrLoginStatus.WAITING_SCAN && image == LoginQrImage.Failed) {
+            QrVeil(
+                R.drawable.ic_bili_warning, palette.danger, "二维码图片生成失败",
+                actionLabel = "重新生成图片", onAction = onRebuild,
+            )
+            return@Box
+        }
+        val preparing = status == QrLoginStatus.LOADING || status == QrLoginStatus.IDLE
+        if (image is LoginQrImage.Ready && !preparing) {
             Image(
-                bitmap = image,
+                bitmap = image.bitmap,
                 // Under a status page the code can no longer be scanned.
-                contentDescription = "登录二维码".takeIf { state.status == QrLoginStatus.WAITING_SCAN },
+                contentDescription = "登录二维码".takeIf { status == QrLoginStatus.WAITING_SCAN },
                 modifier = Modifier.fillMaxSize(),
                 filterQuality = FilterQuality.None,
             )
-        } else if (preparing || state.status == QrLoginStatus.WAITING_SCAN) {
+        } else if (preparing || status == QrLoginStatus.WAITING_SCAN) {
             // An expired or failed session has no code left. Nothing is loading behind its message.
             BiliSpinner(size = 56.dp)
         }
         // Status veil on top of the code.
-        Crossfade(targetState = state.status, animationSpec = tween(180), label = "qr-veil") { status ->
-            when (status) {
+        Crossfade(targetState = status, animationSpec = tween(180), label = "qr-veil") { page ->
+            when (page) {
                 QrLoginStatus.SCANNED_CONFIRM -> QrVeil(R.drawable.ic_bili_check, palette.blue, "扫码成功", "请在手机上确认登录")
                 QrLoginStatus.EXPIRED -> QrVeil(
                     R.drawable.ic_bili_refresh, palette.pink, "二维码已过期", actionLabel = "刷新二维码", onAction = onRefresh,
@@ -939,11 +1043,12 @@ private fun StatusNotice(
 
 /** [beside] the code the lines start at one edge. Below it they are centered. */
 @Composable
-private fun QrStatusLine(state: QrLoginState, beside: Boolean = false) {
+private fun QrStatusLine(state: QrLoginState, imageFailed: Boolean, beside: Boolean = false) {
     val palette = LocalBiliPalette.current
     val (dot, text) = when (state.status) {
         QrLoginStatus.IDLE, QrLoginStatus.LOADING -> palette.tertiaryInk to "正在生成二维码…"
-        QrLoginStatus.WAITING_SCAN -> palette.blue to "打开哔哩哔哩 App → 右上角「扫一扫」"
+        QrLoginStatus.WAITING_SCAN -> if (imageFailed) palette.danger to "请重新生成图片，或切换登录方式"
+            else palette.blue to "打开哔哩哔哩 App → 右上角「扫一扫」"
         QrLoginStatus.SCANNED_CONFIRM -> palette.blue to "已扫码，请在手机上点击「确认登录」"
         QrLoginStatus.EXPIRED -> palette.gold to "二维码已过期，刷新后重新扫码"
         QrLoginStatus.SUCCESS -> palette.success to "登录成功，正在同步你的内容"
@@ -960,7 +1065,7 @@ private fun QrStatusLine(state: QrLoginState, beside: Boolean = false) {
         Spacer(Modifier.width(10.dp))
         Column(horizontalAlignment = if (beside) Alignment.Start else Alignment.CenterHorizontally) {
             Text(text = text, style = BiliType.body(), color = palette.primaryInk, textAlign = align)
-            if (state.message.isNotBlank() && state.status != QrLoginStatus.ERROR) {
+            if (!imageFailed && state.message.isNotBlank() && state.status != QrLoginStatus.ERROR) {
                 Spacer(Modifier.height(6.dp))
                 Text(text = state.message, style = BiliType.meta(), color = palette.secondaryInk, textAlign = align)
             }

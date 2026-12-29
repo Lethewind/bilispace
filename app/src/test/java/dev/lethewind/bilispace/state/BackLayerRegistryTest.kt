@@ -61,12 +61,12 @@ class BackLayerRegistryTest : PlaybackControllerFixture() {
         layers.addCallback { order += "guide"; remove() }
         layers.addCallback(enabled = false) { fail("inactive layer") }
         host.back()
+        assertFalse(controller.state.value.qrLogin.visible)
+        assertTrue(order.isEmpty())
+        host.back()
         assertEquals(listOf("guide"), order)
         host.back()
         assertEquals(listOf("guide", "menu"), order)
-        assertTrue(controller.state.value.qrLogin.visible)
-        host.back()
-        assertFalse(controller.state.value.qrLogin.visible)
         assertTrue(ui.companionOpen)
         host.back()
         assertFalse(ui.companionOpen)
@@ -82,6 +82,24 @@ class BackLayerRegistryTest : PlaybackControllerFixture() {
         assertEquals(0, host.exits)
         host.back()
         assertEquals(1, host.exits)
+        host.lifecycle.currentState = Lifecycle.State.DESTROYED
+    }
+
+    @Test fun guestLikeAndFavoriteReturnFromLoginBeforeThePlayerMenu() {
+        start()
+        val host = host()
+        var menuDismissals = 0
+        controller.backLayers.dispatcher.addCallback { menuDismissals++ }
+        for (action in listOf(controller::toggleLike, controller::toggleFavorite)) {
+            action()
+            assertTrue(controller.state.value.qrLogin.visible)
+            host.back()
+            assertFalse(controller.state.value.qrLogin.visible)
+            assertEquals(0, menuDismissals)
+        }
+        host.back()
+        assertEquals(1, menuDismissals)
+        assertTrue(ui.isOpen)
         host.lifecycle.currentState = Lifecycle.State.DESTROYED
     }
 

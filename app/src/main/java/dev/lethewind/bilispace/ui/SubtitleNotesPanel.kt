@@ -1,7 +1,6 @@
 package dev.lethewind.bilispace.ui
 
-import android.content.ClipData
-import android.content.ClipboardManager
+import dev.lethewind.bilispace.model.NoteSubmission
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
@@ -29,7 +28,6 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -49,7 +47,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.PlayerUiState
@@ -86,9 +83,11 @@ internal fun SubtitleNotesPanel(
     val focus = LocalFocusManager.current
 
     var subMode by remember(detail.bvid) { mutableStateOf(NotesSubMode.NOTES) }
-    var remarkDraft by remember(detail.bvid, state.currentPartIndex) { mutableStateOf("") }
-    var lastNotesSaved by remember(detail.bvid, state.currentPartIndex) { mutableIntStateOf(state.notesSaved) }
-    var pendingSubmit by remember(detail.bvid, state.currentPartIndex) { mutableStateOf(false) }
+    var remarkDraft by remember(state.accountMid, detail.bvid, state.currentPartIndex) { mutableStateOf("") }
+    var pendingSubmit by remember(state.accountMid, detail.bvid, state.currentPartIndex) {
+        mutableStateOf<NoteSubmission?>(null)
+    }
+    var copyFailed by remember(detail.bvid) { mutableStateOf(false) }
     var copiedFeedback by remember(detail.bvid) { mutableStateOf(false) }
     val cues = state.subtitleCues.orEmpty()
 
@@ -96,13 +95,11 @@ internal fun SubtitleNotesPanel(
         if (state.subtitleCues == null && !state.subtitleLoadFailed) actions.requestSubtitleCues()
     }
 
-    LaunchedEffect(state.notesSaved) {
-        if (state.notesSaved != lastNotesSaved) {
-            lastNotesSaved = state.notesSaved
-            if (pendingSubmit) {
-                remarkDraft = ""
-                pendingSubmit = false
-            }
+    LaunchedEffect(state.savedSubmission) {
+        val submitted = pendingSubmit ?: return@LaunchedEffect
+        if (submitted == state.savedSubmission) {
+            if (remarkDraft == submitted.text) remarkDraft = ""
+            pendingSubmit = null
         }
     }
 
@@ -114,8 +111,9 @@ internal fun SubtitleNotesPanel(
     }
 
     val submitNote = {
-        pendingSubmit = true
-        actions.captureSubtitleNote(remark = remarkDraft)
+        val submission = NoteSubmission(detail.bvid, state.currentPart?.cid ?: 0L, remarkDraft)
+        pendingSubmit = submission
+        actions.submitNote(submission)
         keyboard?.hide()
         focus.clearFocus()
     }
@@ -167,7 +165,7 @@ internal fun SubtitleNotesPanel(
                 modifier = Modifier
                     .height(48.dp)
                     .clip(CircleShape)
-                    .background(palette.pink)
+                    .background(palette.keyFill)
                     .biliClickable(radius = BiliTokens.PillRadius, onClick = submitNote)
                     .padding(horizontal = 16.dp),
                 contentAlignment = Alignment.Center,
@@ -175,7 +173,7 @@ internal fun SubtitleNotesPanel(
                 Text(
                     text = "记一句",
                     style = BiliType.meta().copy(fontWeight = FontWeight.SemiBold),
-                    color = palette.onAccent,
+                    color = palette.onKey,
                     maxLines = 1,
                 )
             }
@@ -216,7 +214,7 @@ internal fun SubtitleNotesPanel(
                         .weight(1f)
                         .height(44.dp)
                         .clip(CircleShape)
-                        .background(if (active) palette.pinkSoft else palette.controlFill)
+                        .background(if (active) palette.selectFill else palette.controlFill)
                         .semantics { selected = active }
                         .biliClickable(radius = BiliTokens.PillRadius, cue = BiliCue.Select, role = Role.Tab) {
                             subMode = mode
@@ -227,7 +225,7 @@ internal fun SubtitleNotesPanel(
                     Text(
                         text = "${mode.label} ($count)",
                         style = BiliType.caption().copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium),
-                        color = if (active) palette.pinkInk else palette.secondaryInk,
+                        color = if (active) palette.primaryInk else palette.secondaryInk,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -243,15 +241,14 @@ internal fun SubtitleNotesPanel(
                         .semantics { contentDescription = "导出 Markdown 到剪贴板" }
                         .biliClickable(radius = BiliTokens.PillRadius, enabled = canExport) {
                             val md = exportVideoNotesMarkdown(detail.title, detail.bvid, state.videoNotes, detail.parts)
-                            val clipboard = context.getSystemService(ClipboardManager::class.java)
-                            clipboard?.setPrimaryClip(ClipData.newPlainText("BiliSpace 字幕笔记", md))
-                            copiedFeedback = true
+                            copiedFeedback = copyToClipboard(context, "BiliSpace 字幕笔记", md)
+                            copyFailed = !copiedFeedback
                         }
                         .padding(horizontal = 12.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
-                        text = if (copiedFeedback) "已复制 MD" else "导出 MD",
+                        text = if (copyFailed) "复制失败 · 重试" else if (copiedFeedback) "已复制 MD" else "导出 MD",
                         style = BiliType.caption(),
                         color = when {
                             copiedFeedback -> palette.blueInk
@@ -269,7 +266,8 @@ internal fun SubtitleNotesPanel(
             NotesListBody(
                 notes = state.videoNotes,
                 parts = detail.parts,
-                currentCid = detail.parts.getOrNull(state.currentPartIndex)?.cid,
+                currentCid = state.currentPart?.cid,
+                seekable = state.seekable,
                 onJump = actions::jumpToNote,
                 onDelete = actions::deleteVideoNote,
             )
@@ -277,6 +275,8 @@ internal fun SubtitleNotesPanel(
             SubtitleTimelineBody(
                 cues = cues,
                 loadFailed = state.subtitleLoadFailed,
+                loading = state.subtitleCues == null && !state.subtitleLoadFailed,
+                seekable = state.seekable,
                 positionMs = state.positionMs,
                 onRetry = actions::requestSubtitleCues,
                 onJump = actions::seekTo,
@@ -297,6 +297,7 @@ private fun NotesListBody(
     notes: List<VideoNote>,
     parts: List<VideoPart>,
     currentCid: Long?,
+    seekable: Boolean,
     onJump: (VideoNote) -> Unit,
     onDelete: (String) -> Unit,
 ) {
@@ -335,6 +336,7 @@ private fun NotesListBody(
                 note = note,
                 part = part,
                 isOtherPart = part != null && currentCid != null && part.cid != currentCid,
+                seekable = seekable,
                 onJump = { onJump(note) },
                 onDelete = { onDelete(note.id) },
             )
@@ -347,6 +349,7 @@ private fun NoteCardRow(
     note: VideoNote,
     part: VideoPart?,
     isOtherPart: Boolean,
+    seekable: Boolean,
     onJump: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -357,7 +360,8 @@ private fun NoteCardRow(
             .clip(RoundedCornerShape(BiliTokens.ControlRadius))
             .background(palette.insetSurface)
             .border(1.dp, palette.hairline, RoundedCornerShape(BiliTokens.ControlRadius))
-            .biliClickable(radius = BiliTokens.ControlRadius, cue = BiliCue.Select, onClick = onJump)
+            .biliClickable(enabled = isOtherPart || seekable, radius = BiliTokens.ControlRadius,
+                cue = BiliCue.Select, onClick = onJump)
             .padding(start = 12.dp, end = 6.dp, top = 8.dp, bottom = 10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
@@ -388,7 +392,11 @@ private fun NoteCardRow(
                     .padding(horizontal = 10.dp, vertical = 4.dp),
             )
             Text(
-                text = if (isOtherPart && part != null) "切至 P${part.page}" else "点击跳转",
+                text = when {
+                    isOtherPart && part != null -> "切至 P${part.page}"
+                    seekable -> "点击跳转"
+                    else -> "暂不可定位"
+                },
                 style = BiliType.caption(),
                 color = palette.tertiaryInk,
                 maxLines = 1,
@@ -449,12 +457,18 @@ private fun NoteCardRow(
 private fun SubtitleTimelineBody(
     cues: List<SubtitleCue>,
     loadFailed: Boolean,
+    loading: Boolean,
+    seekable: Boolean,
     positionMs: Long,
     onRetry: () -> Unit,
     onJump: (Long) -> Unit,
     onQuickCapture: (SubtitleCue) -> Unit,
 ) {
     val palette = LocalBiliPalette.current
+    if (loading) {
+        CompanionLoading("正在加载字幕…")
+        return
+    }
     if (cues.isEmpty()) {
         LazyColumn(Modifier.fillMaxSize()) {
             item {
@@ -501,8 +515,8 @@ private fun SubtitleTimelineBody(
                     .fillMaxWidth()
                     .heightIn(min = BiliTokens.HitCompact)
                     .clip(RoundedCornerShape(BiliTokens.ControlRadius))
-                    .background(if (active) palette.pinkSoft else palette.insetSurface)
-                    .biliClickable(radius = BiliTokens.ControlRadius, cue = BiliCue.Select) { onJump(cue.fromMs) }
+                    .background(if (active) palette.selectFill else palette.insetSurface)
+                    .biliClickable(enabled = seekable, radius = BiliTokens.ControlRadius, cue = BiliCue.Select) { onJump(cue.fromMs) }
                     .padding(start = 10.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -510,7 +524,7 @@ private fun SubtitleTimelineBody(
                 Text(
                     text = formatNoteTimestamp(cue.fromMs),
                     style = BiliType.mono().copy(fontFamily = FontFamily.Monospace),
-                    color = if (active) palette.pinkInk else palette.blueInk,
+                    color = if (active) palette.primaryInk else palette.blueInk,
                     modifier = Modifier
                         .background(if (active) palette.controlFill else palette.blueSoft, CircleShape)
                         .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -518,7 +532,7 @@ private fun SubtitleTimelineBody(
                 Text(
                     text = cue.content,
                     style = BiliType.body(),
-                    color = if (active) palette.pinkInk else palette.primaryInk,
+                    color = palette.primaryInk,
                     maxLines = 2,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),

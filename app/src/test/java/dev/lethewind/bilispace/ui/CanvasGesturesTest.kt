@@ -34,12 +34,14 @@ class CanvasGesturesTest : VisualWindowTest() {
     private val position = MutableStateFlow(60_000L)
     private val speeds = mutableListOf<Float?>()
     private val seeks = mutableListOf<Long>()
+    private val volume = mutableListOf<Pair<Float, Boolean>>()
     private val brightness = mutableListOf<Float>()
     private var taps = 0
     private var toggles = 0
     private var drags = 0
     private val center get() = Offset(view.width / 2f, view.height / 2f)
     private val actions = object : BiliSpaceActions by data {
+        override fun setPlayerVolume(level: Float, preview: Boolean) { volume += level to preview }
         override fun setTemporarySpeed(speed: Float?) { speeds += speed }
         override fun seekTo(positionMs: Long) { seeks += positionMs }
         override fun togglePlayPause() { toggles++ }
@@ -190,6 +192,49 @@ class CanvasGesturesTest : VisualWindowTest() {
         settle(64)
         assertEquals(null, speeds.last())
         assertTrue(texts("▶▶ 2.0x 倍速播放中").isEmpty())
+    }
+
+    @Test fun volumePreviewRollbackAndSingleCommit() = canvas {
+        val right = Offset(view.width * .85f, center.y)
+        val lower = right + Offset(0f, view.height * .35f)
+        val start = down(right)
+        touch(start, MotionEvent.ACTION_MOVE, lower)
+        assertEquals(.5f, volume.last().first, .001f)
+        assertTrue(volume.all { it.second })
+        settle(200)
+        text("播放器音量  50%")
+        touch(start, MotionEvent.ACTION_CANCEL, lower)
+        assertEquals(1f to true, volume.last())
+        settle()
+        val next = down(right)
+        touch(next, MotionEvent.ACTION_MOVE, lower)
+        touch(next, MotionEvent.ACTION_UP, lower)
+        assertEquals(.5f, volume.single { !it.second }.first, .001f)
+        assertTrue(seeks.isEmpty())
+    }
+
+    @Test fun holdUsesTwoOrThreeTimesAndReleasesBackToTheConfiguredSpeed() = canvas {
+        for ((base, temporary) in listOf(1f to 2f, 1.5f to 2f, 2f to 3f)) {
+            player = player.copy(playbackSpeed = base)
+            settle()
+            speeds.clear()
+            val start = down()
+            idleUntil(start + 420)
+            touch(start, MotionEvent.ACTION_UP, center)
+            assertEquals(listOf(temporary, null), speeds)
+            assertEquals(base, player.playbackSpeed, 0f)
+        }
+    }
+
+    @Test fun boostVerticalStepsRestoreOnReleaseAndNeverSeek() = canvas {
+        val start = down()
+        settle()
+        val up = center - Offset(0f, view.height / 8f)
+        touch(start, MotionEvent.ACTION_MOVE, up)
+        touch(start, MotionEvent.ACTION_UP, up)
+        assertEquals(listOf(2f, 2.25f, null), speeds)
+        assertTrue(seeks.isEmpty())
+        assertTrue(volume.isEmpty())
     }
 
     @Test fun earlyDragsKeepLiveDownAnchorAndBrightnessRollback() = canvas {

@@ -36,7 +36,6 @@ import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.CommentSortMode
@@ -47,7 +46,7 @@ import dev.lethewind.bilispace.model.PlayerUiState
 internal fun CommentsTab(state: PlayerUiState, actions: BiliSpaceActions, compact: Boolean = false) {
     val palette = LocalBiliPalette.current
     val thread = state.activeCommentThread
-    if (thread == null && state.detail == null && !state.awaitingDetail) {
+    if (thread == null && (state.detail?.aid ?: 0L) <= 0L) {
         DetailPending(state, actions)
         return
     }
@@ -119,8 +118,8 @@ internal fun CommentsTab(state: PlayerUiState, actions: BiliSpaceActions, compac
             }
         }
         // A half typed hot comment outlives a visit to a reply thread. Replies start empty.
-        val mainDraft = remember(state.detail?.bvid) { MessageDraft() }
-        key(state.detail?.bvid, root?.rpid) {
+        val mainDraft = remember(state.accountMid, state.detail?.bvid) { MessageDraft() }
+        key(state.accountMid, state.detail?.bvid, root?.rpid) {
             val draft = if (root == null) mainDraft else remember { MessageDraft() }
             DraftDelivery(draft, state.commentsSent)
             MessageInput(if (root == null) "发一条友善的评论…" else "回复 @${root.authorName}…", state.commentSending,

@@ -68,7 +68,9 @@ class PlayerFeedbackStateTest {
             "rcmd" -> """{"code":0,"data":{"item":[{"title":"clip","bvid":"BVone"}]}}"""
             "view" -> """{"code":0,"data":{"title":"clip","bvid":"BVone","aid":18,"cid":23,"owner":{"mid":99},
                 "stat":{"like":10,"coin":20,"favorite":30}}}"""
-            "list-all" -> """{"code":0,"data":{"list":[{"id":7,"is_default":true}]}}"""
+            "list-all" -> """{"code":0,"data":{"list":[{"id":7,"is_default":true,"fav_state":${if (calls["deal"] == 1) 1 else 0}}]}}"""
+            "relation" -> if (calls["triple"] != null) """{"code":0,"data":{"like":true,"coin":1,"favorite":true}}"""
+                else """{"code":0,"data":{"like":false,"coin":0,"favorite":false,"attention":false}}"""
             else -> """{"code":0,"data":{}}"""
         }
         Response.Builder().request(chain.request()).protocol(Protocol.HTTP_1_1).code(200).message("OK")
@@ -170,9 +172,81 @@ class PlayerFeedbackStateTest {
         }
     }
 
+    @Test fun tripleReadsBackOnceAndDoesNotDuplicateOverlappingWrites() {
+        signIn()
+        response = { url ->
+            if (url.pathSegments.last() == "relation" && calls["triple"] != null) {
+                """{"code":0,"data":{"like":true,"coin":0,"favorite":true}}"""
+            } else null
+        }
+        watching { c, player ->
+            c.tripleAction()
+            c.tripleAction()
+            c.giveCoin()
+            c.toggleLike()
+            await { player().toastMessage == "已同步互动状态" }
+            val detail = requireNotNull(player().detail)
+            assertTrue(detail.isLiked)
+            assertFalse(detail.isCoined)
+            assertTrue(detail.isFavorited)
+            assertEquals(listOf(11L, 20L, 31L), listOf(detail.likeCount, detail.coinCount, detail.favoriteCount))
+            c.tripleAction()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals(1, calls["triple"])
+            assertEquals(2, calls["relation"])
+            assertNull(calls["add"])
+            assertNull(calls["like"])
+        }
+    }
+
+    @Test fun failedTripleNeedsAnotherExplicitPressAfterLockExpires() {
+        signIn()
+        response = { url ->
+            if (url.pathSegments.last() == "triple" && calls["triple"] == 1)
+                """{"code":-1,"message":"三连失败"}""" else null
+        }
+        watching { c, player ->
+            c.tripleAction()
+            await { player().toastMessage == "三连失败" }
+            assertFalse(player().detail!!.isCoined)
+            c.tripleAction()
+            shadowOf(Looper.getMainLooper()).idleFor(java.time.Duration.ofSeconds(2))
+            assertEquals(1, calls["triple"])
+            c.tripleAction()
+            await { player().detail!!.isCoined }
+            assertEquals(2, calls["triple"])
+        }
+    }
+
+    @Test fun switchingPartsDuringRelationLoadInvalidatesConfirmedTriple() {
+        signIn()
+        val gate = CountDownLatch(1)
+        response = { url -> when (url.pathSegments.last()) {
+            "view" -> """{"code":0,"data":{"bvid":"BVone","title":"clip","aid":18,"pages":[{"cid":23},{"cid":24}]}}"""
+            "relation" -> {
+                gate.await(5, TimeUnit.SECONDS)
+                """{"code":0,"data":{"like":true,"coin":0}}"""
+            }
+            else -> null
+        } }
+        watching { c, player ->
+            try {
+                await { calls["relation"] == 1 }
+                c.tripleAction()
+                c.selectPart(1)
+                assertEquals(1, player().currentPartIndex)
+            } finally {
+                gate.countDown()
+            }
+            await { player().detail!!.isLiked }
+            assertNull(calls["triple"])
+        }
+    }
+
     @Test fun countsFollowTheirIcons() {
         signIn()
         watching { c, player ->
+            await { player().defaultFavorite != null }
             c.toggleFavorite()
             await { player().detail!!.isFavorited }
             assertEquals(31L, player().detail!!.favoriteCount)

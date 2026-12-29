@@ -21,7 +21,8 @@ internal class PlayerPartAssetsCoordinator(
     private val playback: PlaybackUpdates,
     private val playbackPositionMs: StateFlow<Long>,
 ) {
-    private var metadata: Deferred<PlayerMetadata>? = null
+    private var metadata: Deferred<PlayerMetadata?>? = null
+    val hasDanmaku get() = rawDanmaku.isNotEmpty()
     private var rawDanmaku = emptyList<DanmakuItem>()
     private var subtitleJob: Job? = null
     private var sponsorJob: Job? = null
@@ -68,20 +69,23 @@ internal class PlayerPartAssetsCoordinator(
 
     fun startMetadata(detail: VideoDetail, part: VideoPart) {
         metadataFailed = false
+        player { copy(subtitleMetadataLoading = true, subtitleLoadFailed = false) }
         // Fetch chapters and history even when subtitles are disabled.
         metadata = windowScope()?.async {
             try {
                 val result = api.fetchPlayerMetadata(detail.bvid, part.cid)
                 metadataFailed = false
                 // Known tracks keep the subtitle switch usable even while subtitles are turned off.
-                player { copy(chapters = result.chapters, subtitleAvailable = result.subtitleUrls.isNotEmpty()) }
+                player { copy(chapters = result.chapters, subtitleAvailable = result.subtitleUrls.isNotEmpty(),
+                    subtitleMetadataLoading = false) }
                 result
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
                 metadataFailed = true
                 diagnostic("player metadata", e)
-                PlayerMetadata()
+                player { copy(subtitleLoadFailed = true, subtitleMetadataLoading = false) }
+                null
             }
         }
     }
@@ -127,7 +131,7 @@ internal class PlayerPartAssetsCoordinator(
             } catch (e: CancellationException) {
                 throw e
             } catch (_: Exception) {
-                player { withToast("弹幕加载失败") }
+                player { copy(danmakuLoadFailed = true).withToast("弹幕加载失败") }
             } finally {
                 if (isActive) player { copy(danmakuLoading = false) }
             }
@@ -139,9 +143,9 @@ internal class PlayerPartAssetsCoordinator(
         val part = detail.parts.getOrNull(current.currentPartIndex) ?: return
         val scope = windowScope() ?: return
         if (danmakuJob?.isActive == true) return
-        player { copy(danmakuLoading = true) }
+        player { copy(danmakuLoading = true, danmakuLoadFailed = false) }
         loadDanmaku(scope, part.cid)
-        if (current.highEnergyCurve.isEmpty() && graphJob?.isActive != true) {
+        if (current.highEnergyCurve.isEmpty()) {
             startHighEnergyGraph(scope, detail, part, danmakuJob)
         }
     }
@@ -158,7 +162,8 @@ internal class PlayerPartAssetsCoordinator(
 
     fun loadExtras() {
         val video = current.detail ?: return
-        val cid = video.parts.getOrNull(current.currentPartIndex)?.cid ?: return
+        val part = current.currentPart ?: return
+        val cid = part.cid
         val scope = windowScope()
         val needSubtitles = settings.subtitlesEnabled || cuesRequested || current.audioOnlyMode ||
             (current.companionOpen && current.companionTab == CompanionTab.NOTES)
@@ -168,19 +173,8 @@ internal class PlayerPartAssetsCoordinator(
             player { copy(subtitleLoadFailed = false) }
             subtitleJob = scope?.launch {
                 try {
-                    val meta = if (metadataFailed || metadata == null) {
-                        api.fetchPlayerMetadata(video.bvid, cid).also { result ->
-                            metadataFailed = false
-                            player {
-                                copy(
-                                    chapters = result.chapters,
-                                    subtitleAvailable = result.subtitleUrls.isNotEmpty(),
-                                )
-                            }
-                        }
-                    } else {
-                        metadata?.await() ?: PlayerMetadata()
-                    }
+                    if (metadataFailed || metadata == null) startMetadata(video, part)
+                    val meta = metadata?.await() ?: error("字幕信息加载失败")
                     val tracks = meta.subtitleUrls
                     val cues = api.fetchSubtitles(tracks)
                     timeline.cues = cues
@@ -226,6 +220,9 @@ internal class PlayerPartAssetsCoordinator(
 
     private fun publishDanmaku(items: List<DanmakuItem>) {
         rawDanmaku = items
-        player { copy(danmakuList = filterDanmaku(rawDanmaku, danmakuSettings)) }
+        player {
+            val filtered = filterDanmaku(rawDanmaku, danmakuSettings)
+            copy(danmakuList = filtered, danmakuFilteredEmpty = hasDanmaku && filtered.isEmpty())
+        }
     }
 }

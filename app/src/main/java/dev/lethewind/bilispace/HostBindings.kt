@@ -174,7 +174,7 @@ internal fun MainBrowseUiState.toUiV2Extra(
 internal fun BiliSpaceActions.toUiV2Callbacks(
     onSettingsBeforeUpdate: (UiAppSettings) -> Unit = {},
     allowDetachedPlayerWindow: Boolean = true,
-    onSkipSponsorSegment: () -> Unit = ::skipSponsorOrToggle,
+    onSkipSponsorSegment: () -> Unit = ::skipSponsorSegment,
     onEnterCinemaStage: () -> Unit = ::enterCinemaStage,
     onVideo3dModeChange: (UiVideo3dMode) -> Unit = { mode -> setVideo3dMode(mode.toModel()) },
 ): UiV2Callbacks = UiV2Callbacks(

@@ -57,7 +57,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.AppSettings
@@ -178,7 +177,6 @@ fun SettingsView(
                 onConfirmingResetChange = { resetConfirming = it },
                 onReset = {
                     actions.resetSettingsToDefault()
-                    onSettingsChange(UiAppSettings())
                 },
             )
         }
@@ -207,7 +205,8 @@ fun SettingsView(
 
 @Composable
 private fun AppearanceGroup(settings: UiAppSettings, onChange: (UiAppSettings) -> Unit) {
-    SettingsGroupCard(icon = R.drawable.ic_bili_appearance, title = "外观与显示", subtitle = "外观与「影院调暗」相互独立") {
+    val dimming = if (BuildConfig.FLAVOR == "compat3d") "环境调暗" else "影院调暗"
+    SettingsGroupCard(icon = R.drawable.ic_bili_appearance, title = "外观与显示", subtitle = "外观与「$dimming」相互独立") {
         SettingLabel(title = "外观模式", description = settings.appearanceMode.hint)
         Spacer(Modifier.height(10.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapMin), modifier = Modifier.fillMaxWidth()) {
@@ -547,14 +546,7 @@ private fun AccountStorageGroup(
                 Column(Modifier.weight(1f)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(text = user.name, style = BiliType.subtitle(), color = palette.primaryInk, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (user.level > 0) {
-                            Spacer(Modifier.width(8.dp))
-                            BiliLevelBadge(user.level)
-                        }
-                        if (user.isVip) {
-                            Spacer(Modifier.width(6.dp))
-                            BiliPill(text = user.vipLabel.ifBlank { "大会员" }, container = palette.pinkSoft, content = palette.pinkInk)
-                        }
+                        AccountBadges(user)
                     }
                     Text(text = "UID ${user.mid}", style = BiliType.meta(), color = palette.tertiaryInk, maxLines = 1)
                 }
@@ -680,7 +672,7 @@ private fun AccountStorageGroup(
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(BiliTokens.GapCozy))
-            BiliPill("旗舰版", container = palette.pinkSoft, content = palette.pinkInk, style = BiliType.tooltip())
+            BiliPill("旗舰版", container = palette.controlFill, content = palette.primaryInk, style = BiliType.tooltip())
         }
     }
 }
@@ -713,8 +705,8 @@ private fun SettingsGroupCard(
             .padding(horizontal = 24.dp, vertical = 20.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(bottom = 12.dp)) {
-            Box(Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(palette.pinkSoft), contentAlignment = Alignment.Center) {
-                BiliIcon(icon, tint = palette.pink, size = 20.dp)
+            Box(Modifier.size(36.dp).clip(RoundedCornerShape(11.dp)).background(palette.controlFill), contentAlignment = Alignment.Center) {
+                BiliIcon(icon, tint = palette.primaryInk, size = 20.dp)
             }
             Spacer(Modifier.width(12.dp))
             Text(text = title, style = BiliType.title(), color = palette.primaryInk)
@@ -847,8 +839,8 @@ private fun AppearanceTile(mode: UiAppearanceMode, selected: Boolean, onClick: (
     Column(
         modifier = modifier
             .clip(shape)
-            .background(if (selected) current.pinkSoft else current.controlFill)
-            .border(if (selected) 2.dp else 1.dp, if (selected) current.pink else current.hairline, shape)
+            .background(if (selected) current.selectFill else current.controlFill)
+            .then(if (selected) Modifier.border(1.5.dp, current.primaryInk.copy(alpha = .55f), shape) else Modifier)
             .semantics { this.selected = selected }
             .biliClickable(radius = BiliTokens.CardRadius + 4.dp, cue = BiliCue.Select, role = Role.RadioButton, onClick = onClick)
             .padding(12.dp),
@@ -873,7 +865,7 @@ private fun AppearanceTile(mode: UiAppearanceMode, selected: Boolean, onClick: (
                 Box(Modifier.width(14.dp).fillMaxHeight().clip(RoundedCornerShape(5.dp)).background(preview.railGlass))
                 repeat(3) {
                     Column(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(5.dp)).background(preview.cardSurface).padding(4.dp)) {
-                        Box(Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(3.dp)).background(preview.pink.copy(alpha = 0.55f)))
+                        Box(Modifier.fillMaxWidth().weight(1f).clip(RoundedCornerShape(3.dp)).background(Brush.linearGradient(BiliGradients.PreviewCover)))
                         Spacer(Modifier.height(3.dp))
                         Box(Modifier.fillMaxWidth(0.85f).height(3.dp).background(preview.primaryInk))
                         Spacer(Modifier.height(2.dp))

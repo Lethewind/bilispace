@@ -102,6 +102,30 @@ class AudioLoopControllerTest : PlaybackControllerFixture() {
         assertNull(ui.error)
     }
 
+    @Test fun volumePreviewRollbackMuteAndWarmHandoffAreLocalToThePlayer() {
+        start(warm = true)
+        controller.setPlayerVolume(.4f)
+        controller.setPlayerVolume(.2f, preview = true)
+        assertEquals(.2f, decoder.volume)
+        assertEquals(.4f, ui.playerVolume)
+        controller.setPlayerVolume(ui.playerVolume, preview = true)
+        controller.setPlayerVolume(Float.NaN)
+        assertEquals(.4f, decoder.volume)
+        controller.toggleMute()
+        decoder.play = false
+        controller.selectQuality(80)
+        awaitStream()
+        assertEquals(0f, decoder.volume)
+        controller.toggleMute()
+        assertEquals(.4f, decoder.volume)
+        controller.setPlayerVolume(.1f, preview = true)
+        controller.selectPart(1)
+        awaitStream()
+        assertEquals("Changing parts cancels the unfinished gesture", .4f, decoder.volume)
+        controller.setPlayerVolume(2f)
+        assertEquals(1f, decoder.volume)
+    }
+
     @Test fun mutedWarmHandoffKeepsLoopAndUnmuteRestoresVolume() {
         start(warm = true)
         controller.toggleMute()

@@ -194,6 +194,116 @@ class PlayerInteractionStabilityTest : VisualWindowTest() {
         tap("发弹幕")
     }
 
+    @Test fun episodeWithNoUploaderHidesSpaceAndFollowUntilValid() {
+        val author = "真实投稿人"
+        data.player = data.player.copy(isPlaying = false, inMainWindow = true, companionOpen = true,
+            detail = data.player.detail!!.copy(authorMid = 0, authorName = author))
+        player(embedded = true) {
+            assertTrue(texts("关注").isEmpty())
+            assertTrue(texts(author).isEmpty())
+            data.player = data.player.copy(detail = data.player.detail!!.copy(authorMid = 7),
+                relationStatus = RelationStatus.RETRY)
+            settle()
+            text(author)
+            assertTrue(texts("关注").isEmpty())
+            data.player = data.player.copy(relationStatus = RelationStatus.READY)
+            settle()
+            text("关注")
+            text(author)
+        }
+    }
+
+    @Test fun countdownPreventsQuickJumpUntilCancelled() {
+        data.player = data.player.copy(isPlaying = false, upNextVideo = data.cards.first(), upNextCountdownSec = 4)
+        player {
+            tap("03:00")
+            assertTrue(texts("精准空降").isEmpty())
+            data.player = data.player.copy(upNextVideo = null, upNextCountdownSec = null)
+            settle()
+            tap("03:00")
+            text("精准空降")
+        }
+    }
+
+    @Test fun changingViewerDropsCommentAndDanmakuDraftsOnTheSameVideo() {
+        data.player = data.player.copy(isPlaying = false, inMainWindow = true, companionOpen = true,
+            companionTab = CompanionTab.COMMENTS, accountMid = 7)
+        player(embedded = true) {
+            tap("热评")
+            type("只属于第一个账号")
+            data.player = data.player.copy(accountMid = 8)
+            settle()
+            assertEquals("", typed())
+            tap(icon("关闭详情").boundsInRoot.center)
+            settle(600)
+            composer()
+            type("只属于第二个账号")
+            data.player = data.player.copy(accountMid = 9)
+            settle()
+            composer()
+            assertEquals("", typed())
+        }
+    }
+
+    @Test fun duplicateCidPartRowsStayDistinctAndSelectOriginalIndex() {
+        val selections = mutableListOf<Int>()
+        data.player = data.player.copy(companionOpen = true, companionTab = CompanionTab.PARTS,
+            detail = data.player.detail!!.copy(season = null, parts = listOf(
+                VideoPart(23, 1, "第一条", 120),
+                VideoPart(23, 2, "重复标识", 120),
+                VideoPart(24, 3, "第三条", 120),
+            )))
+        val partActions = object : BiliSpaceActions by actions {
+            override fun selectPart(index: Int) { selections += index }
+        }
+        window({
+            BiliSpatialTheme(UiAppearanceMode.DARK) {
+                Box(Modifier.size(460.dp, 760.dp)) { CompanionPanel(data.player, partActions, data.callbacks) }
+            }
+        }) {
+            tap("第一条")
+            assertTrue(selections.isEmpty())
+            tap("重复标识")
+            tap("第三条")
+            assertEquals(listOf(1, 2), selections)
+            data.player = data.player.copy(error = "重试")
+            settle()
+            tap("第一条")
+            assertEquals(0, selections.last())
+        }
+    }
+
+    @Test fun menusRespectMissingDetailCoinQuotaAndSeekLimits() {
+        fun common(action: MoreMenuAction) = commonMenu(data.player, data.cinema, ControlLayout.Wide)
+            .flatMap { it.items }.single { it.action == action }
+        data.player = data.player.copy(detail = data.player.detail!!.copy(coinsGiven = 1, coinLimit = 2, isCoined = true))
+        assertEquals("再投 1 枚", common(MoreMenuAction.Coin).label)
+        data.player = data.player.copy(detail = data.player.detail!!.copy(coinsGiven = 2))
+        assertFalse(common(MoreMenuAction.Coin).enabled)
+        data.player = data.player.copy(detail = null, canSeek = false)
+        for (action in listOf(MoreMenuAction.Compose, MoreMenuAction.QuickNote, MoreMenuAction.Storyboard)) {
+            assertFalse(common(action).enabled)
+        }
+        data.player = data.player.copy(canSeek = true, durationMs = 1_000L)
+        assertFalse(toolsMenu(data.player, data.cinema, AppSettings(), ControlLayout.Wide)
+            .flatMap { it.items }.single { it.action == MoreMenuAction.AbLoop }.enabled)
+    }
+
+    @Test fun failedDetailOffersRetryAndOnlyAResolvedPartOffersQualitySwitching() {
+        val video = data.player.detail!!
+        data.player = data.player.copy(detail = null, error = "视频加载失败", isPlaying = false)
+        player {
+            text("重试")
+            assertTrue(texts("切换清晰度").isEmpty())
+            data.player = data.player.copy(detail = video.copy(parts = emptyList()))
+            settle()
+            assertTrue(texts("切换清晰度").isEmpty())
+            data.player = data.player.copy(detail = video)
+            settle()
+            text("切换清晰度")
+        }
+    }
+
     @Test fun aRejectedDanmakuIsStillThereWhenTheComposerReopens() {
         data.player = data.player.copy(isPlaying = false)
         player {
@@ -258,6 +368,13 @@ class PlayerInteractionStabilityTest : VisualWindowTest() {
             data.player = data.player.copy(danmakuLoading = false)
             settle()
             text("暂无弹幕")
+            assertTrue(generateSequence(text("定位当前")) { it.parent }.any {
+                it.config.contains(SemanticsProperties.Disabled)
+            })
+            data.player = data.player.copy(danmakuFilteredEmpty = true)
+            settle()
+            text("弹幕已被过滤，请调整弹幕设置")
+            assertTrue(texts("重试").isEmpty())
             data.player = data.player.copy(comments = emptyList(), detail = null)
             tap("热评")
             assertTrue(texts("还没有评论，快来抢沙发").isEmpty())
@@ -285,8 +402,11 @@ class PlayerInteractionStabilityTest : VisualWindowTest() {
         data.player = data.player.copy(isPlaying = false)
         val auto = mutableStateOf(true)
         window({
-            PlayerCinemaWindow(data.player, actions, videoSurface = {}, v2 = data.cinema.copy(sponsorBlockAutoSkip = auto.value),
-                v2Callbacks = UiV2Callbacks(onSkipSponsorSegment = { auto.value = !auto.value }))
+            val menuActions = object : BiliSpaceActions by actions {
+                override fun toggleSponsorBlock() { auto.value = !auto.value }
+            }
+            PlayerCinemaWindow(data.player, menuActions, videoSurface = {}, v2 = data.cinema.copy(sponsorBlockAutoSkip = auto.value),
+                v2Callbacks = UiV2Callbacks(onSkipSponsorSegment = { error("菜单不应跳转片段") }))
         }) {
             tap(icon("更多功能").boundsInRoot.center)
             tap("画面与工具")

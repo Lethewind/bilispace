@@ -32,7 +32,6 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
@@ -133,12 +132,13 @@ internal fun CinemaControlBar(
                 abLoopEndMs = state.abLoopEndMs,
                 chapters = state.chapters,
                 energy = energy,
-                durationMs = if (state.canSeek) state.durationMs else 0L,
+                durationMs = if (state.seekable) state.durationMs else 0L,
                 bufferedMs = state.bufferedMs,
                 videoshot = v2.videoshot,
                 onPreview = onPreview,
                 onScrub = onInteraction,
                 quickJumpActive = activePanel == CinemaPanel.QuickJump,
+                quickJumpEnabled = state.upNextVideo == null,
                 source = state.detail?.bvid to state.currentPartIndex,
                 onQuickJump = { onTogglePanel(CinemaPanel.QuickJump) },
                 onSeek = { target ->
@@ -162,7 +162,7 @@ internal fun CinemaControlBar(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (wide) SpatialTooltipIconButton(
-                label = "后退 10 秒", icon = R.drawable.ic_bili_rewind,
+                enabled = state.seekable, label = "后退 10 秒", icon = R.drawable.ic_bili_rewind,
                 onClick = { actions.seekRelative(-10_000L); onInteraction() },
             )
             SpatialTooltipIconButton(
@@ -170,12 +170,12 @@ internal fun CinemaControlBar(
                 icon = if (state.playbackActive) R.drawable.ic_bili_pause else R.drawable.ic_bili_play,
                 modifier = Modifier.size(iconSize),
                 onClick = { actions.togglePlayPause(); onInteraction() },
-                container = palette.pink,
-                contentColor = Color.White,
+                container = palette.keyFill,
+                contentColor = palette.onKey,
                 iconSize = 28.dp,
             )
             if (wide) SpatialTooltipIconButton(
-                label = "前进 10 秒", icon = R.drawable.ic_bili_forward,
+                enabled = state.seekable, label = "前进 10 秒", icon = R.drawable.ic_bili_forward,
                 onClick = { actions.seekRelative(10_000L); onInteraction() },
             )
             if (!narrow) {
@@ -192,7 +192,7 @@ internal fun CinemaControlBar(
                     text = quality,
                     active = activePanel == CinemaPanel.Quality,
                     compact = narrow,
-                    contentDescription = "切换清晰度",
+                    contentDescription = "切换清晰度", enabled = state.hasPart,
                 ) { onTogglePanel(CinemaPanel.Quality) }
             }
             SpatialTooltipBox("播放倍速") {
@@ -216,7 +216,8 @@ internal fun CinemaControlBar(
                     label = "摊开看（G）",
                     icon = R.drawable.ic_bili_grid,
                     active = activePanel == CinemaPanel.Storyboard,
-                    onClick = { if (canOpenStoryboard(state)) onTogglePanel(CinemaPanel.Storyboard) },
+                    enabled = canOpenStoryboard(state),
+                    onClick = { onTogglePanel(CinemaPanel.Storyboard) },
                 )
             }
             if (wide) {
@@ -229,7 +230,7 @@ internal fun CinemaControlBar(
                     onClick = { actions.toggleAudioOnlyMode(); onInteraction() },
                 )
                 SpatialTooltipIconButton(
-                    label = "全屏影院环境",
+                    label = state.cinemaActionLabel,
                     icon = R.drawable.ic_bili_cinema,
                     active = if (BuildConfig.FLAVOR == "compat3d") state.theaterDimming else v2.theaterStageActive,
                     onClick = { v2Callbacks.onEnterCinemaStage(); onInteraction() },
@@ -252,7 +253,7 @@ private fun LikeQuickButton(state: PlayerUiState, actions: BiliSpaceActions, onI
     SpatialTooltipBox("点赞（长按三连）") {
         Box(
             Modifier.size(BiliTokens.HitMin).clip(CircleShape)
-                .background(if (liked) palette.pink.copy(alpha = .22f) else palette.controlFill)
+                .background(if (liked) palette.selectFill else palette.controlFill)
                 .likeGesture(state, { actions.toggleLike(); onInteraction() }, { actions.tripleAction(); onInteraction() }),
             contentAlignment = Alignment.Center,
         ) {
@@ -270,14 +271,9 @@ private fun MoreMenuButton(size: Dp, open: Boolean, hasActive: Boolean, onClick:
     val palette = LocalBiliPalette.current
     val label = if (open) "收起更多功能" else "更多功能"
     val bg = when {
-        open -> palette.pink.copy(alpha = 0.24f)
-        hasActive -> palette.blue.copy(alpha = 0.22f)
+        open -> palette.selectFill
+        hasActive -> palette.controlFillHover
         else -> palette.controlFill
-    }
-    val tint = when {
-        open -> palette.pink
-        hasActive -> palette.blue
-        else -> palette.primaryInk
     }
     SpatialTooltipBox(label) {
         Box(
@@ -292,13 +288,13 @@ private fun MoreMenuButton(size: Dp, open: Boolean, hasActive: Boolean, onClick:
                 .biliClickable(radius = BiliTokens.PillRadius, onClick = onClick),
             contentAlignment = Alignment.Center,
         ) {
-            BiliIcon(R.drawable.ic_bili_more, tint = tint, size = 24.dp, contentDescription = label)
+            BiliIcon(R.drawable.ic_bili_more, tint = palette.primaryInk, size = 24.dp, contentDescription = label)
             if (hasActive && !open) {
                 Box(
                     Modifier
                         .align(Alignment.TopEnd)
                         .padding(top = 10.dp, end = 10.dp)
-                        .size(7.dp)
+                        .size(6.dp)
                         .clip(CircleShape)
                         .background(palette.pink),
                 )
@@ -307,17 +303,28 @@ private fun MoreMenuButton(size: Dp, open: Boolean, hasActive: Boolean, onClick:
     }
 }
 
+internal val PlayerUiState.cinemaActionLabel: String
+    get() = when {
+        BuildConfig.FLAVOR != "compat3d" -> "全屏影院环境"
+        theaterDimming -> "退出环境调暗"
+        else -> "调暗播放环境"
+    }
+
 internal val PlayerUiState.watchLaterLabel: String
-    get() = if (isInWatchLater) "移出稍后再看" else "加入稍后再看"
+    get() = when {
+        !watchLaterSynced -> "同步稍后再看"
+        isInWatchLater -> "移出稍后再看"
+        else -> "加入稍后再看"
+    }
 
 @Composable
 private fun MuteButton(muted: Boolean, onClick: () -> Unit) {
     val palette = LocalBiliPalette.current
     val label = if (muted) "取消静音" else "静音"
-    val ink = if (muted) palette.pinkInk else palette.primaryInk
+    val ink = palette.primaryInk
     SpatialTooltipBox(label) {
         Box(
-            Modifier.size(52.dp).background(if (muted) palette.pinkSoft else palette.controlFill, CircleShape)
+            Modifier.size(52.dp).background(if (muted) palette.selectFill else palette.controlFill, CircleShape)
                 .semantics { contentDescription = label; selected = muted }
                 .biliClickable(BiliTokens.PillRadius, onClick = onClick),
             contentAlignment = Alignment.Center,
@@ -355,6 +362,7 @@ internal fun CapsuleTextChip(
     blue: Boolean = false,
     compact: Boolean = false,
     contentDescription: String? = null,
+    enabled: Boolean = true,
     onClick: () -> Unit,
 ) {
     val palette = LocalBiliPalette.current
@@ -363,15 +371,15 @@ internal fun CapsuleTextChip(
             .heightIn(min = BiliTokens.HitMin)
             .widthIn(min = if (compact) 56.dp else 72.dp)
             .clip(RoundedCornerShape(BiliTokens.PillRadius))
-            .background(if (blue) palette.blueSoft else if (active) palette.pink.copy(alpha = 0.22f) else palette.controlFill)
+            .background(if (blue) palette.blueSoft else if (active) palette.selectFill else palette.controlFill)
             .semantics {
                 selected = active
                 if (contentDescription != null) this.contentDescription = contentDescription
             }
-            .biliClickable(radius = BiliTokens.PillRadius, onClick = onClick)
+            .biliClickable(radius = BiliTokens.PillRadius, enabled = enabled, onClick = onClick)
             .padding(horizontal = if (compact) 4.dp else 8.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(text = text, style = BiliType.mono(), color = if (blue) palette.blueInk else if (active) palette.pinkInk else palette.primaryInk, maxLines = 1)
+        Text(text = text, style = BiliType.mono(), color = if (blue) palette.blueInk else palette.primaryInk, maxLines = 1)
     }
 }

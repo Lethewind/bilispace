@@ -22,6 +22,7 @@ private fun VideoDetail.nextEpisode(): VideoCard? {
     val index = episodes.indexOfFirst { it.bvid == bvid }
     if (index < 0) return null
     val next = episodes.getOrNull(index + 1) ?: return null
+    if (next.episodeId > 0) return season.episodeCard(next)
     return VideoCard(next.bvid, next.aid, next.cid, next.title, next.coverUrl,
         authorName, authorFaceUrl, authorMid, durationSec = next.durationSec)
 }

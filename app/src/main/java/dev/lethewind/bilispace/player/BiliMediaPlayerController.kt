@@ -15,23 +15,28 @@ import dev.lethewind.bilispace.model.VideoAspectMode
 import dev.lethewind.bilispace.state.diagnostic
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
+import java.util.function.BooleanSupplier
 import kotlin.math.abs
+
+internal class QualitySwitchUnavailable : Exception()
 
 /** Owned by one cinema window. All operations, including release, run on the main thread. */
 class BiliMediaPlayerController internal constructor(
     cookies: BiliCookieStore,
-    private val createPlayer: () -> ExoPlayer,
+    createPlayer: (SpatialBinauralAudioProcessor) -> ExoPlayer,
     private val allowWarmSwitch: Boolean,
     private val x86Emulator: Boolean,
+    tablesReady: BooleanSupplier = BooleanSupplier { true },
     private val onEnded: () -> Unit,
 ) {
     internal constructor(
         cookies: BiliCookieStore, createPlayer: () -> ExoPlayer, allowWarmSwitch: Boolean, onEnded: () -> Unit,
-    ) : this(cookies, createPlayer, allowWarmSwitch, isX86EmulatorHost, onEnded)
+    ) : this(cookies, { createPlayer() }, allowWarmSwitch, isX86EmulatorHost, onEnded = onEnded)
 
     constructor(context: Context, cookies: BiliCookieStore, onEnded: () -> Unit) : this(
         cookies, playerFactory(context.applicationContext),
-        context.getSystemService(ActivityManager::class.java)?.isLowRamDevice != true, onEnded,
+        context.getSystemService(ActivityManager::class.java)?.isLowRamDevice != true, isX86EmulatorHost,
+        AcousticTables.prepare(context.applicationContext), onEnded,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -43,16 +48,26 @@ class BiliMediaPlayerController internal constructor(
     internal var avcFallbacks = AvcFallbacks()
     internal var streamRefresher: (suspend (StreamRefreshRequest) -> PlayStreamInfo?)? = null
     private var muted = false
+    private var volumeLevel = 1f
+    private val outputVolume get() = if (muted) 0f else volumeLevel
     private var released = false
     private val output = VideoOutput()
     private val mutableSize = MutableStateFlow(VideoSize.UNKNOWN)
     val videoSize = mutableSize.asStateFlow()
-    private var player = createPlayer()
+    private val audio = PlayerAudioRouter(createPlayer, tablesReady)
+    internal val headPoseSink: HeadPoseSink get() = audio
+    private var player = audio.create()
     private var activeListener: Player.Listener? = null
     private var refreshJob: Job? = null
 
     init {
-        attachListener(player)
+        try {
+            audio.activate(player)
+            attachListener(player)
+        } catch (e: RuntimeException) {
+            audio.release(player)
+            throw e
+        }
         scope.launch {
             while (isActive) {
                 publish(tick = true)
@@ -142,7 +157,7 @@ class BiliMediaPlayerController internal constructor(
 
         override fun onPlayerError(error: PlaybackException) {
             if (!isActiveOwner() || recovery.sources.isEmpty()) return
-            diagnostic("playback", error)
+            diagnostic("playback errorCode=${error.errorCode}", error)
             recovery.clearStallTimer()
             val loadGen = recovery.currentLoadId
             postForSource { sourceGen -> handlePlayerError(error, sourceGen, loadGen) }
@@ -259,22 +274,25 @@ class BiliMediaPlayerController internal constructor(
         recovery.markDecoderRebuilt()
         val old = player
         try {
-            val next = createPlayer()
+            val next = audio.create()
             try {
                 detachListener(old)
                 next.playbackParameters = old.playbackParameters
-                if (muted) next.volume = 0f
+                if (outputVolume != 1f) next.volume = outputVolume
                 old.clearVideoSurface()
+                audio.activate(next)
                 output.bind(next)
                 attachListener(next)
                 player = next
             } catch (e: RuntimeException) {
-                next.releaseSafely()
+                audio.activate(old)
+                output.forget(next)
+                audio.release(next)
                 attachListener(old)
                 output.bind(old)
                 throw e
             }
-            old.releaseSafely()
+            audio.release(old)
             prepare(position, play)
             return true
         } catch (e: RuntimeException) {
@@ -305,17 +323,19 @@ class BiliMediaPlayerController internal constructor(
         // Keep the old track audible while the replacement buffers. If the device cannot
         // allocate a second decoder, fall back to reusing the current one at the live position.
         var warmError: PlaybackException? = null
-        val swapped = switching && allowWarmSwitch && supportsSecondDecoder(player.videoFormat?.sampleMimeType) &&
-            warmSwitch(plan.sources.first().urls, id) { warmError = it }
+        val warmIndex = if (switching && allowWarmSwitch && supportsSecondDecoder(player.videoFormat?.sampleMimeType)) {
+            prepareWarmSource(plan, id) { warmError = it }
+        } else null
         ensureLoading(id)
         val refreshMeta = StreamRefreshRequest(info.bvid, info.cid, plan.quality, preferHevc, preferHiResAudio, null)
-        recovery.commitPlan(plan, refreshMeta, resetBudget = true, advanceSource = swapped)
+        recovery.commitPlan(plan, refreshMeta, resetBudget = true, advanceSource = warmIndex != null)
         statsCollector.clear()
-        if (!swapped) {
+        if (warmIndex == null) {
             // A second decoder may simply be busy. Only skip a track on a format failure.
             warmError?.let { recovery.applyWarmSwitchFormatFallback(it, avcFallbacks) }
             prepare(if (switching) player.currentPosition else startMs, !switching || player.playWhenReady)
         } else {
+            recovery.selectSource(warmIndex)
             checkAudioSelection()
             publish()
         }
@@ -325,6 +345,49 @@ class BiliMediaPlayerController internal constructor(
     private suspend fun ensureLoading(id: Long) {
         currentCoroutineContext().ensureActive()
         if (released || !recovery.isLoadCurrent(id)) throw CancellationException("Playback load expired")
+    }
+
+    /** Only commit a new plan after its decoder takes ownership. In particular, an
+     * eight-second prepare timeout must not restart the working source on the slow CDN. */
+    private suspend fun prepareWarmSource(
+        plan: BuiltStreamPlan, id: Long, onColdFallback: (PlaybackException) -> Unit,
+    ): Int? {
+        val old = player
+        var index = 0
+        var candidates = recovery.sourcesFor(plan)
+        while (true) {
+            var failure: PlaybackException? = null
+            var audioMissing = false
+            val source = candidates[index]
+            val start = SystemClock.elapsedRealtime()
+            val swapped = warmSwitch(source.urls, id, onMissingAudio = { audioMissing = true }) { failure = it }
+            ensureLoading(id)
+            diagnostic("warmSwitch qn=${plan.quality} index=$index committed=$swapped " +
+                "elapsedMs=${SystemClock.elapsedRealtime() - start} errorCode=${failure?.errorCode ?: 0}")
+            if (swapped) return index
+            // Single-decoder devices and an already failed source still need the cold path.
+            if (old !== player || recovery.currentSource == null || !canPlay() ||
+                failure?.errorCode == PlaybackException.ERROR_CODE_DECODER_INIT_FAILED
+            ) {
+                failure?.let(onColdFallback)
+                return null
+            }
+            val alternate = failure?.let { recovery.retryParser(candidates, index, plan.streamKey, it) }
+            if (alternate != null) {
+                candidates = alternate
+                continue
+            }
+            // After the same-URL parser retry, allow at most one other source.
+            if (index != 0 || candidates.size == 1) break
+            index = when {
+                audioMissing || failure?.isAudioFailure() == true -> candidates.indexOfFirst { it.fallbackAudio }
+                failure?.isVideoFormatFailure() == true -> candidates.indexOfFirst { it.videoTrack != source.videoTrack }
+                else -> 1
+            }
+            if (index <= 0) break
+        }
+        diagnostic("warmSwitch retained previous source")
+        throw QualitySwitchUnavailable()
     }
 
     private suspend fun awaitWarmReady(
@@ -338,10 +401,10 @@ class BiliMediaPlayerController internal constructor(
     } ?: false
 
     private suspend fun warmSwitch(
-        source: DashStreamSelector.Source, id: Long, onError: (PlaybackException) -> Unit,
+        source: DashStreamSelector.Source, id: Long, onMissingAudio: () -> Unit, onError: (PlaybackException) -> Unit,
     ): Boolean {
         val next = try {
-            createPlayer()
+            audio.create()
         } catch (e: RuntimeException) {
             diagnostic("decoder unavailable", e)
             return false
@@ -361,7 +424,10 @@ class BiliMediaPlayerController internal constructor(
             // A codec flush failure can replace and release old while next buffers.
             if (player !== old) return false
             next.playerError?.let { onError(it); return false }
-            if (!ready) return false
+            if (!ready) {
+                diagnostic("warmSwitch not ready phase=prepare state=${next.playbackState}")
+                return false
+            }
             // Compute catchup wall-clock timeout from remaining media distance / speed so slow
             // playback speeds (e.g. 0.5x) do not time out prematurely before catching up.
             val catchupSpeed = old.playbackParameters.speed.takeIf { it.isFinite() && it > 0f } ?: 1f
@@ -393,7 +459,10 @@ class BiliMediaPlayerController internal constructor(
                 ensureLoading(id)
                 if (player !== old) return false
                 next.playerError?.let { onError(it); return false }
-                if (!seekReady) return false
+                if (!seekReady) {
+                    diagnostic("warmSwitch not ready phase=seek")
+                    return false
+                }
 
                 val oldNow = old.currentPosition
                 val nextNow = next.currentPosition
@@ -417,7 +486,10 @@ class BiliMediaPlayerController internal constructor(
                     ensureLoading(id)
                     if (player !== old) return false
                     next.playerError?.let { onError(it); return false }
-                    if (!calibratedReady) return false
+                    if (!calibratedReady) {
+                        diagnostic("warmSwitch not ready phase=calibration")
+                        return false
+                    }
 
                     val oldAfter = old.currentPosition
                     val nextAfter = next.currentPosition
@@ -439,6 +511,11 @@ class BiliMediaPlayerController internal constructor(
             } else target
             // Never swap surface or release old unless candidate is genuinely READY at handoff time.
             if (player !== old || next.playerError != null || next.playbackState != Player.STATE_READY) return false
+            if (source.audio != null && !next.currentTracks.isTypeSelected(C.TRACK_TYPE_AUDIO)) {
+                diagnostic("warmSwitch not ready phase=audio")
+                onMissingAudio()
+                return false
+            }
             val play = old.playWhenReady
             next.playbackParameters = old.playbackParameters
             // Commit ownership only after all fallible binding steps. On failure,
@@ -447,9 +524,10 @@ class BiliMediaPlayerController internal constructor(
             detachListener(old)
             old.pause()
             old.clearVideoSurface()
+            audio.activate(next)
             output.bind(next)
             // Read mute at handoff, since it can change while the new decoder buffers.
-            if (muted) next.volume = 0f
+            if (outputVolume != 1f) next.volume = outputVolume
             next.playWhenReady = play
             val nextListener = attachListener(next)
             player = next
@@ -466,9 +544,11 @@ class BiliMediaPlayerController internal constructor(
             return player === next
         } finally {
             if (player === next) {
-                old.releaseSafely()
+                audio.release(old)
             } else {
-                next.releaseSafely()
+                if (restorePlay != null && !released) audio.activate(old)
+                output.forget(next)
+                audio.release(next)
                 if (restorePlay != null && !released) {
                     attachListener(old)
                     old.playWhenReady = restorePlay
@@ -485,6 +565,7 @@ class BiliMediaPlayerController internal constructor(
         cancelRefreshJob()
         recovery.awaitFirstProgress(target)
         recovery.advanceSourceId()
+        output.beginSource(player)
         player.setMediaSource(sourceBuilder.createMediaSource(source.urls), target)
         player.playWhenReady = play
         player.prepare()
@@ -498,6 +579,7 @@ class BiliMediaPlayerController internal constructor(
         statsCollector.clear()
         player.stop()
         player.clearMediaItems()
+        output.beginSource(player)
         publish()
     }
 
@@ -543,7 +625,15 @@ class BiliMediaPlayerController internal constructor(
     fun setMuted(muted: Boolean) {
         if (released || this.muted == muted) return
         this.muted = muted
-        player.volume = if (muted) 0f else 1f
+        player.volume = outputVolume
+    }
+
+    fun setPlayerVolume(level: Float) {
+        if (released || !level.isFinite()) return
+        val value = level.coerceIn(0f, 1f)
+        if (value == volumeLevel) return
+        volumeLevel = value
+        player.volume = outputVolume
     }
 
     fun setSpeed(speed: Float) {
@@ -589,6 +679,15 @@ class BiliMediaPlayerController internal constructor(
         output.attachSurface(player, surface)
     }
 
+    internal fun ownsSurface(surface: Surface) = !released && surface.isValid && output.owns(player, surface)
+
+    internal fun cinemaVideo(surface: Surface, requirePanelFrame: Boolean = false) =
+        output.sample(player, surface, requirePanelFrame)
+
+    internal fun cinemaPanelUpdated(surface: Surface) {
+        if (!released) output.panelUpdated(player, surface)
+    }
+
     fun detachSurface(surface: Surface) {
         if (!released) output.detachSurface(player, surface)
     }
@@ -605,7 +704,7 @@ class BiliMediaPlayerController internal constructor(
             output.clear(player)
             detachListener(player)
         } finally {
-            player.releaseSafely()
+            audio.releaseAll()
         }
     }
 

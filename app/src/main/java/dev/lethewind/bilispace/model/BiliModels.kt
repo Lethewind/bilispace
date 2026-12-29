@@ -50,7 +50,7 @@ enum class VideoCategory(val label: String, val rid: Int) {
 
 @kotlinx.serialization.Serializable
 data class AppSettings(
-    val appearanceMode: AppearanceMode = AppearanceMode.SYSTEM,
+    val appearanceMode: AppearanceMode = AppearanceMode.DARK,
     val gridColumns: Int = 4,
     val detachedPlayerWindow: Boolean = false,
     val defaultQualityQn: Int = 80,
@@ -89,6 +89,7 @@ enum class LibrarySubTab(val label: String) {
     WATCH_LATER("稍后再看"),
     FAVORITES("收藏夹"),
     FOLLOWINGS("关注 UP"),
+    BANGUMI("追番"),
 }
 
 enum class LibraryViewMode(val label: String) {
@@ -116,6 +117,32 @@ data class FollowedUploader(
     val officialVerifyDesc: String = "",
 )
 
+@kotlinx.serialization.Serializable
+data class FollowedSeason(
+    val id: Long,
+    val title: String,
+    val cover: String,
+    val type: Int = 1,
+    val update: String = "",
+    val progress: String = "",
+    val episodeId: Long = 0,
+    val positionSec: Int = 0,
+    val checkpointMs: Long = 0,
+) {
+    val category get() = if (type == 4) "国创" else "番剧"
+
+    // Allow several heartbeat intervals for the server to catch up after closing an episode.
+    internal fun recentCheckpoint(now: Long = System.currentTimeMillis()) =
+        checkpointMs > 0 && now - checkpointMs in 0L..120_000L
+
+    internal fun withLocalProgress(local: FollowedSeason?): FollowedSeason {
+        if (local == null || local.id != id || local.checkpointMs <= 0) return this
+        if (episodeId > 0 && !local.recentCheckpoint()) return this
+        return copy(progress = local.progress, episodeId = local.episodeId,
+            positionSec = local.positionSec, checkpointMs = local.checkpointMs)
+    }
+}
+
 data class VideoSeasonEpisode(
     val bvid: String,
     val aid: Long = 0L,
@@ -123,13 +150,22 @@ data class VideoSeasonEpisode(
     val title: String,
     val coverUrl: String = "",
     val durationSec: Int = 0,
+    val episodeId: Long = 0,
 )
 
 data class VideoSeason(
     val id: Long,
     val title: String,
     val episodes: List<VideoSeasonEpisode> = emptyList(),
-)
+    val follow: FollowedSeason? = null,
+) {
+    fun episodeCard(episode: VideoSeasonEpisode, progressSec: Int = 0) = VideoCard(
+        bvid = episode.bvid, aid = episode.aid, cid = episode.cid,
+        title = "$title · ${episode.title}", coverUrl = episode.coverUrl,
+        authorName = follow?.category.orEmpty(), durationSec = episode.durationSec,
+        progressSec = progressSec, episodeId = episode.episodeId, pgcSeason = this,
+    )
+}
 
 enum class CompanionTab(val label: String) {
     PARTS("选集"),
@@ -149,6 +185,7 @@ data class UserProfile(
     val coins: Double = 0.0,
 )
 
+@kotlinx.serialization.Serializable
 data class VideoCard(
     val bvid: String,
     val aid: Long = 0L,
@@ -164,6 +201,9 @@ data class VideoCard(
     val pubDateSec: Long = 0L,
     val badgeText: String = "",
     val progressSec: Int = 0,
+    val episodeId: Long = 0,
+    val watched: Boolean = false,
+    @kotlinx.serialization.Transient val pgcSeason: VideoSeason? = null,
 )
 
 data class VideoChapter(
@@ -205,7 +245,16 @@ data class VideoDetail(
     val isFollowing: Boolean = false,
     val season: VideoSeason? = null,
     val tags: List<String> = emptyList(),
-)
+    val coinsGiven: Int = if (isCoined) 1 else 0,
+    val coinLimit: Int = 1,
+) {
+    val canGiveCoin: Boolean get() = coinsGiven < coinLimit
+    val coinLabel: String get() = when {
+        !canGiveCoin -> "已投满 ${coinsGiven} 枚"
+        coinsGiven > 0 -> "再投 1 枚"
+        else -> "投币"
+    }
+}
 
 data class PlaybackStats(
     val resolution: String = "",
@@ -275,7 +324,16 @@ data class DanmakuSettings(
     val maxOnScreen: Int = 48,
     val blockKeywords: List<String> = emptyList(),
     val showColor: Boolean = true,
-)
+    val protectPicture: Boolean = false,
+    /** Wrap the lines around a curved cinema screen. Off keeps them on the flat panel. */
+    val curved: Boolean = true,
+) {
+    val screenLimit get() = maxOnScreen.coerceIn(1, MAX_ON_SCREEN)
+
+    companion object {
+        const val MAX_ON_SCREEN = 200
+    }
+}
 
 data class CommentItem(
     val rpid: Long,
@@ -305,7 +363,16 @@ data class FavoriteFolderOption(
     val title: String,
     val mediaCount: Int = 0,
     val containsVideo: Boolean = false,
+    val isDefault: Boolean = false,
+    val membershipKnown: Boolean = true,
 )
+
+internal fun List<FavoriteFolderOption>.defaultFolder() =
+    singleOrNull { it.isDefault }?.takeIf { it.membershipKnown }
+
+enum class RelationStatus { GUEST, LOADING, READY, RETRY }
+
+data class NoteSubmission(val bvid: String, val cid: Long, val text: String, val id: String = java.util.UUID.randomUUID().toString())
 
 data class FavoriteFolder(val id: Long = 0L, val title: String = "", val mediaCount: Int = 0)
 
@@ -358,9 +425,11 @@ data class PlayerUiState(
     val subtitlesEnabled: Boolean = true,
     val subtitleText: String = "",
     val subtitleAvailable: Boolean = false,
+    val subtitleMetadataLoading: Boolean = false,
     val videoshot: VideoshotInfo? = null,
     val sponsorBlockEnabled: Boolean = true,
     val theaterStageActive: Boolean = false,
+    val cinemaPending: Boolean = false,
     val gestureSession: Long = 0L,
     val canSeek: Boolean = true,
     val video3dMode: Video3dMode = Video3dMode.MONO,
@@ -383,6 +452,14 @@ data class PlayerUiState(
     val commentSending: Boolean = false,
     val favoritePickerVisible: Boolean = false,
     val favoritePickerLoading: Boolean = false,
+    val favoriteSaving: Boolean = false,
+    val defaultFavorite: FavoriteFolderOption? = null,
+    val relationStatus: RelationStatus = RelationStatus.GUEST,
+    val accountMid: Long? = null,
+    val awaitingAccountPlay: Boolean = false,
+    val watchLaterSynced: Boolean = true,
+    val danmakuLoadFailed: Boolean = false,
+    val danmakuFilteredEmpty: Boolean = false,
     val favoritePickerFolders: List<FavoriteFolderOption> = emptyList(),
     val playbackLoopMode: PlaybackLoopMode = PlaybackLoopMode.AUTO_NEXT,
     val sleepTimerOption: SleepTimerOption = SleepTimerOption.OFF,
@@ -391,6 +468,7 @@ data class PlayerUiState(
     val statsOverlayVisible: Boolean = false,
     val playbackStats: PlaybackStats = PlaybackStats(),
     val isMuted: Boolean = false,
+    val playerVolume: Float = 1f,
     val abLoopStartMs: Long? = null,
     val abLoopEndMs: Long? = null,
     val isMirrored: Boolean = false,
@@ -409,10 +487,24 @@ data class PlayerUiState(
     /** True when subtitle download failed so callers can offer retry instead of claiming no subtitles. */
     val subtitleLoadFailed: Boolean = false,
     val videoNotes: List<VideoNote> = emptyList(),
-    /** Increments only when a note save succeeds, so SubtitleNotesPanel keeps the remark draft on failure. */
+    val savedSubmission: NoteSubmission? = null,
     val notesSaved: Int = 0,
     val noteSaveError: String? = null,
 ) {
+    val currentPart get() = detail?.parts?.getOrNull(currentPartIndex)
+    val hasPart get() = (currentPart?.cid ?: 0) > 0
+    val seekable get() = canSeek && durationMs > 0 && error == null && !awaitingAccountPlay
+    val canSetLoop get() = seekable && durationMs > 1_000L
+    val canInteract get() = relationStatus == RelationStatus.READY || relationStatus == RelationStatus.GUEST
+    val favoriteLabel get() = when {
+        relationStatus == RelationStatus.GUEST -> "收藏"
+        defaultFavorite == null -> "选择收藏夹"
+        defaultFavorite.containsVideo -> "移出默认夹"
+        else -> "加入默认夹"
+    }
+    /** Back and lifecycle guards cover the handoff. Only theaterStageActive hides the window video. */
+    val cinemaSessionActive: Boolean get() = cinemaPending || theaterStageActive
+
     /** What the play button means. Rebuffering does not turn "pause" into "play". */
     val playbackActive: Boolean get() = isPlaying || isBuffering && playWhenReady
 
@@ -432,10 +524,21 @@ data class MainBrowseUiState(
     val dynamicLoading: Boolean = false,
     val searchQuery: String = "",
     val hotKeywords: List<String> = emptyList(),
+    val hotKeywordsLoading: Boolean = false,
+    val hotKeywordsFailed: Boolean = false,
+    val upProfileFailed: Boolean = false,
+    val watchLaterSynced: Boolean = false,
+    val libraryAppendFailed: Boolean = false,
+    val libraryHasMore: Boolean = false,
     val searchResults: List<VideoCard> = emptyList(),
     val searchLoading: Boolean = false,
     val librarySubTab: LibrarySubTab = LibrarySubTab.HISTORY,
     val historyItems: List<VideoCard> = emptyList(),
+    val historyKeyword: String = "",
+    val historyMatches: List<VideoCard> = emptyList(),
+    val followedSeasons: List<FollowedSeason> = emptyList(),
+    val selectedSeason: VideoSeason? = null,
+    val loadingSeasonId: Long? = null,
     val watchLaterItems: List<VideoCard> = emptyList(),
     val favFolders: List<FavFolder> = emptyList(),
     val selectedFavFolderId: Long? = null,
@@ -480,17 +583,21 @@ interface BiliSpaceActions {
     fun toggleAudioOnlyMode() = Unit
     fun setAudioOnlyMode(enabled: Boolean) = Unit
     fun captureSubtitleNote(remark: String = "", positionMsOverride: Long? = null, subtitleOverride: String? = null) = Unit
+    fun submitNote(submission: NoteSubmission) = captureSubtitleNote(submission.text)
+    fun retryRelation() = Unit
+    fun retryUpProfile() = Unit
     fun deleteVideoNote(noteId: String) = Unit
     fun jumpToNote(note: VideoNote) = jumpToTimestamp(note.positionMs)
     fun jumpChapter(delta: Int) = Unit
     fun toggleMute() = Unit
+    fun setPlayerVolume(level: Float, preview: Boolean = false) = Unit
     fun setAbLoopPoint() = Unit
     fun clearAbLoop() = Unit
     fun setTemporarySpeed(speed: Float?) = Unit
     fun selectSearchDuration(duration: SearchDuration) = Unit
     fun selectUpSpaceOrder(order: UpSpaceOrder) = Unit
     fun toggleFollowUpSpace() = Unit
-    fun skipSponsorOrToggle() = toggleSponsorBlock()
+    fun skipSponsorSegment() = Unit
     fun toggleCardWatchLater(card: VideoCard) = Unit
     fun resetSettingsToDefault() = Unit
     fun cycleVideoAspectMode() = Unit
@@ -504,6 +611,10 @@ interface BiliSpaceActions {
     fun setSleepTimer(option: SleepTimerOption) = Unit
     fun removeFromWatchLater(aid: Long, bvid: String = "") = Unit
     fun clearWatchedFromWatchLater() = Unit
+    fun clearWatchLater() = Unit
+    fun searchHistory(keyword: String) = Unit
+    fun openSeason(season: FollowedSeason, resume: Boolean) = Unit
+    fun dismissSeason() = Unit
     fun deleteLocalHistory(bvid: String) = Unit
     fun restoreLocalHistory(entry: LocalHistoryEntry) = Unit
     fun clearLocalHistory() = Unit

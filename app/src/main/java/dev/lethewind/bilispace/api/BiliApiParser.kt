@@ -46,7 +46,7 @@ internal object BiliApiParser {
         if (code != 0 && !(allowGuest && code == -101)) {
             throw BiliApiException(code, root.s("message", "msg").ifBlank { "请求失败 ($code)" })
         }
-        return root["data"] ?: JsonNull
+        return root["data"]?.takeUnless { it == JsonNull } ?: root["result"] ?: JsonNull
     }
 
     fun user(data: JsonObject): UserProfile? {
@@ -105,7 +105,9 @@ internal object BiliApiParser {
         val row = it.obj()
         val id = row.n("id")
         if (id <= 0) null else FavoriteFolderOption(
-            id, row.s("title"), row.n("media_count").toInt().coerceAtLeast(0), row.n("fav_state") == 1L,
+            id, row.s("title"), row.n("media_count").toInt().coerceAtLeast(0), row.flag("fav_state"),
+            isDefault = row.flag("is_default") || ("is_default" !in row && row.s("title") == "默认收藏夹"),
+            membershipKnown = row.s("fav_state") in setOf("1", "0", "true", "false"),
         )
     }.distinctBy { it.id }
 
@@ -153,7 +155,8 @@ internal object BiliApiParser {
             danmakuCount = if (stat.isEmpty()) v.n("video_review") else stat.n("danmaku", "dm"),
             pubDateSec = v.n("pubdate", "pubtime", "created").takeIf { it > 0 } ?: owner.n("pub_ts"),
             badgeText = v["badge"].obj().s("text").ifBlank { v["rcmd_reason"].obj().s("content") },
-            progressSec = v.n("progress").coerceAtLeast(0).toInt(),
+            watched = v.n("progress") < 0 || duration > 0 && v.n("progress") >= duration,
+            progressSec = v.n("progress").coerceIn(0, Int.MAX_VALUE.toLong()).toInt(),
         )
     }
 
@@ -176,6 +179,7 @@ internal object BiliApiParser {
             stat.n("like"), stat.n("coin"), stat.n("favorite"), stat.n("share"), parts,
             v.flag("is_liked"), v.flag("is_coined"), v.flag("is_favorited"),
             season = season(v["ugc_season"].obj()),
+            coinLimit = if (v.n("copyright") == 1L) 2 else 1,
         )
     }
 
@@ -284,12 +288,14 @@ data class ArchiveRelation(
     val coined: Boolean = false,
     val favorited: Boolean = false,
     val following: Boolean = false,
+    val coinsGiven: Int = if (coined) 1 else 0,
 ) {
     fun applyTo(detail: VideoDetail) = detail.copy(
-        isLiked = liked, isCoined = coined, isFavorited = favorited, isFollowing = following,
+        isLiked = liked, isCoined = coined, coinsGiven = coinsGiven, isFavorited = favorited, isFollowing = following,
     )
 }
 
 internal fun relation(data: JsonObject) = ArchiveRelation(
     data.flag("like"), data.n("coin") > 0 || data.flag("coin"), data.flag("favorite"), data.flag("attention"),
+    coinsGiven = if (data.flag("coin")) 1 else data.n("coin").coerceIn(0L, Int.MAX_VALUE.toLong()).toInt(),
 )

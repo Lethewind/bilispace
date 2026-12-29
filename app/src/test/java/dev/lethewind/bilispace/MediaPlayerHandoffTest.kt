@@ -5,12 +5,15 @@ package dev.lethewind.bilispace
 import android.app.Application
 import android.graphics.SurfaceTexture
 import android.os.Looper
+import android.os.SystemClock
 import android.view.Surface
 import android.view.View.MeasureSpec
 import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.ui.AspectRatioFrameLayout
+import dev.lethewind.bilispace.cinema.*
 import dev.lethewind.bilispace.api.BiliApiClient
 import dev.lethewind.bilispace.api.BiliCookieStore
 import dev.lethewind.bilispace.model.DashStream
@@ -53,6 +56,7 @@ class MediaPlayerHandoffTest {
         var suppressed = false
         var stops = 0
         var duration = 9000L
+        var seekable = false
         var video: Format? = null
         var audio: Format? = null
         var size = VideoSize(7680, 2160)
@@ -64,11 +68,17 @@ class MediaPlayerHandoffTest {
         var binds = 0
         var rejectBinding = false
         var listener: Player.Listener? = null
+        var analytics: AnalyticsListener? = null
         var target: Surface? = null
+        var rateStrategy = C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS
 
         val player = Proxy.newProxyInstance(ExoPlayer::class.java.classLoader, arrayOf(ExoPlayer::class.java)) { _, method, args ->
             check(releases == 0) { "Call after release: ${method.name}" }
             when (method.name) {
+                "getVideoChangeFrameRateStrategy" -> rateStrategy
+                "setVideoChangeFrameRateStrategy" -> rateStrategy = args.single() as Int
+                "addAnalyticsListener" -> { analytics = args.single() as AnalyticsListener; Unit }
+                "removeAnalyticsListener" -> { if (analytics === args.single()) analytics = null; Unit }
                 "addListener" -> { listener = args.single() as Player.Listener; Unit }
                 "removeListener" -> { listener = null; Unit }
                 "getCurrentPosition" -> position
@@ -85,7 +95,7 @@ class MediaPlayerHandoffTest {
                 "getPlayWhenReady" -> play
                 "setPlayWhenReady" -> { play = args.single() as Boolean; Unit }
                 "isPlaying" -> reportPlaying && play && state == Player.STATE_READY
-                "isCurrentMediaItemSeekable" -> false
+                "isCurrentMediaItemSeekable" -> seekable
                 "setPlaybackSpeed" -> Unit
                 "seekTo" -> {
                     seeks.add(args.single() as Long)
@@ -122,7 +132,12 @@ class MediaPlayerHandoffTest {
 
     private fun withPlayback(test: (BiliSpaceController, Decoder) -> Unit) {
         val decoder = Decoder().apply { reportPlaying = true }
-        val offline = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
+        // An early failure could overtake openVideo on a busy machine and leave a load error in the state.
+        val finished = java.util.concurrent.CountDownLatch(1)
+        val offline = OkHttpClient.Builder().addInterceptor {
+            finished.await()
+            throw IOException("offline")
+        }.build()
         val controller = BiliSpaceController(RuntimeEnvironment.getApplication(),
             mediaFactory = { _, store, ended -> BiliMediaPlayerController(store, { decoder.player }, false, ended) },
         ) { BiliApiClient(it, offline) }
@@ -131,6 +146,7 @@ class MediaPlayerHandoffTest {
             assertTrue(controller.state.value.player.isPlaying)
             test(controller, decoder)
         } finally {
+            finished.countDown()
             controller.closePlayer()
         }
     }
@@ -215,6 +231,10 @@ class MediaPlayerHandoffTest {
     }
 
     @Test fun jumpClampsSeekAndFormatsTheActualTarget() = withPlayback { c, decoder ->
+        c.jumpToTimestamp(500)
+        assertTrue(decoder.seeks.isEmpty())
+        decoder.seekable = true
+        checkNotNull(decoder.listener).onEvents(decoder.player, Player.Events(FlagSet.Builder().build()))
         c.windowActions.jumpToTimestamp(-300)
         assertEquals("已空降至 00:00", c.state.value.player.toastMessage)
         c.jumpToTimestamp(12345)
@@ -222,8 +242,8 @@ class MediaPlayerHandoffTest {
         decoder.duration = 0L
         checkNotNull(decoder.listener).onEvents(decoder.player, Player.Events(FlagSet.Builder().build()))
         c.jumpToTimestamp(3_723_999)
-        assertEquals("已空降至 1:02:03", c.state.value.player.toastMessage)
-        assertEquals(listOf(0L, 9000L, 3_723_999L), decoder.seeks)
+        assertEquals("当前视频暂时无法定位", c.state.value.player.toastMessage)
+        assertEquals(listOf(0L, 9000L), decoder.seeks)
     }
 
     @Test fun manualPauseTenMsBeforeStopNeverPlaysFromStaleSnapshot() = withPlayback { controller, decoder ->
@@ -337,6 +357,35 @@ class MediaPlayerHandoffTest {
             media.release()
         }
         assertEquals(1, next.releases)
+    }
+
+    @Test fun oldDecoderFrameCannotConfirmNewDecoderUsingTheSameStageSurface() = runTest {
+        val old = Decoder().apply { reportPlaying = true }
+        val next = Decoder().apply { reportPlaying = true }
+        val players = listOf(old, next).iterator()
+        val media = BiliMediaPlayerController(cookies, { players.next().player }, true) {}
+        val texture = SurfaceTexture(0)
+        val target = Surface(texture)
+        val event = AnalyticsListener.EventTime(
+            0, Timeline.EMPTY, 0, null, 0, Timeline.EMPTY, 0, null, 0, 0,
+        )
+        try {
+            media.attachSurface(target)
+            val staleListener = checkNotNull(old.analytics)
+            val generation = media.cinemaVideo(target).generation
+            media.load(info, 80, switching = true)
+            assertSame(target, next.target)
+            assertNull(old.analytics)
+            assertNotEquals(generation, media.cinemaVideo(target).generation)
+            staleListener.onRenderedFirstFrame(event, target, SystemClock.elapsedRealtime())
+            assertEquals(CinemaVideoStatus.PlayingWithoutFrame, media.cinemaVideo(target).status)
+            checkNotNull(next.analytics).onRenderedFirstFrame(event, target, SystemClock.elapsedRealtime())
+            assertEquals(CinemaVideoStatus.VideoReady, media.cinemaVideo(target).status)
+        } finally {
+            media.release()
+            target.release()
+            texture.release()
+        }
     }
 
     @Test fun rejectedBindingReleasesCandidateAndRestoresOldDecoder() = runTest {
@@ -703,6 +752,13 @@ class MediaPlayerHandoffTest {
             decoder.listener!!.onPlayerError(PlaybackException("extractor",
                 IllegalStateException(IndexOutOfBoundsException()), PlaybackException.ERROR_CODE_UNSPECIFIED))
             shadowOf(Looper.getMainLooper()).idle()
+            // First the same picture through Media3, then another codec.
+            assertEquals("HEVC", codec())
+            assertEquals(125L, decoder.starts.last())
+            assertNull(media.playback.value.error)
+            decoder.listener!!.onPlayerError(PlaybackException("extractor",
+                IllegalStateException(IndexOutOfBoundsException()), PlaybackException.ERROR_CODE_UNSPECIFIED))
+            shadowOf(Looper.getMainLooper()).idle()
             assertEquals("H.264", codec())
             assertEquals(125L, decoder.starts.last())
             assertFalse(decoder.play)
@@ -735,8 +791,12 @@ class MediaPlayerHandoffTest {
         ))
         try {
             media.load(streams, 120, preferHiResAudio = true)
-            decoder.listener!!.onPlayerError(PlaybackException("video", null,
-                PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED))
+            val malformed = PlaybackException("video", null, PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED)
+            decoder.listener!!.onPlayerError(malformed)
+            shadowOf(Looper.getMainLooper()).idle()
+            assertEquals("HEVC", media.playback.value.formatStats.videoCodec)
+            assertEquals("Hi-Res FLAC", media.playback.value.formatStats.audioCodec)
+            decoder.listener!!.onPlayerError(malformed)
             shadowOf(Looper.getMainLooper()).idle()
             assertEquals("H.264", media.playback.value.formatStats.videoCodec)
             assertEquals("Hi-Res FLAC", media.playback.value.formatStats.audioCodec)
@@ -837,6 +897,191 @@ class MediaPlayerHandoffTest {
         }
     }
 
+    @Test fun panelNeedsBothDecodedAndConsumedFramesAndDiscardsStaleViewsAndSources() {
+        val decoder = Decoder().apply { reportPlaying = true }
+        val media = BiliMediaPlayerController(cookies, { decoder.player }, false) {}
+        val first = SurfaceTexture(0)
+        val second = SurfaceTexture(1)
+        val event = AnalyticsListener.EventTime(0, Timeline.EMPTY, 0, null, 0, Timeline.EMPTY, 0, null, 0, 0)
+        val detached = mutableListOf<Surface>()
+        val view = CinemaPanelView(
+            RuntimeEnvironment.getApplication(), media::attachSurface, media::cinemaPanelUpdated,
+            detached = {
+                assertTrue(it.isValid)
+                detached += it
+                media.detachSurface(it)
+            },
+            failed = { throw it },
+        )
+        fun frame(surface: Surface) {
+            checkNotNull(decoder.analytics).onRenderedFirstFrame(event, surface, SystemClock.elapsedRealtime())
+        }
+        fun sample(surface: Surface) = media.cinemaVideo(surface, requirePanelFrame = true).status
+        try {
+            view.onSurfaceTextureAvailable(first, 2560, 1440)
+            assertEquals(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF, decoder.rateStrategy)
+            val original = checkNotNull(decoder.target)
+            frame(original)
+            assertEquals(CinemaVideoStatus.PlayingWithoutFrame, sample(original))
+            view.onSurfaceTextureUpdated(first)
+            assertEquals(CinemaVideoStatus.VideoReady, sample(original))
+            media.stop()
+            view.onSurfaceTextureUpdated(first)
+            assertEquals(CinemaVideoStatus.PlayingWithoutFrame, sample(original))
+            assertEquals(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF, decoder.rateStrategy)
+            frame(original)
+            assertEquals(CinemaVideoStatus.VideoReady, sample(original))
+            view.onSurfaceTextureAvailable(second, 2560, 1440)
+            val replacement = checkNotNull(decoder.target)
+            assertFalse(original.isValid)
+            view.onSurfaceTextureDestroyed(first)
+            view.onSurfaceTextureUpdated(first)
+            media.cinemaPanelUpdated(original)
+            frame(replacement)
+            assertEquals(CinemaVideoStatus.PlayingWithoutFrame, sample(replacement))
+            view.onSurfaceTextureUpdated(second)
+            assertEquals(CinemaVideoStatus.VideoReady, sample(replacement))
+            assertTrue(view.onSurfaceTextureDestroyed(second))
+            view.release()
+            assertEquals(listOf(original, replacement), detached)
+            assertEquals(CinemaVideoStatus.Detached, sample(replacement))
+            assertFalse(replacement.isValid)
+            assertEquals(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_ONLY_IF_SEAMLESS, decoder.rateStrategy)
+        } finally {
+            view.release()
+            media.release()
+            first.release()
+            second.release()
+        }
+    }
+
+    @Test fun cinemaFramesMatchDecoderSurfaceAndPartEvenWhenAHandleIsReused() {
+        val decoder = Decoder().apply { reportPlaying = true }
+        val media = BiliMediaPlayerController(cookies, { decoder.player }, false) {}
+        val texture = SurfaceTexture(0)
+        val first = Surface(texture)
+        val second = Surface(texture)
+        val event = AnalyticsListener.EventTime(
+            0, Timeline.EMPTY, 0, null, 0, Timeline.EMPTY, 0, null, 0, 0,
+        )
+        try {
+            media.attachSurface(first)
+            val old = checkNotNull(decoder.analytics)
+            val firstBinding = media.cinemaVideo(first)
+            assertEquals(CinemaVideoStatus.PlayingWithoutFrame, firstBinding.status)
+            old.onRenderedFirstFrame(event, second, SystemClock.elapsedRealtime())
+            assertEquals(firstBinding, media.cinemaVideo(first))
+            old.onRenderedFirstFrame(event, first, SystemClock.elapsedRealtime())
+            assertEquals(CinemaVideoStatus.VideoReady, media.cinemaVideo(first).status)
+            media.attachSurface(second)
+            val beforePart = checkNotNull(decoder.analytics)
+            val secondBinding = media.cinemaVideo(second)
+            assertNotEquals(firstBinding.generation, secondBinding.generation)
+            assertEquals(CinemaVideoStatus.Detached, media.cinemaVideo(first).status)
+            media.stop()
+            val part = checkNotNull(decoder.analytics)
+            assertNotEquals(secondBinding.generation, media.cinemaVideo(second).generation)
+            beforePart.onRenderedFirstFrame(event, second, SystemClock.elapsedRealtime())
+            part.onRenderedFirstFrame(event, second, -1)
+            assertEquals(CinemaVideoStatus.PlayingWithoutFrame, media.cinemaVideo(second).status)
+            decoder.play = false
+            val paused = media.cinemaVideo(second)
+            assertEquals(CinemaVideoStatus.Waiting, paused.status)
+            assertEquals(Player.STATE_READY, paused.playerState)
+            assertFalse(paused.playing)
+            decoder.play = true
+            decoder.state = Player.STATE_BUFFERING
+            val buffering = media.cinemaVideo(second)
+            assertEquals(CinemaVideoStatus.Waiting, buffering.status)
+            assertEquals(Player.STATE_BUFFERING, buffering.playerState)
+            assertFalse(buffering.playing)
+            part.onRenderedFirstFrame(event, second, SystemClock.elapsedRealtime())
+            assertEquals(CinemaVideoStatus.VideoReady, media.cinemaVideo(second).status)
+            media.detachSurface(second)
+            assertNull(decoder.analytics)
+            assertFalse(media.ownsSurface(second))
+        } finally {
+            media.release()
+            second.release()
+            first.release()
+            texture.release()
+        }
+    }
+
+    @Test fun openingKeepsWindowAndDuplicateEntryExplainsHowToCancelAndFinishingDefersRelease() {
+        val decoder = Decoder()
+        lateinit var stage: CinemaStageHost
+        val offline = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
+        val controller = BiliSpaceController(
+            context = RuntimeEnvironment.getApplication(),
+            mediaFactory = { _, store, ended -> BiliMediaPlayerController(store, { decoder.player }, false, ended) },
+            stageFactory = { _, sc, finished ->
+                CinemaStageHost(sc, finished, { awaitCancellation() }, {}).also { stage = it }
+            },
+        ) { BiliApiClient(it, offline) }
+        val owner = Any()
+        controller.launchCreated(owner)
+        try {
+            controller.openVideo(VideoCard("BVtest", title = "clip", coverUrl = "", authorName = ""))
+            controller.enterCinemaStage()
+            val pending = checkNotNull(stage.current)
+            controller.enterCinemaStage()
+            assertSame(pending, stage.current)
+            val state = controller.state.value.player
+            assertTrue(state.cinemaSessionActive)
+            assertFalse(state.theaterStageActive)
+            assertTrue(state.toastMessage.orEmpty().contains("取消"))
+            controller.launchFinished(owner)
+            assertEquals(0, decoder.releases)
+            controller.backLayers.dispatcher.onBackPressed()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(controller.hasCinemaSession)
+            assertEquals(1, decoder.releases)
+        } finally {
+            controller.closePlayer()
+        }
+    }
+
+    @Test fun finishingMinimizedLaunchActivityCannotKillCinemaOrReleaseDecoderOnReturn() {
+        val decoder = Decoder()
+        lateinit var host: CinemaStageHost
+        val offline = OkHttpClient.Builder().addInterceptor { throw IOException("offline") }.build()
+        val controller = BiliSpaceController(
+            context = RuntimeEnvironment.getApplication(),
+            mediaFactory = { _, store, ended -> BiliMediaPlayerController(store, { decoder.player }, false, ended) },
+            stageFactory = { _, scope, finished ->
+                CinemaStageHost(scope, finished, { CinemaOpenResult.Allowed }, {
+                    checkNotNull(host.current).onDisposed()
+                }).also { host = it }
+            },
+        ) { BiliApiClient(it, offline) }
+        val launchOwner = Any()
+        val stageOwner = Any()
+        controller.launchCreated(launchOwner)
+        try {
+            controller.openVideo(VideoCard("BVstage", title = "test", coverUrl = "", authorName = ""))
+            val player = controller.media
+            controller.enterCinemaStage()
+            val session = checkNotNull(host.current)
+            controller.claimCinemaSession(session.requestId, false, stageOwner)
+            shadowOf(Looper.getMainLooper()).idle()
+            controller.prepareCinemaWindows(session, stageOwner) { _, _ -> true }
+            session.onSceneReady { CinemaVideoSample(CinemaVideoStatus.VideoReady) }
+            shadowOf(Looper.getMainLooper()).idle()
+            assertTrue(controller.cinemaWindowsHidden.value)
+            controller.launchFinished(launchOwner)
+            assertTrue(controller.hasCinemaSession)
+            controller.exitCinemaStage()
+            shadowOf(Looper.getMainLooper()).idle()
+            assertFalse(controller.cinemaWindowsHidden.value)
+            assertFalse(controller.hasCinemaSession)
+            assertSame(player, controller.media)
+            assertEquals(0, decoder.releases)
+        } finally {
+            controller.closePlayer()
+        }
+    }
+
     @Test fun closePlayerWhileInCinemaStageDetachesPanelsBeforeReleasingMediaAndClosingStage() {
         val events = mutableListOf<String>()
         val decoder = Decoder().apply { reportPlaying = true }
@@ -853,10 +1098,10 @@ class MediaPlayerHandoffTest {
                 dev.lethewind.bilispace.cinema.CinemaStageHost(
                     scope = sc,
                     finished = finished,
-                    open = { mixed -> events.add("openStage:$mixed"); true },
+                    open = { events.add("openStage:${it.mixed}"); CinemaOpenResult.Allowed },
                     close = {
                         events.add("closeStage")
-                        stageHost.onDisposed()
+                        checkNotNull(stageHost.current).onDisposed()
                     },
                 ).also { stageHost = it }
             },
@@ -867,12 +1112,13 @@ class MediaPlayerHandoffTest {
             assertTrue(controller.state.value.player.inMainWindow)
 
             controller.enterCinemaStage()
-            val session = checkNotNull(dev.lethewind.bilispace.cinema.CinemaStageHost.sceneSession(false))
+            val session = checkNotNull(stageHost.current)
+            assertSame(session, controller.claimCinemaSession(session.requestId, false, Any()))
             session.retirePanels = {
                 events.add("retirePanels")
                 session.onPanelsDetached()
             }
-            session.onReady()
+            session.onSceneReady { CinemaVideoSample(CinemaVideoStatus.VideoReady) }
             shadowOf(Looper.getMainLooper()).idle()
             assertTrue(controller.state.value.player.theaterStageActive)
 
@@ -940,10 +1186,10 @@ class MediaPlayerHandoffTest {
                 dev.lethewind.bilispace.cinema.CinemaStageHost(
                     scope = sc,
                     finished = finished,
-                    open = { mixed -> events.add("openStage:$mixed"); true },
+                    open = { events.add("openStage:${it.mixed}"); CinemaOpenResult.Allowed },
                     close = {
                         events.add("closeStage")
-                        stageHost.onDisposed()
+                        checkNotNull(stageHost.current).onDisposed()
                     },
                 ).also { stageHost = it }
             },
@@ -951,8 +1197,9 @@ class MediaPlayerHandoffTest {
         try {
             controller.openVideo(VideoCard("BVep1", title = "ep1", coverUrl = "", authorName = ""))
             controller.enterCinemaStage()
-            val session = checkNotNull(dev.lethewind.bilispace.cinema.CinemaStageHost.sceneSession(false))
-            session.onReady()
+            val session = checkNotNull(stageHost.current)
+            assertSame(session, controller.claimCinemaSession(session.requestId, false, Any()))
+            session.onSceneReady { CinemaVideoSample(CinemaVideoStatus.VideoReady) }
             shadowOf(Looper.getMainLooper()).idle()
             assertTrue(controller.state.value.player.theaterStageActive)
 
@@ -960,7 +1207,8 @@ class MediaPlayerHandoffTest {
             val firstMedia = controller.media
             controller.openVideo(VideoCard("BVep2", title = "ep2", coverUrl = "", authorName = ""))
             shadowOf(Looper.getMainLooper()).idle()
-            assertTrue("Stage must stay active across episode switch", controller.state.value.player.theaterStageActive)
+            assertTrue("Stage must stay active across episode switch", controller.state.value.player.cinemaSessionActive)
+            assertFalse("The new engine still owes its first frame", controller.state.value.player.theaterStageActive)
             assertNotSame(firstMedia, controller.media)
             assertEquals(1, decoders.first().releases)
             assertEquals(listOf("openStage:false"), events)

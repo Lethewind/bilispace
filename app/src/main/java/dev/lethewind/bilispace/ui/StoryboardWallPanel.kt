@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -56,6 +57,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
@@ -108,7 +110,7 @@ internal fun storyboardDurationMs(state: PlayerUiState): Long = state.durationMs
     ?: (state.detail?.parts?.getOrNull(state.currentPartIndex)?.durationSec?.times(1_000L) ?: 0L)
 
 internal fun canOpenStoryboard(state: PlayerUiState): Boolean =
-    state.detail != null && state.error == null && state.canSeek && storyboardDurationMs(state) > 0
+    state.hasPart && state.seekable
 
 /** Rotation and scale of one column of the wall; the outer columns turn towards the viewer. */
 internal data class ArcTransform(val rotationY: Float, val scale: Float)
@@ -120,7 +122,7 @@ internal fun arcTransform(column: Int, columns: Int): ArcTransform {
 }
 
 private const val MaxArcDegrees = 24f
-private val MinCardWidth = 148.dp
+private val MinCardWidth = 190.dp
 
 private data class StoryboardSearchResult(
     val query: String = "",
@@ -244,7 +246,7 @@ internal fun StoryboardWallPanel(
         }
         value = StoryboardSearchResult(query = query, hits = computed)
     }
-    val hits = searchResult.hits
+    val hits = searchResult.hits.takeIf { searchResult.query == query }.orEmpty()
     val searching = terms.isNotEmpty()
     val searchPending = searching && searchResult.query != query
     val onlyHits = session.onlyHits && hits.isNotEmpty()
@@ -274,7 +276,7 @@ internal fun StoryboardWallPanel(
     Column(
         modifier
             .fillMaxSize()
-            .background(Color.Black.copy(alpha = 0.96f))
+            .background(Brush.verticalGradient(listOf(Color(0xFF08090C), Color(0xFF13151B))))
             // Nothing below may react to a tap or drag that lands on the wall.
             .pointerInput(Unit) { detectTapGestures { focusManager.clearFocus() } }
             // Bubbled shortcuts: a focused text field takes G/A first; ESC and KEYCODE_BACK are handled by modalFocusAndEscape.
@@ -296,13 +298,13 @@ internal fun StoryboardWallPanel(
             }
             .modalFocusAndEscape(onDismiss = onClose, requester = focus)
             .semantics { contentDescription = "摊开看画面墙" }
-            .padding(horizontal = 16.dp, vertical = 10.dp),
+            .padding(horizontal = 20.dp, vertical = 14.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             Row(
                 Modifier.weight(1f).height(BiliTokens.HitCompact).background(palette.controlFill, CircleShape)
-                    .padding(horizontal = 16.dp),
+                    .padding(start = 18.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
             ) {
@@ -345,18 +347,6 @@ internal fun StoryboardWallPanel(
                 BiliIcon(R.drawable.ic_bili_close, tint = palette.primaryInk, size = 20.dp)
             }
         }
-        if (topics.isNotEmpty()) {
-            Row(
-                Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                topics.forEach { topic ->
-                    Chip(topic, selected = session.query == topic) {
-                        session.query = if (session.query == topic) "" else topic
-                    }
-                }
-            }
-        }
         val status = when {
             searchPending -> "搜索中…"
             searching && hits.isNotEmpty() -> "命中 ${StoryboardWallPlanner.hitCards(moments, hits).size} 处 · 点亮的画面从那句话开始播"
@@ -370,11 +360,16 @@ internal fun StoryboardWallPanel(
             !hasFrames -> "这个视频没有缩略图，按时间和章节摊开"
             else -> "摊开 ${cards.size} 个画面 · 点哪跳哪"
         }
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
+        val topicChips: @Composable (Modifier) -> Unit = { slot ->
+            Row(slot.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                topics.forEach { topic ->
+                    Chip(topic, selected = session.query == topic) {
+                        session.query = if (session.query == topic) "" else topic
+                    }
+                }
+            }
+        }
+        val statusLine: @Composable () -> Unit = {
             Label(status, BiliType.caption(), palette.secondaryInk)
             if (subtitleLoadFailed) {
                 Chip("重试字幕", selected = false) { request() }
@@ -386,6 +381,21 @@ internal fun StoryboardWallPanel(
                 }
             }
         }
+        // Topics and status share a line wherever both fit. The frames get the height back.
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val stacked = maxWidth < 860.dp && topics.isNotEmpty()
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (stacked) topicChips(Modifier.fillMaxWidth())
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    if (!stacked && topics.isNotEmpty()) topicChips(Modifier.weight(1f))
+                    statusLine()
+                }
+            }
+        }
 
         BoxWithConstraints(Modifier.fillMaxWidth().weight(1f)) {
             val columns = (maxWidth / MinCardWidth).toInt().coerceIn(2, 8)
@@ -393,9 +403,9 @@ internal fun StoryboardWallPanel(
                 columns = GridCells.Fixed(columns),
                 state = gridState,
                 modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
+                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(14.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp),
             ) {
                 itemsIndexed(cards, key = { _, card -> card.moment.timeMs }) { index, card ->
                     val summary = remember(card.moment.timeMs, cues, moments, durationMs) {
@@ -417,8 +427,10 @@ internal fun StoryboardWallPanel(
                             BiliImageCache.retryFailed()
                         },
                     ) {
-                        onJump(card.targetMs)
-                        if (!session.keepOpen) onClose()
+                        if (!searchPending && session.query == query) {
+                            onJump(card.targetMs)
+                            if (!session.keepOpen) onClose()
+                        }
                     }
                 }
             }
@@ -441,7 +453,7 @@ private fun WallCard(
     val palette = LocalBiliPalette.current
     val hit = card.hit
     val alpha by animateFloatAsState(if (dimmed) 0.32f else 1f, tween(CinemaTokens.MotionMs), label = "storyboard-dim")
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(14.dp)
     val time = formatPlaybackTime(card.targetMs)
     val title = card.moment.chapterTitle
     Column(
@@ -455,22 +467,22 @@ private fun WallCard(
             }
             .then(
                 if (hit == null) Modifier
-                else Modifier.shadow(14.dp, shape, clip = false, ambientColor = palette.pink, spotColor = palette.pink),
+                else Modifier.shadow(14.dp, shape, clip = false, ambientColor = Color.White, spotColor = Color.White),
             )
-            .background(palette.controlFill, shape)
-            .then(if (hit == null) Modifier else Modifier.border(3.dp, palette.pink, shape))
+            .background(if (hit == null) Color.Transparent else Color(0xFF24262D), shape)
+            .then(if (hit == null) Modifier else Modifier.border(1.5.dp, Color.White.copy(alpha = .85f), shape))
             .semantics(mergeDescendants = true) {
                 contentDescription = listOf("画面 $time", title, hit?.excerpt.orEmpty())
                     .filter { it.isNotEmpty() }.joinToString("，")
                 selected = hit != null
                 if (playing) stateDescription = "正在播放"
             }
-            .biliClickable(radius = 12.dp, onClick = onClick)
+            .biliClickable(radius = 14.dp, onClick = onClick)
             .padding(4.dp),
-        verticalArrangement = Arrangement.spacedBy(3.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         if (videoshot != null) {
-            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(9.dp)).background(Color.Black)) {
+            Box(Modifier.fillMaxWidth().aspectRatio(16f / 9f).clip(RoundedCornerShape(10.dp)).background(Color.Black)) {
                 SpriteThumbnail(
                     videoshot = videoshot,
                     timeMs = card.targetMs,
@@ -478,9 +490,14 @@ private fun WallCard(
                     onFailed = onSpriteFailed,
                     onRetry = onRetrySprites,
                 )
+                Box(
+                    Modifier.align(Alignment.BottomCenter).fillMaxWidth().fillMaxHeight(.5f)
+                        .background(Brush.verticalGradient(*BiliMediaColors.CoverVignette)),
+                )
+                Box(Modifier.fillMaxSize().biliRimHighlight(Color.White.copy(alpha = .5f), 10.dp))
                 val badge = if (playing) "正在播放" else card.moment.source.label
-                if (badge.isNotEmpty()) Badge(badge, Modifier.align(Alignment.TopStart))
-                Badge(time, Modifier.align(Alignment.BottomEnd))
+                if (badge.isNotEmpty()) Badge(badge, lit = playing, Modifier.align(Alignment.TopStart))
+                Label(time, BiliType.caption(), Color.White, modifier = Modifier.align(Alignment.BottomEnd).padding(horizontal = 8.dp, vertical = 5.dp))
             }
         } else {
             Label(
@@ -491,11 +508,11 @@ private fun WallCard(
         }
         val caption = hit?.excerpt ?: title.ifEmpty { summary }
         // Fixed height keeps the rows of the wall level.
-        Box(Modifier.fillMaxWidth().height(if (videoshot != null) 36.dp else 54.dp)) {
+        Box(Modifier.fillMaxWidth().height(if (videoshot != null) 38.dp else 54.dp).padding(horizontal = 6.dp)) {
             Label(
                 (if (card.moreHits > 0) "+${card.moreHits} 处 · " else "") + caption,
                 BiliType.caption(),
-                if (hit != null) palette.pinkInk else palette.secondaryInk,
+                if (hit != null) palette.primaryInk else palette.secondaryInk,
                 maxLines = if (videoshot != null) 2 else 3,
             )
         }
@@ -585,17 +602,19 @@ private fun SpriteThumbnail(
                 .biliClickable(radius = 6.dp, onClick = onRetry)
                 .padding(horizontal = 6.dp, vertical = 2.dp),
         ) {
-            Label("重试", BiliType.caption(), palette.pinkInk)
+            Label("重试", BiliType.caption(), palette.primaryInk)
         }
     }
 }
 
 @Composable
-private fun Badge(text: String, modifier: Modifier) {
-    Box(
-        modifier.padding(4.dp).background(BiliMediaColors.Pill, RoundedCornerShape(6.dp))
-            .padding(horizontal = 5.dp, vertical = 1.dp),
+private fun Badge(text: String, lit: Boolean, modifier: Modifier) {
+    Row(
+        modifier.padding(6.dp).background(BiliMediaColors.CoverTag, CircleShape).padding(horizontal = 8.dp, vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp),
     ) {
+        if (lit) Box(Modifier.size(6.dp).background(BiliSpatialPalettes.Pink, CircleShape))
         Label(text, BiliType.caption(), Color.White)
     }
 }
@@ -605,7 +624,7 @@ private fun Chip(label: String, selected: Boolean, enabled: Boolean = true, onCl
     val palette = LocalBiliPalette.current
     Box(
         Modifier.heightIn(min = BiliTokens.HitCompact).widthIn(min = 56.dp)
-            .background(if (selected) palette.pink.copy(alpha = 0.28f) else palette.controlFill, CircleShape)
+            .background(if (selected) palette.selectFill else palette.controlFill, CircleShape)
             .semantics { this.selected = selected }
             .biliClickable(BiliTokens.PillRadius, enabled = enabled, onClick = onClick)
             .padding(horizontal = 12.dp),
@@ -615,8 +634,8 @@ private fun Chip(label: String, selected: Boolean, enabled: Boolean = true, onCl
             label, BiliType.meta(),
             when {
                 !enabled -> palette.secondaryInk.copy(alpha = 0.5f)
-                selected -> palette.pinkInk
-                else -> palette.primaryInk
+                selected -> palette.primaryInk
+                else -> palette.secondaryInk
             },
         )
     }
@@ -624,6 +643,6 @@ private fun Chip(label: String, selected: Boolean, enabled: Boolean = true, onCl
 
 /** Foundation text, so this file adds no platform UI dependency to the flat build. */
 @Composable
-private fun Label(text: String, style: TextStyle, color: Color, maxLines: Int = 1) {
-    BasicText(text, style = style.copy(color = color), maxLines = maxLines, overflow = TextOverflow.Ellipsis)
+private fun Label(text: String, style: TextStyle, color: Color, maxLines: Int = 1, modifier: Modifier = Modifier) {
+    BasicText(text, modifier = modifier, style = style.copy(color = color), maxLines = maxLines, overflow = TextOverflow.Ellipsis)
 }

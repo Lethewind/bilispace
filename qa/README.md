@@ -5,10 +5,10 @@
 
 ## 运行剧本
 
-`pico-qa` 在 PicoCU 仓库的 `bin/` 下，需要支持剧本 JSON v1 的版本。将 `PICO_QA_URL` 设为头显的完整服务地址（默认端口 `18768`），将 `PICO_QA_TOKEN_FILE` 设为本地授权文件的路径。
+`pico-qa` 在 PicoCU 仓库的 `bin/` 下，需要支持剧本 JSON v1 的版本。
 
 ```bash
-pico-qa replay --url "$PICO_QA_URL" --token-file "$PICO_QA_TOKEN_FILE" \
+pico-qa replay --url http://<头显地址>:18768 --token-file ~/.config/homewin-pico/picocu.token \
   --fail-fast --out /tmp/bilispace_report.html qa/bilispace_regression_flow.json
 ```
 

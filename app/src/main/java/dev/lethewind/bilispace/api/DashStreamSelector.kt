@@ -55,6 +55,7 @@ object DashStreamSelector {
         preferHiResAudio: Boolean = false,
         resuming: Boolean = false,
         x86Emulator: Boolean = false,
+        platformParserAvailable: Boolean = true,
         avcFallback: (Int) -> Boolean = { false },
     ): Selection {
         val videos = info.videoStreams.filter { it.urls().isNotEmpty() }
@@ -97,7 +98,8 @@ object DashStreamSelector {
             fun addPairs(sounds: List<String?>) {
                 for (track in tracks) {
                     val pictures = track.urls()
-                    val platformParser = affected && track.videoCodec == VideoCodec.HEVC
+                    // Media3 can index an empty VPS layer list before the first HEVC frame.
+                    val platformParser = platformParserAvailable && track.videoCodec == VideoCodec.HEVC
                     // Rotate both CDNs first, then try mixed pairs for a single failed track.
                     repeat(maxOf(pictures.size, sounds.size)) {
                         add(Source(pictures[it % pictures.size], sounds[it % sounds.size], platformParser))

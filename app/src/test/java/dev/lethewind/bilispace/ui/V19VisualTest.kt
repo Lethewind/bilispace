@@ -160,9 +160,9 @@ class V19VisualTest : VisualWindowTest() {
             capture("v19_split_tools_${view.width}x${view.height}", view.height, view.width)
             val expectedTools = listOf("播放与画面", "连播", "适应", "A-B", "镜像") +
                 (if (BuildConfig.FLAVOR == "compat3d") emptyList() else listOf("3D · 2D")) +
-                listOf("影院调暗", "跳过片头", "跳过片尾", "跳过恰饭", "工具与帮助", "定时", "统计", "扫码接力", "手势指南")
+                listOf(if (BuildConfig.FLAVOR == "compat3d") "环境调暗" else "影院调暗", "跳过片头", "跳过片尾", "跳过恰饭", "工具与帮助", "定时", "统计", "扫码接力", "手势指南")
             expectedTools.forEach { singleLine(it) }
-            if (compact) singleLine("全屏影院")
+            if (compact && BuildConfig.FLAVOR != "compat3d") singleLine("全屏影院")
             assertTrue(text("工具与帮助").boundsInRoot.top > text("跳过恰饭").boundsInRoot.bottom)
             val baseline = compositions
             repeat(4) {

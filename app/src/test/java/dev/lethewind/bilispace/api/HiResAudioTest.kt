@@ -27,7 +27,9 @@ class HiResAudioTest {
         val selected = DashStreamSelector.select(info, preferHevc = false, preferHiResAudio = true)
         assertEquals(flac, selected.audio)
         assertEquals(Source("avc", "lossless"), selected.sources.first())
-        val expected = listOf("avc", "hevc", "cdn").flatMap { listOf(Source(it, "aac"), Source(it, "backup")) }
+        val expected = listOf("avc", "hevc", "cdn").flatMap { video ->
+            listOf("aac", "backup").map { Source(video, it, usePlatformVideoParser = video != "avc") }
+        }
         assertEquals(expected.toSet(), selected.sources.drop(6).dropLast(1).toSet())
         assertEquals(setOf("lossless", "flac2"), selected.sources.take(6).map { it.audio }.toSet())
         assertEquals(Source("mp4"), selected.sources.last())

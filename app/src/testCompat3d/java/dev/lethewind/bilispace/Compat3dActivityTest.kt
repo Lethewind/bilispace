@@ -1,10 +1,8 @@
 package dev.lethewind.bilispace
 
 import android.content.ComponentName
-import android.content.Context
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
-import android.os.Bundle
 import android.os.Looper
 import android.view.KeyEvent
 import android.view.TextureView
@@ -13,9 +11,6 @@ import android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.*
 import androidx.core.view.descendants
-import com.pico.spatial.ui.platform.ability.UpperLimbRenderMode
-import com.pico.spatial.ui.platform.containers.OpenStageResult
-import com.pico.spatial.ui.platform.containers.StageStyle
 import dev.lethewind.bilispace.model.CinemaEnvironment
 import dev.lethewind.bilispace.model.Video3dMode
 import dev.lethewind.bilispace.ui.UiPlayerHostMode
@@ -35,7 +30,6 @@ import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.*
 import org.robolectric.shadows.ShadowChoreographer
 import java.time.Duration
-import kotlin.coroutines.Continuation
 
 // Exercise the real application, pager, controller, player and Compose tree offline.
 @Implements(className = "okhttp3.internal.connection.RealCall", isInAndroidSdk = false)
@@ -67,46 +61,10 @@ class OfflineCall {
     }
 }
 
-// Count at the SDK boundary so a caught exception or a subsequent fallback cannot mask a call.
-@Implements(className = "com.pico.spatial.ui.platform.containers.SpatialNavigatorKt", isInAndroidSdk = false)
-@Suppress("UNUSED_PARAMETER")
-class SpatialNavigationProbe {
-    companion object {
-        val calls = mutableListOf<String>()
-
-        @JvmStatic @Resetter fun reset() = calls.clear()
-
-        @JvmStatic @Implementation
-        fun openWindowContainer(context: Context, id: String, tag: String?, extras: Bundle?) {
-            calls += "openWindowContainer"
-        }
-
-        @JvmStatic @Implementation
-        fun closeWindowContainer(context: Context, id: String, tag: String?) {
-            calls += "closeWindowContainer"
-        }
-
-        @JvmStatic @Implementation
-        fun openStage(
-            context: Context, id: String, style: StageStyle?, extras: Bundle?,
-            limbs: UpperLimbRenderMode?, continuation: Continuation<OpenStageResult>,
-        ): Any {
-            calls += "openStage"
-            return OpenStageResult.Allowed
-        }
-
-        @JvmStatic @Implementation
-        fun closeStage(continuation: Continuation<Unit>): Any {
-            calls += "closeStage"
-            return Unit
-        }
-    }
-}
-
 @RunWith(RobolectricTestRunner::class)
 @Config(
     sdk = [35], qualifiers = "zh-rCN-w1360dp-h820dp-land-xhdpi",
-    shadows = [OfflineCall::class, SpatialNavigationProbe::class], instrumentedPackages = ["okhttp3.internal.connection"],
+    shadows = [OfflineCall::class], instrumentedPackages = ["okhttp3.internal.connection"],
 )
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class Compat3dActivityTest {
@@ -142,7 +100,7 @@ class Compat3dActivityTest {
             assertEquals("dev.lethewind.bilispace.compat3d", activity.packageName)
             assertEquals("哔哩空间 3D版", activity.getString(R.string.app_name))
 
-            fun nodes() = decor.descendants.filterIsInstance<RootForTest>().first()
+            fun nodes() = decor.descendants.filterIsInstance<RootForTest>().onEach { it.measureAndLayoutForTest() }.first()
                 .semanticsOwner.unmergedRootSemanticsNode.walk()
             fun click(label: String) {
                 val node = nodes().firstOrNull {
@@ -153,6 +111,7 @@ class Compat3dActivityTest {
                     .firstNotNullOf { it.config.getOrNull(SemanticsActions.OnClick)?.action }
                 assertTrue(action())
                 settle()
+                decor.descendants.filterIsInstance<RootForTest>().forEach { it.measureAndLayoutForTest() }
             }
             fun key(code: Int) {
                 assertTrue(activity.dispatchKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, code)))
@@ -165,9 +124,6 @@ class Compat3dActivityTest {
                 // Compat3d hides the spatial-only independent cinema window switch.
                 assertTrue(nodes().none { it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == "独立巨幕窗口播放" } == true })
                 assertFalse(controller.state.value.settings.detachedPlayerWindow)
-                android.view.SpaceFlingCheckerProxy.onFling()
-                android.view.SpaceFlingCheckerProxy.setFlingFlag(3)
-                android.view.SpaceFlingCheckerProxy.requestFlingStatusReport(decor)
                 click("推荐")
                 click("离线测试视频")
                 assertTrue(decor.descendants.any { it is TextureView && it.width > 0 && it.height > 0 })
@@ -202,7 +158,7 @@ class Compat3dActivityTest {
             )
             click("关闭更多功能")
             assertEquals(Video3dMode.MONO, controller.state.value.player.video3dMode)
-            click("全屏影院环境")
+            click("调暗播放环境")
             assertTrue(controller.state.value.player.theaterDimming)
             assertFalse(controller.state.value.player.theaterStageActive)
             key(KeyEvent.KEYCODE_BUTTON_B)
@@ -238,14 +194,14 @@ class Compat3dActivityTest {
             key(KeyEvent.KEYCODE_DPAD_LEFT)
             assertTrue(controller.state.value.player.positionMs < 2_000L)
             key(KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE)
-            click("全屏影院环境")
+            click("调暗播放环境")
             assertFalse(controller.state.value.player.theaterStageActive)
             assertTrue(activity.window.attributes.flags and FLAG_DIM_BEHIND != 0)
             click("更多功能")
             click("画面与工具")
-            click("退出影院调暗")
+            click("退出环境调暗")
             assertEquals(0, activity.window.attributes.flags and FLAG_DIM_BEHIND)
-            click("影院调暗")
+            click("环境调暗")
             assertTrue(activity.window.attributes.flags and FLAG_DIM_BEHIND != 0)
             click("关闭更多功能")
             click("详情 / 评论")
@@ -260,6 +216,8 @@ class Compat3dActivityTest {
             assertEquals(0, activity.window.attributes.flags and FLAG_DIM_BEHIND)
             assertFalse(activity.isFinishing)
         }
-        assertEquals(emptyList<String>(), SpatialNavigationProbe.calls)
+        assertThrows(ClassNotFoundException::class.java) {
+            Class.forName("com.pico.spatial.ui.platform.containers.SpatialNavigatorKt")
+        }
     }
 }

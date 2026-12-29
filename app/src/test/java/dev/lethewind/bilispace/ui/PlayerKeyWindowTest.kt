@@ -165,6 +165,9 @@ class PlayerKeyWindowTest : VisualWindowTest() {
         settle()
         val companion = WindowInspector.getGlobalWindowViews().single { it.rootView !== view.rootView && it.walkViews().any { v -> v is RootForTest } }
         companion.dispatchWindowFocusChanged(true)
+        val content = companion.walkViews().first { it is RootForTest }
+        (content as RootForTest).measureAndLayoutForTest()
+        content.requestFocusFromTouch()
         settle()
         fun pressThere(code: Int): List<String> {
             log.clear()

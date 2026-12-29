@@ -6,6 +6,11 @@ import androidx.core.content.edit
 import dev.lethewind.bilispace.cinema.cinemaScaleRange
 import dev.lethewind.bilispace.model.*
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.decodeFromJsonElement
+import kotlinx.serialization.json.encodeToJsonElement
+import kotlinx.serialization.json.jsonObject
 
 internal class BiliSettingsStore(
     private val read: () -> String?,
@@ -20,10 +25,18 @@ internal class BiliSettingsStore(
     private val json = Json { ignoreUnknownKeys = true; coerceInputValues = true; encodeDefaults = true }
 
     fun load(): AppSettings = runCatching {
-        json.decodeFromString<AppSettings>(read() ?: "{}").normalized()
+        val saved = json.parseToJsonElement(read() ?: "{}").jsonObject
+        val settings = json.decodeFromJsonElement<AppSettings>(saved).normalized()
+        // Before 1.2 every save wrote out the old "follow system" default, so it was rarely a choice.
+        // Move it to the smoked glass default once. Light, and anything saved from now on, is kept.
+        if (LOOK !in saved && settings.appearanceMode == AppearanceMode.SYSTEM) {
+            settings.copy(appearanceMode = AppearanceMode.DARK)
+        } else settings
     }.getOrDefault(AppSettings())
 
-    fun save(settings: AppSettings): AppSettings = settings.normalized().also { write(json.encodeToString(it)) }
+    fun save(settings: AppSettings): AppSettings = settings.normalized().also {
+        write(JsonObject(json.encodeToJsonElement(it).jsonObject + (LOOK to JsonPrimitive(2))).toString())
+    }
 
     private fun AppSettings.normalized() = copy(
         cinemaScreenScale = if (cinemaScreenScale.isFinite()) cinemaScreenScale.coerceIn(cinemaScaleRange) else 1f,
@@ -38,11 +51,13 @@ internal class BiliSettingsStore(
                 fontScale = fontScale.takeIf { it in 0.5f..2f } ?: 1f,
                 speedMultiplier = speedMultiplier.takeIf { it in 0.25f..4f } ?: 1f,
                 displayAreaFraction = displayAreaFraction.takeIf { it in 0.1f..1f } ?: 0.5f,
-                maxOnScreen = maxOnScreen.coerceIn(1, 200),
+                maxOnScreen = screenLimit,
             )
         },
     )
 }
+
+private const val LOOK = "look"
 
 internal fun AppSettings.streamPreferencesDiffer(other: AppSettings) =
     preferHevc != other.preferHevc || preferHiResAudio != other.preferHiResAudio

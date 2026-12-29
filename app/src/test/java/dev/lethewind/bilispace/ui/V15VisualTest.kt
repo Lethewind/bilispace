@@ -184,7 +184,7 @@ class V15VisualTest : VisualWindowTest() {
     fun danmakuFitsAndEditsFilters() = player {
         tap(icon("更多功能").boundsInRoot.center)
         tap("弹幕设置")
-        listOf("不透明度", "100%", "字号", "显示区域", "速度", "极快", "同屏上限", "不限",
+        listOf("不透明度", "100%", "字号", "显示区域", "速度", "极快", "同屏上限", "200",
             "弹幕类型", "顶部", "底部", "彩色", "管理屏蔽词（0）").forEach(::fullyVisible)
         assertTrue(text("同屏上限").boundsInRoot.left > text("100%").boundsInRoot.right)
         val scroll = nodes.mapNotNull { it.config.getOrNull(SemanticsProperties.VerticalScrollAxisRange) }.single()

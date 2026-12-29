@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.IntSize
 import dev.lethewind.bilispace.model.DanmakuItem
 import dev.lethewind.bilispace.model.DanmakuMode
@@ -47,6 +48,7 @@ fun DanmakuOverlay(
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
+    val view = LocalView.current
     val engine = remember { DanmakuEngine() }
     val sorted = remember(danmakuList) { danmakuList.sortedBy { it.timeMs } }
     val latestSettings by rememberUpdatedState(settings)
@@ -66,7 +68,7 @@ fun DanmakuOverlay(
             }
         }
     }
-    LaunchedEffect(viewportSize, settings.enabled) {
+    LaunchedEffect(viewportSize, settings, density) {
         if (!latestPlaying && latestSettings.enabled && viewportSize.width > 0 && viewportSize.height > 0) {
             withFrameNanos { now -> engine.step(now, latestSettings, density.density, density.fontScale) }
             frameTick++
@@ -83,11 +85,10 @@ fun DanmakuOverlay(
             frameTick++
             return@LaunchedEffect
         }
-        var lastFrame: Long? = null
+        val vsync = DanmakuVSyncClock.forDisplay(view.display)
         while (isActive) {
             withFrameNanos { now ->
-                if (shouldRenderDanmaku(lastFrame, now)) {
-                    lastFrame = now
+                if (vsync.shouldRender(now)) {
                     engine.step(now, latestSettings, density.density, density.fontScale)
                     frameTick++
                 }
@@ -109,9 +110,6 @@ fun DanmakuOverlay(
         drawIntoCanvas { canvas -> engine.draw(canvas.nativeCanvas, latestSettings) }
     }
 }
-
-internal fun shouldRenderDanmaku(previousNanos: Long?, nowNanos: Long): Boolean =
-    previousNanos == null || nowNanos - previousNanos >= 16_000_000L
 
 internal class DanmakuClock {
     private var anchorPositionMs = 0L
@@ -151,6 +149,51 @@ private class ActiveDanmaku(
     fun x(nowMs: Long, viewWidth: Float): Float = viewWidth - (nowMs - startMs) * speed(viewWidth)
 }
 
+/** All three modes share the same physical row numbers. Reserve 42–60% for the subject
+ * and the bottom 22% for captions, including outlines and the sender's highlight. */
+private class ProtectedTracks(
+    val viewport: IntSize,
+    text: Float,
+    val settings: DanmakuSettings,
+) {
+    private val pitch = text * 1.5f * 1.55f + 2f
+    private val height = viewport.height.toFloat()
+    private val upper = ((minOf(settings.displayAreaFraction, .42f) * height - 8f) / pitch).toInt().coerceAtLeast(0)
+    private val lower = (.18f * height / pitch).toInt().coerceAtLeast(0)
+    private val top = if (upper > 1 && settings.showTop) max(1, upper / 3) else 0
+    private val middle = upper - top
+    val topRows = 0 until top
+    val scrollRows = top until upper
+    val bottomRows = upper until upper + lower
+
+    fun rows(mode: DanmakuMode): IntRange = when (mode) {
+        DanmakuMode.TOP -> topRows
+        DanmakuMode.SCROLL -> scrollRows
+        DanmakuMode.BOTTOM -> bottomRows
+    }
+
+    fun baseline(row: Int, size: Float): Float {
+        val start = if (row < upper) 8f + row * pitch else height * .60f + (row - upper) * pitch
+        return start + pitch * .5f + size * .35f
+    }
+
+    // Limit fixed captions independently so bursts never starve the moving channel.
+    fun limit(mode: DanmakuMode): Int {
+        val count = settings.screenLimit
+        return when (mode) {
+            DanmakuMode.TOP -> minOf(top, max(1, count / 4))
+            DanmakuMode.BOTTOM -> minOf(lower, max(1, count / 6))
+            DanmakuMode.SCROLL -> minOf(2 * middle, max(1, count * 7 / 12))
+        }
+    }
+
+    fun alpha(row: Int) = when {
+        row < top -> .90f
+        row < upper -> .68f
+        else -> .52f
+    }
+}
+
 /** Non-snapshot scheduler state (mutated only on the frame callback / main thread). */
 internal class DanmakuEngine {
     internal data class ActiveSnapshot(
@@ -161,6 +204,7 @@ internal class DanmakuEngine {
         val textWidth: Float,
         val textSizePx: Float = 0f,
         val baselineY: Float = 0f,
+        val alphaFactor: Float = 1f,
     ) {
         fun speed(viewWidth: Float): Float = (viewWidth + textWidth) / durationMs.toFloat()
 
@@ -192,6 +236,7 @@ internal class DanmakuEngine {
             durationMs = it.durationMs,
             textWidth = it.textWidth,
             textSizePx = it.textSizePx,
+            alphaFactor = protectedTracks?.alpha(it.track) ?: 1f,
             baselineY = baselineYFor(it.item.mode, it.track, it.textSizePx, viewport.height.toFloat()),
         )
     }
@@ -206,7 +251,9 @@ internal class DanmakuEngine {
     private var lastPruneMs = Long.MIN_VALUE
 
     // Cached layout metrics
+    private var protectedTracks: ProtectedTracks? = null
     private var lineHeightPx = 0f
+    private var unscaledTextPx = 0f
     private var baseTextPx = 0f
     private var currentDensity = 1f
     internal val horizontalGapPx: Float
@@ -504,6 +551,32 @@ internal class DanmakuEngine {
         }
     }
 
+    /** A renderer can receive a style update between playback ticks, including during a pause. */
+    internal fun ensureTextLayout(settings: DanmakuSettings) {
+        val textPx = unscaledTextPx * settings.fontScale.coerceIn(0.5f, 2.0f)
+        val tracks = protectedTracks
+        if (textPx == baseTextPx && settings.protectPicture == (tracks != null) &&
+            (tracks == null || tracks.viewport == viewport && tracks.settings == settings)
+        ) return
+
+        baseTextPx = textPx
+        lineHeightPx = baseTextPx * 1.32f
+        protectedTracks = if (settings.protectPicture) ProtectedTracks(viewport, baseTextPx, settings) else null
+        if (active.isEmpty()) return
+        // Rebuild occupancy from the new glyph widths without restarting or re-emitting any line.
+        val survivors = active.toList()
+        active.clear()
+        activeIds.clear()
+        clearTrackOccupancy()
+        val width = viewport.width.toFloat()
+        val height = viewport.height.toFloat()
+        for (entry in survivors) {
+            if (entry.item.mode == DanmakuMode.TOP && !settings.showTop ||
+                entry.item.mode == DanmakuMode.BOTTOM && !settings.showBottom) continue
+            schedule(entry.item, settings, width, height, entry.startMs, entry.durationMs)
+        }
+    }
+
     fun step(nowNanos: Long, settings: DanmakuSettings, density: Float, fontScale: Float) {
         // Monotonic display clock inside a small jitter window (avoids backwards twitch on re-anchor).
         val target = clock.currentPosition(nowNanos)
@@ -514,12 +587,13 @@ internal class DanmakuEngine {
         if (width <= 0f || height <= 0f || !settings.enabled) return
 
         currentDensity = density.coerceAtLeast(1f)
-        baseTextPx = BASE_TEXT_SP * density * fontScale * settings.fontScale.coerceIn(0.5f, 2.0f)
-        lineHeightPx = baseTextPx * 1.32f
+        unscaledTextPx = BASE_TEXT_SP * density * fontScale
 
         // 1) Retire finished items and release their track slots in O(active).
         val now = displayMs
         retireFinished(now, width)
+
+        ensureTextLayout(settings)
 
         // 2) Emit newly posted self danmaku immediately, regardless of network round-trip drift.
         while (pendingSelf.isNotEmpty()) {
@@ -533,7 +607,7 @@ internal class DanmakuEngine {
 
         // 3) Emit due items.
         if (lastProcessedMs == Long.MIN_VALUE) lastProcessedMs = now
-        val limit = settings.maxOnScreen.coerceAtLeast(1)
+        val limit = settings.screenLimit
         while (cursor < source.size && source[cursor].timeMs <= now) {
             val item = source[cursor++]
             if (isEmitted(item)) continue
@@ -551,7 +625,10 @@ internal class DanmakuEngine {
         lastProcessedMs = now
     }
 
-    private fun schedule(item: DanmakuItem, settings: DanmakuSettings, width: Float, height: Float) {
+    private fun schedule(
+        item: DanmakuItem, settings: DanmakuSettings, width: Float, height: Float, startMs: Long = displayMs,
+        durationMs: Long? = null,
+    ) {
         val sizeFactor = (item.fontSize.coerceIn(12, 64) / 25f).coerceIn(0.7f, 1.5f)
         val textPx = baseTextPx * sizeFactor
         fillPaint.textSize = textPx
@@ -561,19 +638,36 @@ internal class DanmakuEngine {
         val rgb = item.colorRgb and 0xFFFFFF
         val fill = 0xFF000000.toInt() or rgb
         val stroke = if (luminance(rgb) < 0.22f) 0xCCFFFFFF.toInt() else 0x99000000.toInt()
-        val startMs = displayMs
+        val scrolling = item.mode == DanmakuMode.SCROLL
+        val duration = durationMs ?: if (scrolling) {
+            (SCROLL_DURATION_MS / settings.speedMultiplier.coerceIn(.25f, 4f)).toLong().coerceAtLeast(1L)
+        } else FIXED_DURATION_MS
+        val tracks = protectedTracks
+        if (tracks != null) {
+            if (active.size >= settings.screenLimit || active.count { it.item.mode == item.mode } >= tracks.limit(item.mode)) return
+            if (displayMs - startMs >= duration) return
+            val speed = (width + textWidth) / duration.toFloat()
+            for (track in tracks.rows(item.mode)) {
+                val last = scrollTrackTail.getOrNull(track)
+                if (hasTopOccupied(track) || bottomTrackOccupied.getOrNull(track) != null) continue
+                if (last != null && (!scrolling || !scrollTrackFree(last, speed, textPx, width, startMs))) continue
+                val entry = ActiveDanmaku(item, startMs, track, textWidth, textPx, duration, fill, stroke)
+                active.add(entry)
+                activeIds.add(item.id)
+                recordTrackOccupancy(entry)
+                return
+            }
+            return
+        }
         when (item.mode) {
             DanmakuMode.SCROLL -> {
-                val duration = (SCROLL_DURATION_MS / settings.speedMultiplier.coerceIn(0.25f, 4f))
-                    .toLong()
-                    .coerceAtLeast(1L)
                 val newSpeed = (width + textWidth) / duration.toFloat()
                 scrollTrackTail = ensureTrackCapacity(scrollTrackTail, trackCount)
                 // Pass 1: prefer tracks not currently occupied by TOP fixed danmaku so lines never overlap.
                 for (track in 0 until trackCount) {
                     if (hasTopOccupied(track)) continue
                     val last = scrollTrackTail[track]
-                    if (last == null || scrollTrackFree(last, newSpeed, textPx, width)) {
+                    if (last == null || scrollTrackFree(last, newSpeed, textPx, width, startMs)) {
                         val entry = ActiveDanmaku(item, startMs, track, textWidth, textPx, duration, fill, stroke)
                         active.add(entry)
                         activeIds.add(item.id)
@@ -585,7 +679,7 @@ internal class DanmakuEngine {
                 for (track in 0 until trackCount) {
                     val top = topTrackOccupied.getOrNull(track) ?: continue
                     val last = scrollTrackTail[track]
-                    if (last != null && !scrollTrackFree(last, newSpeed, textPx, width)) continue
+                    if (last != null && !scrollTrackFree(last, newSpeed, textPx, width, startMs)) continue
                     val topGap = scrollTrackGapPx(baseTextPx, currentDensity, top.textSizePx, textPx)
                     val topRight = (width + top.textWidth) / 2f + topGap
                     val topRemainingMs = (top.startMs + top.durationMs) - startMs
@@ -666,32 +760,66 @@ internal class DanmakuEngine {
     }
 
     /** Track is free when the previous tail has entered with adaptive gap AND the new head cannot close within that gap before exit. */
-    private fun scrollTrackFree(last: ActiveDanmaku, newSpeed: Float, newTextSizePx: Float, width: Float): Boolean {
+    private fun scrollTrackFree(
+        last: ActiveDanmaku, newSpeed: Float, newTextSizePx: Float, width: Float, startMs: Long,
+    ): Boolean {
         val gap = scrollTrackGapPx(baseTextPx, currentDensity, last.textSizePx, newTextSizePx)
         val lastSpeed = last.speed(width)
         val lastX = width - (displayMs - last.startMs) * lastSpeed
         val tail = lastX + last.textWidth
-        if (tail + gap > width) return false
+        // On a paused resize the next line can already be halfway across the screen.
+        val head = width - (displayMs - startMs) * newSpeed
+        if (tail + gap > head) return false
         if (newSpeed <= lastSpeed) return true
-        if (width <= gap) return false
+        if (head <= gap) return false
         val lastExitMs = tail / lastSpeed
-        val newReachGapMs = (width - gap) / newSpeed
+        val newReachGapMs = (head - gap) / newSpeed
         return newReachGapMs >= lastExitMs
     }
 
-    private fun baselineYFor(mode: DanmakuMode, track: Int, textSizePx: Float, height: Float): Float = when (mode) {
+    private fun baselineYFor(mode: DanmakuMode, track: Int, textSizePx: Float, height: Float): Float =
+        protectedTracks?.baseline(track, textSizePx) ?: when (mode) {
         DanmakuMode.SCROLL, DanmakuMode.TOP -> TOP_PADDING_PX + track * lineHeightPx + textSizePx
         DanmakuMode.BOTTOM -> height - BOTTOM_PADDING_PX - track * lineHeightPx - textSizePx * 0.25f
+    }
+
+    /** A flying item as [draw] would place it, for renderers that own their geometry. */
+    internal fun interface ActiveVisitor {
+        fun visit(
+            item: DanmakuItem, textSizePx: Float, textWidth: Float, x: Float, baselineY: Float,
+            track: Int, alpha: Int, fillColor: Int, strokeColor: Int,
+        )
+    }
+
+    /** Allocation-free walk over the items currently inside the viewport. */
+    internal fun forEachVisible(settings: DanmakuSettings, visitor: ActiveVisitor) {
+        val width = viewport.width.toFloat()
+        val height = viewport.height.toFloat()
+        if (width <= 0f || height <= 0f || !settings.enabled) return
+        if (settings.protectPicture && protectedTracks?.viewport != viewport) return
+        val baseAlpha = (settings.opacity.coerceIn(0.1f, 1f) * 255).toInt()
+        for (i in 0 until active.size) {
+            val d = active[i]
+            val x = if (d.item.mode == DanmakuMode.SCROLL) d.x(displayMs, width) else (width - d.textWidth) / 2f
+            if (x > width || x + d.textWidth < 0f) continue
+            visitor.visit(
+                d.item, d.textSizePx, d.textWidth, x,
+                baselineYFor(d.item.mode, d.track, d.textSizePx, height), d.track,
+                (baseAlpha * (protectedTracks?.alpha(d.track) ?: 1f)).toInt(), d.fillColor, d.strokeColor,
+            )
+        }
     }
 
     fun draw(canvas: android.graphics.Canvas, settings: DanmakuSettings) {
         val width = viewport.width.toFloat()
         val height = viewport.height.toFloat()
         if (width <= 0f || height <= 0f || active.isEmpty()) return
-        val alpha = (settings.opacity.coerceIn(0.1f, 1f) * 255).toInt()
+        if (settings.protectPicture && protectedTracks?.viewport != viewport) return
+        val baseAlpha = (settings.opacity.coerceIn(0.1f, 1f) * 255).toInt()
         val now = displayMs
         for (i in 0 until active.size) {
             val d = active[i]
+            val alpha = (baseAlpha * (protectedTracks?.alpha(d.track) ?: 1f)).toInt()
             val x = when (d.item.mode) {
                 DanmakuMode.SCROLL -> d.x(now, width)
                 DanmakuMode.TOP, DanmakuMode.BOTTOM -> (width - d.textWidth) / 2f

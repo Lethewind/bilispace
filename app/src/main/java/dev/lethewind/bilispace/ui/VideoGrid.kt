@@ -2,7 +2,6 @@ package dev.lethewind.bilispace.ui
 
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
@@ -56,7 +55,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.FollowedUploader
@@ -117,7 +115,7 @@ internal fun <T> stableUniqueKeys(items: List<T>, idOf: (T) -> Any): List<Any> {
 }
 
 @Composable
-private fun LoadMoreOnScroll(
+internal fun LoadMoreOnScroll(
     gridState: LazyGridState,
     count: Int,
     prefetchItems: Int,
@@ -165,7 +163,7 @@ private val videoGridPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 6.d
 private val AuthorLine = 40.dp
 
 internal class VideoGridLayout(width: Dp, height: Dp, requested: Int) {
-    val gap = if (width >= 1100.dp) 20.dp else 16.dp
+    val gap = if (width >= 1100.dp) 24.dp else 18.dp
     private val available = width - 8.dp
     // One column would give a narrow split a single screen-high cover. Two smaller tiles scan better.
     private val minTile = if (width < 520.dp) 196.dp else 248.dp
@@ -174,8 +172,8 @@ internal class VideoGridLayout(width: Dp, height: Dp, requested: Int) {
     private val tileWidth = (available - gap * (columns - 1)) / columns
     val compact = height < 320.dp
     val dense = compact || tileWidth < 280.dp
-    val rowGap = if (compact) 14.dp else gap + 2.dp
-    val radius = if (compact) 14.dp else BiliTokens.CardRadius
+    val rowGap = if (compact) 14.dp else gap
+    val radius = if (compact) 16.dp else 20.dp
     // Leave room for the grid gutter, two title lines and the author touch target.
     val coverRatio = if (compact) (tileWidth / (height - 110.dp).coerceAtLeast(120.dp))
         .coerceIn(16f / 10f, 2.2f) else 16f / 10f
@@ -203,6 +201,7 @@ internal fun VideoGrid(
     onLoadMore: () -> Unit,
     onOpen: (VideoCard) -> Unit = actions::openVideo,
     removal: CardRemoval? = null,
+    watchLaterSynced: Boolean = true,
 ) {
     val savedIds = remember(watchLaterItems) { watchLaterItems.mapTo(hashSetOf()) { it.bvid } }
     val itemKeys = remember(items) { stableUniqueKeys(items) { it.bvid } }
@@ -229,7 +228,7 @@ internal fun VideoGrid(
                 VideoCardTile(
                     card = card, grid = grid, showProgress = showProgress,
                     onOpenUploader = onOpenUploader, removal = removal,
-                    saved = card.bvid in savedIds, onToggleWatchLater = { actions.toggleCardWatchLater(card) },
+                    synced = watchLaterSynced, saved = watchLaterSynced && card.bvid in savedIds, onToggleWatchLater = { actions.toggleCardWatchLater(card) },
                 ) {
                     val now = android.os.SystemClock.uptimeMillis()
                     val previous = lastOpen
@@ -261,6 +260,7 @@ private fun VideoCardTile(
     showProgress: Boolean,
     onOpenUploader: (Long, String) -> Unit,
     removal: CardRemoval?,
+    synced: Boolean,
     saved: Boolean,
     onToggleWatchLater: () -> Unit,
     onClick: () -> Unit,
@@ -279,8 +279,8 @@ private fun VideoCardTile(
                 scaleY = scale
             }
             .clip(shape)
-            .drawBehind { drawRect(lerp(palette.cardSurface, palette.cardSurfaceHover, lift.value.coerceIn(0f, 1f))) }
-            .biliRimHighlight(palette.rimLight, grid.radius, strength = { 0.45f + 0.55f * lift.value })
+            .drawBehind { drawRect(lerp(palette.tileSurface, palette.tileSurfaceHover, lift.value.coerceIn(0f, 1f))) }
+            .biliRimHighlight(palette.rimLight, grid.radius, strength = { 0.6f + 0.4f * lift.value })
             .semantics { contentDescription = "打开视频" }
             .biliClickable(radius = grid.radius, interactionSource = source, onClick = onClick),
     ) {
@@ -291,19 +291,24 @@ private fun VideoCardTile(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
-                    .fillMaxHeight(0.38f)
-                    .background(Brush.verticalGradient(listOf(Color.Transparent, BiliMediaColors.ScrimStrong))),
+                    .fillMaxHeight(0.46f)
+                    .background(Brush.verticalGradient(*BiliMediaColors.CoverVignette)),
             )
+            // The mirror edge has to sit on the picture. The one under the tile is hidden by it.
+            Box(Modifier.fillMaxSize().biliRimHighlight(Color.White.copy(alpha = .5f), grid.radius, strength = { 0.7f + 0.3f * lift.value }))
             if (card.badgeText.isNotBlank()) {
                 BiliPill(
                     text = card.badgeText,
-                    container = palette.pink,
-                    content = Color.White,
-                    modifier = Modifier.align(Alignment.TopStart).padding(8.dp),
+                    container = BiliMediaColors.CoverTag,
+                    modifier = Modifier.align(Alignment.TopStart).padding(10.dp),
                 )
             }
             if (removal == null) {
-                val label = if (saved) "移出稍后再看" else "加入稍后再看"
+                val label = when {
+                    !synced -> "同步稍后再看"
+                    saved -> "移出稍后再看"
+                    else -> "加入稍后再看"
+                }
                 SpatialTooltipBox(label, Modifier.align(Alignment.TopEnd)) {
                     Box(
                         Modifier.size(56.dp)
@@ -313,13 +318,16 @@ private fun VideoCardTile(
                     ) {
                         Box(
                             Modifier.size(36.dp)
-                                .background(if (saved) palette.pink else BiliMediaColors.CoverAction, CircleShape)
-                                .border(1.dp, Color.White.copy(alpha = .44f), CircleShape),
+                                .background(if (saved) Color.White else BiliMediaColors.CoverAction, CircleShape),
                             contentAlignment = Alignment.Center,
                         ) {
                             BiliIcon(
-                                if (saved) R.drawable.ic_bili_check else R.drawable.ic_bili_watch_later,
-                                tint = Color.White, size = 20.dp, contentDescription = label,
+                                when {
+                                    !synced -> R.drawable.ic_bili_refresh
+                                    saved -> R.drawable.ic_bili_check
+                                    else -> R.drawable.ic_bili_watch_later
+                                },
+                                tint = if (saved) Color(0xFF12141A) else Color.White, size = 20.dp, contentDescription = label,
                             )
                         }
                     }
@@ -329,7 +337,7 @@ private fun VideoCardTile(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
-                    .padding(start = 10.dp, end = 8.dp, bottom = 6.dp),
+                    .padding(start = 12.dp, end = 12.dp, bottom = 9.dp),
             ) {
                 val showDanmakuStat = maxWidth >= 188.dp && card.danmakuCount > 0
                 Row(
@@ -353,10 +361,7 @@ private fun VideoCardTile(
                         }
                     }
                     if (card.durationSec > 0) {
-                        BiliPill(
-                            text = formatBiliDuration(card.durationSec),
-                            container = BiliMediaColors.CoverPill,
-                        )
+                        Text(formatBiliDuration(card.durationSec), style = BiliType.caption(), color = Color.White, maxLines = 1)
                     }
                 }
             }
@@ -366,7 +371,7 @@ private fun VideoCardTile(
                     Modifier
                         .align(Alignment.BottomStart)
                         .fillMaxWidth()
-                        .height(4.dp)
+                        .height(3.dp)
                         .background(Color.White.copy(alpha = 0.22f)),
                 ) {
                     Box(
@@ -421,7 +426,7 @@ private fun VideoCardTile(
                 Text(
                     text = card.authorName,
                     style = BiliType.caption().copy(fontWeight = FontWeight.Medium),
-                    color = palette.secondaryInk,
+                    color = palette.tertiaryInk,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f, fill = false),
@@ -471,7 +476,7 @@ internal fun SkeletonGrid(columns: Int) {
             verticalArrangement = Arrangement.spacedBy(grid.rowGap),
         ) {
             items(grid.columns * 3) {
-                Column(Modifier.fillMaxWidth().biliReadingSurface(palette.cardSurface, grid.radius)) {
+                Column(Modifier.fillMaxWidth().biliReadingSurface(palette.tileSurface, grid.radius)) {
                     Box(Modifier.fillMaxWidth().aspectRatio(grid.coverRatio).biliShimmer(shimmer))
                     // Same insets, title block and author row as a loaded tile, so nothing jumps when it arrives.
                     val inset = grid.inset
@@ -516,7 +521,7 @@ internal fun FollowingGrid(
         itemsIndexed(creators, key = { index, _ -> creatorKeys[index] }) { _, up ->
             Row(
                 Modifier.fillMaxWidth()
-                    .background(palette.cardSurface, RoundedCornerShape(BiliTokens.CardRadius))
+                    .background(palette.tileSurface, RoundedCornerShape(BiliTokens.CardRadius))
                     .biliRimHighlight(palette.rimLight, BiliTokens.CardRadius)
                     .biliClickable(radius = BiliTokens.CardRadius) { actions.openUpSpace(up.mid, up.name) }
                     .padding(20.dp),
@@ -529,7 +534,7 @@ internal fun FollowingGrid(
                     Text(up.officialVerifyDesc.ifBlank { up.sign }.ifBlank { "这位 UP 主还没有填写签名" },
                         style = BiliType.meta(), color = palette.secondaryInk,
                         minLines = 2, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    Text("进空间 →", style = BiliType.meta(), color = palette.pinkInk)
+                    Text("进空间 →", style = BiliType.meta(), color = palette.primaryInk)
                 }
             }
         }

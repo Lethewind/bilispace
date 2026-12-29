@@ -70,7 +70,6 @@ import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
-import com.pico.spatial.ui.design.Text
 import dev.lethewind.bilispace.model.VideoChapter
 import dev.lethewind.bilispace.state.LocalPlaybackPositionMs
 import kotlin.math.abs
@@ -137,7 +136,7 @@ private fun QuickJumpTimeButton(
     SpatialTooltipBox("精准空降跳转", enabled = enabled) {
         Box(
             Modifier.width(84.dp).height(48.dp)
-                .background(if (active) palette.pinkSoft else palette.controlFill, CircleShape)
+                .background(if (active) palette.selectFill else palette.controlFill, CircleShape)
                 .semantics { selected = active }
                 .biliClickable(radius = BiliTokens.PillRadius, enabled = enabled, onClick = onClick),
             contentAlignment = Alignment.Center,
@@ -145,7 +144,7 @@ private fun QuickJumpTimeButton(
             Text(
                 text = formatPlaybackTime(seconds.value * 1_000L),
                 style = BiliType.mono(), maxLines = 1,
-                color = if (active || scrubbing) palette.pinkInk else palette.primaryInk,
+                color = palette.primaryInk,
             )
         }
     }
@@ -174,6 +173,7 @@ internal fun CinemaScrubber(
     modifier: Modifier = Modifier,
     /** Identifies the video on the track. A drag never carries over to the next one. */
     source: Any? = null,
+    quickJumpEnabled: Boolean = true,
 ) {
     val palette = LocalBiliPalette.current
     val hoverSource = remember { MutableInteractionSource() }
@@ -196,7 +196,7 @@ internal fun CinemaScrubber(
             (dragFraction?.let { (it * durationMs).toLong() } ?: livePosition?.value ?: positionMs) / 1000L
         }
     }
-    QuickJumpTimeButton(seconds, durationMs > 0L, quickJumpActive, dragFraction != null, onQuickJump)
+    QuickJumpTimeButton(seconds, quickJumpEnabled && durationMs > 0L, quickJumpActive, dragFraction != null, onQuickJump)
     fun playedFraction(): Float {
         dragFraction?.let { return it }
         if (durationMs <= 0) return 0f

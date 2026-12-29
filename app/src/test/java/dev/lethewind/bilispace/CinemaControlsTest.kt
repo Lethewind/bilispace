@@ -8,7 +8,6 @@ import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.semantics.*
-import com.pico.spatial.ui.design.PicoTheme
 import dev.lethewind.bilispace.cinema.CinemaControls
 import dev.lethewind.bilispace.model.*
 import dev.lethewind.bilispace.ui.*
@@ -36,6 +35,8 @@ class CinemaControlsTest {
         shadowOf(Looper.getMainLooper()).idleFor(Duration.ofMillis(16))
         time += 16_000_000
         clock.sendFrame(time)
+        // A synthetic frame has no platform draw pass to lay out newly composed children.
+        (view.getChildAt(0) as? RootForTest)?.measureAndLayoutForTest()
     }
 
     private fun render(content: @Composable () -> Unit, verify: () -> Unit) {
@@ -73,9 +74,9 @@ class CinemaControlsTest {
         val wake = mutableIntStateOf(0)
         var pinned by mutableStateOf(false)
         val p = data.player.copy(subtitleText = "字幕")
-        render({ PicoTheme { CinemaControls(p, pinned, data, wake) } }) {
-            val expected = listOf("暂停", "退出影院", "2D", "左右 3D", "上下 3D", "极夜影院",
-                "星河剧场", "现实调暗", "标准", "巨幕", "IMAX", "常驻播控")
+        render({ BiliSpatialTheme { CinemaControls(p, pinned, data, wake) } }) {
+            // Presets, 3D modes and rooms wait in the settings tray.
+            val expected = listOf("暂停", "退出影院", "收起", "影院设置", "弹幕开")
             assertTrue(labels().toString(), labels().containsAll(expected))
             frames(215)
             assertTrue(labels().contains("退出影院"))

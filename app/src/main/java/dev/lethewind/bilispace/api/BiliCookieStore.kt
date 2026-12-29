@@ -43,7 +43,17 @@ class BiliCookieStore internal constructor(
         } },
     )
 
+    // A queued write belongs to the login that created it, even if the network starts later.
+    internal class LoginSession
+    internal var loginSession = LoginSession()
+        private set
+
     @Volatile private var values = initial.toMap()
+        set(next) {
+            if (field["SESSDATA"] != next["SESSDATA"] || field["DedeUserID"] != next["DedeUserID"] ||
+                field["bili_jct"] != next["bili_jct"]) loginSession = LoginSession()
+            field = next
+        }
     fun header(deviceOnly: Boolean = false) = BiliCookies.header(values, deviceOnly)
     internal fun hasDeviceCookies() = BiliCookies.device.all { !values[it].isNullOrBlank() }
     internal fun accountSessionKey(): String = "${values["SESSDATA"].orEmpty()}|${values["DedeUserID"].orEmpty()}"
