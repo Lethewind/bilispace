@@ -221,6 +221,7 @@ class V11VisualTest : VisualWindowTest() {
                 Image(frame, "video", it, contentScale = ContentScale.Crop)
             })
         }) {
+            useCompanion()
             tap("选集")
             filter("云海")
             tap("正序")

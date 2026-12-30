@@ -34,6 +34,7 @@ class PlayerKeyWindowTest : VisualWindowTest() {
     private val actions: BiliSpaceActions = object : BiliSpaceActions by data {
         override fun togglePlayPause() { log += "toggle"; data.togglePlayPause() }
         override fun seekRelative(deltaMs: Long) { log += "seek $deltaMs" }
+        override fun closeCompanion() = toggleCompanion(null)
         override fun closePlayer() { log += "close" }
         override fun toggleCompanion(tab: CompanionTab?) {
             log += "companion"
@@ -45,7 +46,8 @@ class PlayerKeyWindowTest : VisualWindowTest() {
     private fun send(action: Int, code: Int, meta: Int = 0) {
         val event = KeyEvent(0, 0, action, code, 0, meta)
         val activity = view.context as ComponentActivity
-        if (!activity.dispatchKeyEvent(event)) fallback.handle(event)
+        if (targetView !== view) targetView.rootView.dispatchKeyEvent(event)
+        else if (!activity.dispatchKeyEvent(event)) fallback.handle(event)
         settle(64)
     }
 
@@ -147,15 +149,20 @@ class PlayerKeyWindowTest : VisualWindowTest() {
         data.player = data.player.copy(companionOpen = true, companionTab = CompanionTab.DANMAKU)
         settle()
         assertPlaybackKeys()
+        useCompanion()
         tap(field().boundsInRoot.center)
         assertTrue(field().config[SemanticsProperties.Focused])
         assertNavigationIsFree()
         assertMediaKeys()
+        val searchWindow = targetView
+        usePlayer()
         tap(Offset(view.width * .2f, view.height * .4f))
-        assertFalse(field().config[SemanticsProperties.Focused])
+        assertFalse(searchWindow.hasWindowFocus())
         assertPlaybackKeys()
+        useCompanion()
         tap(field().boundsInRoot.center)
         assertEquals(listOf("companion"), press(KEYCODE_BUTTON_B))
+        usePlayer()
         assertPlaybackKeys()
         assertEquals(listOf("close"), press(KEYCODE_BUTTON_B))
     }

@@ -7,6 +7,8 @@ import android.os.Looper
 import android.view.KeyEvent
 import android.view.TextureView
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.view.inspector.WindowInspector
 import android.view.WindowManager.LayoutParams.FLAG_DIM_BEHIND
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.*
@@ -100,10 +102,10 @@ class Compat3dActivityTest {
             assertEquals("dev.lethewind.bilispace.compat3d", activity.packageName)
             assertEquals("哔哩空间 3D版", activity.getString(R.string.app_name))
 
-            fun nodes() = decor.descendants.filterIsInstance<RootForTest>().onEach { it.measureAndLayoutForTest() }.first()
+            fun nodes(root: ViewGroup = decor) = root.descendants.filterIsInstance<RootForTest>().onEach { it.measureAndLayoutForTest() }.first()
                 .semanticsOwner.unmergedRootSemanticsNode.walk()
-            fun click(label: String) {
-                val node = nodes().firstOrNull {
+            fun click(label: String, root: ViewGroup = decor) {
+                val node = nodes(root).firstOrNull {
                     !it.boundsInRoot.isEmpty && (it.config.getOrNull(SemanticsProperties.Text)?.any { t -> t.text == label } == true ||
                         it.config.getOrNull(SemanticsProperties.ContentDescription)?.contains(label) == true)
                 } ?: error("Missing $label")
@@ -204,8 +206,22 @@ class Compat3dActivityTest {
             click("环境调暗")
             assertTrue(activity.window.attributes.flags and FLAG_DIM_BEHIND != 0)
             click("关闭更多功能")
+            val surface = decor.descendants.filterIsInstance<TextureView>().single()
+            val originalSize = surface.width to surface.height
             click("详情 / 评论")
-            click("选集")
+            val popup = WindowInspector.getGlobalWindowViews().filterIsInstance<ViewGroup>().single {
+                it !== decor && it.descendants.any { child -> child is RootForTest } &&
+                    nodes(it).any { node -> node.config.getOrNull(SemanticsProperties.PaneTitle) == "播放详情" }
+            }
+            val placement = popup.layoutParams as WindowManager.LayoutParams
+            assertTrue("Popup starts outside the video", placement.x >= surface.width)
+            assertTrue(placement.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL != 0)
+            assertTrue(placement.flags and WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE == 0)
+            click("热评", popup)
+            assertEquals(originalSize, surface.width to surface.height)
+            click("选集", popup)
+            assertSame(surface, decor.descendants.filterIsInstance<TextureView>().single())
+            assertEquals(originalSize, surface.width to surface.height)
             assertTrue(controller.state.value.player.companionOpen)
             key(KeyEvent.KEYCODE_BUTTON_B)
             assertFalse(controller.state.value.player.companionOpen)

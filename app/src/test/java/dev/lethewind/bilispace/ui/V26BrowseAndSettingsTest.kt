@@ -16,10 +16,12 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.dp
+import dev.lethewind.bilispace.BuildConfig
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.AppSettings
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.MainNavTab
+import dev.lethewind.bilispace.model.SpatialDanmakuMode
 import dev.lethewind.bilispace.model.UserProfile
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
@@ -140,6 +142,27 @@ class V26BrowseAndSettingsTest : VisualWindowTest() {
         find().scrollTo(0)
     }
 
+    @Test fun spatialModeChipsDriveTheSettingsModelOnlyOnSpatialHosts() {
+        data.browse = data.browse.copy(settingsOpen = true, user = user)
+        screen {
+            lists()[1].scrollTo(1)
+            text(DANMAKU)
+            if (BuildConfig.FLAVOR == "compat3d") {
+                assertTrue(texts("空间弹幕").isEmpty())
+                return@screen
+            }
+            for ((label, expected) in listOf(
+                "同心曲面" to SpatialDanmakuMode.CONCENTRIC,
+                "关闭（平面）" to SpatialDanmakuMode.FLAT,
+                "分区景深" to SpatialDanmakuMode.RIBBONS,
+            )) {
+                tap(text(label).boundsInRoot.center)
+                settle()
+                assertEquals(expected, data.browse.settings.danmakuSettings.spatialMode)
+            }
+        }
+    }
+
     private fun twoColumnSettings(name: String) {
         data.browse = data.browse.copy(settingsOpen = true, user = user)
         for (mode in modes) {
@@ -191,6 +214,17 @@ class V26BrowseAndSettingsTest : VisualWindowTest() {
                     listOf(APPEARANCE, ACCOUNT, PLAYBACK, DANMAKU).map { text(it).boundsInRoot }
                 assertTrue(appearance.bottom < account.top && playback.bottom < danmaku.top)
                 assertTrue(maxOf(appearance.right, account.right) < minOf(playback.left, danmaku.left))
+                val sound = text("声音").boundsInRoot
+                val audioSwitch = text("空间声").boundsInRoot
+                assertTrue(appearance.bottom < sound.top && sound.bottom < audioSwitch.top)
+                assertTrue(audioSwitch.bottom < account.top && audioSwitch.right < playback.left)
+                val original = data.browse.settings
+                tap("空间声")
+                settle()
+                assertEquals(original.copy(spatialAudio = true), data.browse.settings)
+                tap("空间声")
+                settle()
+                assertEquals(original, data.browse.settings)
                 // The last line of each column is inside the page, clear of its lower margin.
                 for (last in listOf("视频带有字幕时自动显示在画面底部", "关于哔哩空间 v${data.extra.appVersionName}")) {
                     assertTrue(text(last).boundsInRoot.bottom < lists().first().boundsInRoot.bottom - 20f)

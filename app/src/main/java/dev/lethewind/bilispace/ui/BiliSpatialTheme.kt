@@ -366,6 +366,8 @@ fun isBiliSystemInDarkTheme(): Boolean {
 object BiliTokens {
     val HitMin = 60.dp
     val HitCompact = 56.dp
+    val ButtonMinWidth = 96.dp
+    val CompactButtonMinWidth = 72.dp
     val GapMin = 16.dp
     val GapCozy = 12.dp
     val GapRelaxed = 20.dp

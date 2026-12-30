@@ -32,19 +32,17 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawWithCache
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.contentDescription
@@ -161,6 +159,7 @@ internal fun LoadMoreOnScroll(
 private val videoGridPadding = PaddingValues(start = 4.dp, end = 4.dp, top = 6.dp, bottom = 32.dp)
 
 private val AuthorLine = 40.dp
+private val CoverStatInset = 12.dp
 
 internal class VideoGridLayout(width: Dp, height: Dp, requested: Int) {
     val gap = if (width >= 1100.dp) 24.dp else 18.dp
@@ -174,6 +173,10 @@ internal class VideoGridLayout(width: Dp, height: Dp, requested: Int) {
     val dense = compact || tileWidth < 280.dp
     val rowGap = if (compact) 14.dp else gap
     val radius = if (compact) 16.dp else 20.dp
+    val shape = RoundedCornerShape(radius)
+    val cardWidth: Dp get() = tileWidth
+    /** Known up front, so no tile needs a subcomposition to measure its own stat row. */
+    val showDanmakuStat = tileWidth - CoverStatInset * 2 >= 188.dp
     // Leave room for the grid gutter, two title lines and the author touch target.
     val coverRatio = if (compact) (tileWidth / (height - 110.dp).coerceAtLeast(120.dp))
         .coerceIn(16f / 10f, 2.2f) else 16f / 10f
@@ -205,9 +208,15 @@ internal fun VideoGrid(
 ) {
     val savedIds = remember(watchLaterItems) { watchLaterItems.mapTo(hashSetOf()) { it.bvid } }
     val itemKeys = remember(items) { stableUniqueKeys(items) { it.bvid } }
-    var lastOpen by remember { mutableStateOf<Pair<String, Long>?>(null) }
+    // Written by clicks only and never drawn, so it stays out of snapshot state.
+    val lastOpen = remember { arrayOfNulls<Pair<String, Long>>(1) }
+    val latestOpen by rememberUpdatedState(onOpen)
+    val latestUploader by rememberUpdatedState(onOpenUploader)
+    val openUploader = remember { { mid: Long, name: String -> latestUploader(mid, name) } }
+    // Tiles read this while drawing. Reading it in composition would recompose every tile on each start and stop.
+    val scrolling = remember(gridState) { { gridState.isScrollInProgress } }
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val grid = VideoGridLayout(maxWidth, maxHeight, columns)
+        val grid = remember(maxWidth, maxHeight, columns) { VideoGridLayout(maxWidth, maxHeight, columns) }
         LoadMoreOnScroll(
             gridState = gridState,
             count = items.size + 1,
@@ -224,21 +233,26 @@ internal fun VideoGrid(
             horizontalArrangement = Arrangement.spacedBy(grid.gap),
             verticalArrangement = Arrangement.spacedBy(grid.rowGap),
         ) {
-            itemsIndexed(items, key = { index, _ -> itemKeys[index] }) { _, card ->
-                VideoCardTile(
-                    card = card, grid = grid, showProgress = showProgress,
-                    onOpenUploader = onOpenUploader, removal = removal,
-                    synced = watchLaterSynced, saved = watchLaterSynced && card.bvid in savedIds, onToggleWatchLater = { actions.toggleCardWatchLater(card) },
-                ) {
-                    val now = android.os.SystemClock.uptimeMillis()
-                    val previous = lastOpen
-                    if (previous == null || previous.first != card.bvid || now - previous.second >= 400L) {
-                        lastOpen = card.bvid to now
-                        onOpen(card)
+            itemsIndexed(items, key = { index, _ -> itemKeys[index] }, contentType = { _, _ -> "video" }) { _, card ->
+                val toggleWatchLater = remember(card, actions) { { actions.toggleCardWatchLater(card) } }
+                val open = remember(card) {
+                    {
+                        val now = android.os.SystemClock.uptimeMillis()
+                        val previous = lastOpen[0]
+                        if (previous == null || previous.first != card.bvid || now - previous.second >= 400L) {
+                            lastOpen[0] = card.bvid to now
+                            latestOpen(card)
+                        }
                     }
                 }
+                VideoCardTile(
+                    card = card, grid = grid, showProgress = showProgress, scrolling = scrolling,
+                    onOpenUploader = openUploader, removal = removal,
+                    synced = watchLaterSynced, saved = watchLaterSynced && card.bvid in savedIds,
+                    onToggleWatchLater = toggleWatchLater, onClick = open,
+                )
             }
-            item(span = { GridItemSpan(maxLineSpan) }, key = "footer") {
+            item(span = { GridItemSpan(maxLineSpan) }, key = "footer", contentType = "footer") {
                 Box(Modifier.fillMaxWidth().height(64.dp), contentAlignment = Alignment.Center) {
                     if (loadingMore) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
@@ -257,6 +271,7 @@ internal fun VideoGrid(
 private fun VideoCardTile(
     card: VideoCard,
     grid: VideoGridLayout,
+    scrolling: () -> Boolean,
     showProgress: Boolean,
     onOpenUploader: (Long, String) -> Unit,
     removal: CardRemoval?,
@@ -266,36 +281,39 @@ private fun VideoCardTile(
     onClick: () -> Unit,
 ) {
     val palette = LocalBiliPalette.current
-    // Hover only touches the layer and draw phases. The tile, its cover and its text stay put.
     val source = remember { MutableInteractionSource() }
     val lift = rememberHoverLift(source)
-    val shape = RoundedCornerShape(grid.radius)
+    // One layer for the life of the tile. A resting tile never even observes the scroll state.
+    val coverLift = Modifier.graphicsLayer {
+        val raised = lift.value
+        val scale = if (raised == 0f || scrolling()) 1f else 1f + 0.03f * raised
+        scaleX = scale
+        scaleY = scale
+    }
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .graphicsLayer {
-                val scale = 1f + 0.03f * lift.value
-                scaleX = scale
-                scaleY = scale
-            }
-            .clip(shape)
-            .drawBehind { drawRect(lerp(palette.tileSurface, palette.tileSurfaceHover, lift.value.coerceIn(0f, 1f))) }
-            .biliRimHighlight(palette.rimLight, grid.radius, strength = { 0.6f + 0.4f * lift.value })
+            .clip(grid.shape)
+            .background(palette.tileSurface)
             .semantics { contentDescription = "打开视频" }
             .biliClickable(radius = grid.radius, interactionSource = source, onClick = onClick),
     ) {
-        Box(Modifier.fillMaxWidth().aspectRatio(grid.coverRatio)) {
-            BiliCoverImage(url = card.coverUrl, contentDescription = card.title, aspectRatio = grid.coverRatio)
+        Box(Modifier.fillMaxWidth().aspectRatio(grid.coverRatio).clipToBounds()) {
+            BiliCoverImage(
+                url = card.coverUrl, modifier = coverLift, contentDescription = card.title,
+                aspectRatio = grid.coverRatio, scrolling = scrolling, width = grid.cardWidth,
+            )
             // Soft bottom scrim keeps white metadata legible on bright covers.
             Box(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .fillMaxHeight(0.46f)
-                    .background(Brush.verticalGradient(*BiliMediaColors.CoverVignette)),
+                    .drawWithCache {
+                        val scrim = Brush.verticalGradient(*BiliMediaColors.CoverVignette, endY = size.height)
+                        onDrawBehind { drawRect(scrim) }
+                    },
             )
-            // The mirror edge has to sit on the picture. The one under the tile is hidden by it.
-            Box(Modifier.fillMaxSize().biliRimHighlight(Color.White.copy(alpha = .5f), grid.radius, strength = { 0.7f + 0.3f * lift.value }))
             if (card.badgeText.isNotBlank()) {
                 BiliPill(
                     text = card.badgeText,
@@ -333,13 +351,13 @@ private fun VideoCardTile(
                     }
                 }
             }
-            BoxWithConstraints(
+            Box(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .fillMaxWidth()
-                    .padding(start = 12.dp, end = 12.dp, bottom = 9.dp),
+                    .padding(start = CoverStatInset, end = CoverStatInset, bottom = 9.dp),
             ) {
-                val showDanmakuStat = maxWidth >= 188.dp && card.danmakuCount > 0
+                val showDanmakuStat = grid.showDanmakuStat && card.danmakuCount > 0
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -466,7 +484,7 @@ internal fun SkeletonGrid(columns: Int) {
     val palette = LocalBiliPalette.current
     val shimmer = rememberBiliShimmer()
     BoxWithConstraints(Modifier.fillMaxSize()) {
-        val grid = VideoGridLayout(maxWidth, maxHeight, columns)
+        val grid = remember(maxWidth, maxHeight, columns) { VideoGridLayout(maxWidth, maxHeight, columns) }
         LazyVerticalGrid(
             columns = GridCells.Fixed(grid.columns),
             modifier = Modifier.fillMaxSize(),
@@ -500,6 +518,8 @@ internal fun SkeletonGrid(columns: Int) {
     }
 }
 
+private val UploaderShape = RoundedCornerShape(BiliTokens.CardRadius)
+
 @Composable
 internal fun FollowingGrid(
     creators: List<FollowedUploader>,
@@ -518,10 +538,10 @@ internal fun FollowingGrid(
         horizontalArrangement = Arrangement.spacedBy(BiliTokens.GridGapH),
         verticalArrangement = Arrangement.spacedBy(BiliTokens.GridGapV),
     ) {
-        itemsIndexed(creators, key = { index, _ -> creatorKeys[index] }) { _, up ->
+        itemsIndexed(creators, key = { index, _ -> creatorKeys[index] }, contentType = { _, _ -> "uploader" }) { _, up ->
             Row(
                 Modifier.fillMaxWidth()
-                    .background(palette.tileSurface, RoundedCornerShape(BiliTokens.CardRadius))
+                    .background(palette.tileSurface, UploaderShape)
                     .biliRimHighlight(palette.rimLight, BiliTokens.CardRadius)
                     .biliClickable(radius = BiliTokens.CardRadius) { actions.openUpSpace(up.mid, up.name) }
                     .padding(20.dp),

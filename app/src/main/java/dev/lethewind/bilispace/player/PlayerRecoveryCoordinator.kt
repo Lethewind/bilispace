@@ -72,6 +72,14 @@ internal fun PlaybackException.isExpiredOrForbiddenHttpError(): Boolean {
     return errorCode == PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS && status == null
 }
 
+/** Worth asking the same address again a little later. An unclassified IO error is not. */
+internal fun PlaybackException.isTransientNetworkFailure(): Boolean {
+    val status = httpStatusCode()
+    if (status != null) return status in 500..599 || status == 408 || status == 429
+    return errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED ||
+        errorCode == PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT
+}
+
 internal data class StreamRefreshRequest(
     val bvid: String,
     val cid: Long,
@@ -87,6 +95,8 @@ internal sealed interface ErrorRecoveryAction {
     data class SwitchSource(val nextIndex: Int) : ErrorRecoveryAction
     data class RefreshExpiredStream(val request: StreamRefreshRequest, val attempt: Int) : ErrorRecoveryAction
     data object RestartRenderers : ErrorRecoveryAction
+    data class RetryLater(val delayMs: Long, val attempt: Int) : ErrorRecoveryAction
+    data class LowerQuality(val request: StreamRefreshRequest) : ErrorRecoveryAction
     data class Fail(val message: String) : ErrorRecoveryAction
 }
 
@@ -95,8 +105,21 @@ internal sealed interface StallDecision {
     data class SwitchSource(val nextIndex: Int, val attempt: Int, val codec: VideoCodec?) : StallDecision
     data class Reprepare(val attempt: Int, val codec: VideoCodec?) : StallDecision
     data class RestartRenderers(val attempt: Int, val codec: VideoCodec?) : StallDecision
+    data class LowerQuality(val request: StreamRefreshRequest) : StallDecision
     data class ReportStallError(val message: String) : StallDecision
 }
+
+/** Spent budgets, plus [total], which only a new load or a manual retry resets. */
+internal data class RecoveryCounts(
+    val total: Int = 0,
+    val networkRetries: Int = 0,
+    val sourceSwitches: Int = 0,
+    val urlRefreshes: Int = 0,
+    val stalls: Int = 0,
+    val lowBuffer: Int = 0,
+    val qualityDrops: Int = 0,
+    val decoderRebuilt: Boolean = false,
+)
 
 /**
  * Coordinates stream session generations, CDN/codec/audio fallback selection,
@@ -107,6 +130,8 @@ internal class PlayerRecoveryCoordinator(
     private val maxLowBufferRecoveries: Int = DEFAULT_MAX_LOW_BUFFER_RECOVERIES,
     private val maxUrlRefreshes: Int = DEFAULT_MAX_URL_REFRESHES,
     private val maxErrorSwitches: Int = DEFAULT_MAX_ERROR_SWITCHES,
+    private val maxNetworkRetries: Int = DEFAULT_MAX_NETWORK_RETRIES,
+    private val maxQualityDrops: Int = DEFAULT_MAX_QUALITY_DROPS,
 ) {
     var sources: List<PlaybackSource> = emptyList()
         private set
@@ -143,6 +168,15 @@ internal class PlayerRecoveryCoordinator(
     private var decoderRebuilt: Boolean = false
     private var urlRefreshAttempts: Int = 0
     private var errorSwitches: Int = 0
+    private var networkRetries: Int = 0
+    private var qualityDrops: Int = 0
+    private var total: Int = 0
+    private var lowerQuality: Int? = null
+    private var anchorMs: Long = 0L
+    private var healthySince: Long? = null
+    private var healthyStartMs: Long = 0L
+    private var healthyLastMs: Long = 0L
+    /** A URL refresh or a delayed retry owns the next prepare. */
     private var refreshInFlight: Boolean = false
     private var interacting: Boolean = false
 
@@ -164,6 +198,18 @@ internal class PlayerRecoveryCoordinator(
     val isRefreshInFlight: Boolean
         get() = refreshInFlight
 
+    val counts: RecoveryCounts
+        get() = RecoveryCounts(total, networkRetries, errorSwitches, urlRefreshAttempts, recoveries,
+            lowBufferRecoveries, qualityDrops, decoderRebuilt)
+
+    /** Remember where the viewer is while the decoder is known to be right. */
+    fun notePosition(positionMs: Long, ready: Boolean) {
+        if (ready && positionMs > 0L) anchorMs = positionMs
+    }
+
+    /** A failed or replaced source can report zero. A real seek to zero moves the anchor there as well. */
+    fun resumePosition(liveMs: Long): Long = if (liveMs > 0L) liveMs else anchorMs
+
     fun beginLoad(switching: Boolean): Long {
         val id = ++loadId
         refreshInFlight = false
@@ -173,6 +219,7 @@ internal class PlayerRecoveryCoordinator(
             stalledSince = null
             lowBufferStalledSince = null
             trickleSince = null
+            anchorMs = 0L
             resetStablePlaybackTracking()
         }
         return id
@@ -210,6 +257,7 @@ internal class PlayerRecoveryCoordinator(
     }
 
     fun clearStallTimer() {
+        healthySince = null
         stalledSince = null
         lowBufferStalledSince = null
         trickleSince = null
@@ -229,7 +277,9 @@ internal class PlayerRecoveryCoordinator(
         lowBufferStalledSince = null
         trickleSince = null
         resetStablePlaybackTracking()
+        healthySince = null
         progressTargetMs = targetMs
+        anchorMs = targetMs.coerceAtLeast(0L)
         preSeekPositionMs = previousMs
         awaitingFirstProgress = true
     }
@@ -248,6 +298,9 @@ internal class PlayerRecoveryCoordinator(
         decoderRebuilt = false
         urlRefreshAttempts = 0
         errorSwitches = 0
+        networkRetries = 0
+        qualityDrops = 0
+        total = 0
         refreshInFlight = false
     }
 
@@ -260,6 +313,7 @@ internal class PlayerRecoveryCoordinator(
         if (resetBudget) resetBudget() else refreshInFlight = false
         streamKey = plan.streamKey
         this.requestMeta = requestMeta
+        lowerQuality = plan.lowerQuality
         sources = sourcesFor(plan)
         index = 0
         setPlaybackError(null)
@@ -288,6 +342,20 @@ internal class PlayerRecoveryCoordinator(
 
     fun markDecoderRebuilt() {
         decoderRebuilt = true
+    }
+
+    /** Walk the mirrors again, but never return to an audio track that AAC already replaced. */
+    fun beginDelayedRetry() {
+        refreshInFlight = false
+        index = aacIndex.takeIf { it in 0..index } ?: 0
+    }
+
+    private fun takeLowerQuality(): StreamRefreshRequest? {
+        val meta = requestMeta ?: return null
+        val quality = lowerQuality ?: return null
+        if (qualityDrops >= maxQualityDrops) return null
+        qualityDrops++
+        return meta.copy(quality = quality, httpStatus = null)
     }
 
     fun finishRefreshAttempt() {
@@ -352,6 +420,14 @@ internal class PlayerRecoveryCoordinator(
         error: PlaybackException,
         avcFallbacks: AvcFallbacks,
         hasRefresher: Boolean,
+    ): ErrorRecoveryAction = chooseErrorRecovery(error, avcFallbacks, hasRefresher).also {
+        if (it != ErrorRecoveryAction.Ignore && it !is ErrorRecoveryAction.Fail) total++
+    }
+
+    private fun chooseErrorRecovery(
+        error: PlaybackException,
+        avcFallbacks: AvcFallbacks,
+        hasRefresher: Boolean,
     ): ErrorRecoveryAction {
         stalledSince = null
         lowBufferStalledSince = null
@@ -389,6 +465,18 @@ internal class PlayerRecoveryCoordinator(
         ) {
             return ErrorRecoveryAction.RestartRenderers
         }
+        val transient = error.isTransientNetworkFailure()
+        if (transient && networkRetries < maxNetworkRetries && errorSwitches < maxErrorSwitches) {
+            val delayMs = NETWORK_RETRY_BASE_MS shl networkRetries
+            networkRetries++
+            refreshInFlight = true
+            return ErrorRecoveryAction.RetryLater(delayMs, networkRetries)
+        }
+        // A container that neither parser can read is reported, not hidden behind a lower quality.
+        val decoding = error.isVideoFormatFailure() && !error.isVideoParserFailure()
+        if (transient || decoding || error.isExpiredOrForbiddenHttpError()) {
+            takeLowerQuality()?.let { return ErrorRecoveryAction.LowerQuality(it) }
+        }
         return ErrorRecoveryAction.Fail("播放失败 (${error.errorCodeName})")
     }
 
@@ -398,8 +486,19 @@ internal class PlayerRecoveryCoordinator(
         nowMs: Long,
         tick: Boolean,
         avcFallbacks: AvcFallbacks,
+    ): StallDecision = chooseStallRecovery(sample, player, nowMs, tick, avcFallbacks).also {
+        if (it != StallDecision.None && it !is StallDecision.ReportStallError) total++
+    }
+
+    private fun chooseStallRecovery(
+        sample: Playback,
+        player: Player,
+        nowMs: Long,
+        tick: Boolean,
+        avcFallbacks: AvcFallbacks,
     ): StallDecision {
-        if (sources.isEmpty() || index !in sources.indices) return StallDecision.None
+        if (sources.isEmpty() || index !in sources.indices || refreshInFlight) return StallDecision.None
+        trackHealthyPlayback(sample, player, nowMs)
         trackStablePlaybackForLowBufferBudget(sample, player, nowMs)
         val highBufferStalled = isStalled(sample, player, nowMs)
         val lowBufferStalled = isLowBufferBufferingStalled(sample, player, nowMs)
@@ -426,6 +525,7 @@ internal class PlayerRecoveryCoordinator(
             trickleSince = null
             resetStablePlaybackTracking()
             if (lowBufferRecoveries >= maxLowBufferRecoveries) {
+                takeLowerQuality()?.let { return StallDecision.LowerQuality(it) }
                 stallPosition = sample.positionMs
                 setPlaybackError("缓冲超时，请点击重试或切换清晰度", stall = true)
                 return StallDecision.ReportStallError(errorMessage.orEmpty())
@@ -452,6 +552,33 @@ internal class PlayerRecoveryCoordinator(
             return StallDecision.SwitchSource(nextIndex = index, attempt = lowBufferRecoveries, codec = codec)
         }
         return StallDecision.None
+    }
+
+    /**
+     * Isolated failures hours apart must not add up to a fatal one. Demanding real progress in
+     * between keeps a source that fails right after every retry inside its budget.
+     */
+    private fun trackHealthyPlayback(sample: Playback, player: Player, nowMs: Long) {
+        val spent = errorSwitches + networkRetries + urlRefreshAttempts > 0
+        if (!spent || interacting || sample.error != null ||
+            player.playbackState != Player.STATE_READY || !player.playWhenReady
+        ) {
+            healthySince = null
+            return
+        }
+        val since = healthySince
+        if (since == null || sample.positionMs < healthyLastMs) {
+            healthySince = nowMs
+            healthyStartMs = sample.positionMs
+        } else if (nowMs - since >= ERROR_BUDGET_RESET_MS &&
+            sample.positionMs - healthyStartMs >= ERROR_BUDGET_RESET_PROGRESS_MS
+        ) {
+            errorSwitches = 0
+            networkRetries = 0
+            urlRefreshAttempts = 0
+            healthySince = null
+        }
+        healthyLastMs = sample.positionMs
     }
 
     private fun trackStablePlaybackForLowBufferBudget(sample: Playback, player: Player, nowMs: Long) {
@@ -599,6 +726,8 @@ internal class PlayerRecoveryCoordinator(
         index = 0
         streamKey = null
         requestMeta = null
+        lowerQuality = null
+        anchorMs = 0L
         stalledSince = null
         stallPosition = 0L
         lowBufferStalledSince = null
@@ -618,6 +747,12 @@ internal class PlayerRecoveryCoordinator(
         const val DEFAULT_MAX_LOW_BUFFER_RECOVERIES = 2
         const val DEFAULT_MAX_URL_REFRESHES = 2
         const val DEFAULT_MAX_ERROR_SWITCHES = 24
+        const val DEFAULT_MAX_NETWORK_RETRIES = 3
+        const val DEFAULT_MAX_QUALITY_DROPS = 2
+        /** Waits of 1, 2 and 4 seconds, after the loader's own retries. */
+        internal const val NETWORK_RETRY_BASE_MS = 1_000L
+        internal const val ERROR_BUDGET_RESET_MS = 60_000L
+        internal const val ERROR_BUDGET_RESET_PROGRESS_MS = 30_000L
         private const val MIN_STALL_BUFFER_AHEAD_MS = 3_000L
         private const val RUNNING_STALL_TIMEOUT_MS = 4_500L
         private const val EXHAUSTED_STALL_TIMEOUT_MS = 6_000L

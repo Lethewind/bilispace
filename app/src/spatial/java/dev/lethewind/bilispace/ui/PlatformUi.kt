@@ -3,9 +3,11 @@ package dev.lethewind.bilispace.ui
 import androidx.compose.ui.platform.LocalContext
 import dev.lethewind.bilispace.BiliSpaceApp
 import dev.lethewind.bilispace.BuildConfig
+import dev.lethewind.bilispace.state.OwnWindowBackHandler
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
@@ -51,11 +53,15 @@ import com.pico.spatial.ui.platform.ViewPoint
 internal val platformTypography @Composable get() = PicoTheme.typography
 
 @Composable
-internal fun CompanionWindow(content: @Composable () -> Unit) {
+internal fun CompanionWindow(onBack: (() -> Unit)?, content: @Composable () -> Unit) {
     Subwindow(
         followViewpoints = setOf(ViewPoint.Front, ViewPoint.Right),
         placement = SubwindowPlacement.Right,
-    ) { content() }
+        focusable = onBack != null,
+    ) {
+        if (onBack != null) OwnWindowBackHandler(onBack)
+        content()
+    }
 }
 
 @Composable
@@ -112,7 +118,7 @@ fun BiliSpatialTheme(
         if (hasPicoSpaceWindowAttributes) {
             PicoTheme(colorScheme = scheme) {
                 CompositionLocalProvider(LocalContentColor provides palette.primaryInk) {
-                    content()
+                    BiliShimmerHost(content)
                 }
             }
         } else {
@@ -124,14 +130,14 @@ fun BiliSpatialTheme(
                     LocalContentColor provides palette.primaryInk,
                     LocalIndication provides SilentIndication,
                 ) {
-                    content()
+                    BiliShimmerHost(content)
                 }
             } else {
                 CompositionLocalProvider(
                     LocalContentColor provides palette.primaryInk,
                     LocalIndication provides SilentIndication,
                 ) {
-                    content()
+                    BiliShimmerHost(content)
                 }
             }
         }
@@ -341,7 +347,8 @@ fun BiliTextButton(
             feedback(cue)
             onClick()
         },
-        modifier = modifier.defaultMinSize(minHeight = BiliTokens.HitMin).picoFeedback(source),
+        modifier = modifier.defaultMinSize(BiliTokens.ButtonMinWidth, BiliTokens.HitMin).picoFeedback(source),
+        contentPadding = PaddingValues(horizontal = 20.dp),
         enabled = enabled,
         size = ButtonDefaults.Regular,
         colors = ButtonDefaults.buttonColors(

@@ -4,6 +4,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.MotionEvent
 import android.view.ViewGroup
+import android.view.inspector.WindowInspector
 import androidx.compose.ui.node.RootForTest
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
@@ -101,8 +102,13 @@ class RegressionFlowReplayTest {
             idle(400)
 
             // Children before parents, like PicoCU's @ref order. Nodes without bounds are not on screen.
-            fun nodes() = decor.descendants.filterIsInstance<RootForTest>().onEach { it.measureAndLayoutForTest() }.toList()
-                .flatMap { it.semanticsOwner.unmergedRootSemanticsNode.walk() }.filter { it.layoutInfo.isPlaced && !it.boundsInRoot.isEmpty }
+            fun nodes() = WindowInspector.getGlobalWindowViews().filterIsInstance<ViewGroup>()
+                .flatMap { window ->
+                    window.descendants.filterIsInstance<RootForTest>().flatMap { owner ->
+                        owner.measureAndLayoutForTest()
+                        owner.semanticsOwner.unmergedRootSemanticsNode.walk()
+                    }.toList()
+                }.filter { it.layoutInfo.isPlaced && !it.boundsInRoot.isEmpty }
             fun find(selector: JsonObject): SemanticsNode? {
                 val (kind, value) = selector.entries.single().let { it.key to it.value.jsonPrimitive.content }
                 return nodes().firstOrNull { node ->

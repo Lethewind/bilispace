@@ -32,6 +32,7 @@ class V15VisualTest : VisualWindowTest() {
             data.player = data.player.copy(companionOpen = !data.player.companionOpen)
         }
 
+        override fun closeCompanion() = toggleCompanion(null)
         override fun openCommentThread(comment: CommentItem) {
             data.player = data.player.copy(activeCommentThread = CommentThreadState(comment, comment.topReplies))
         }
@@ -84,6 +85,7 @@ class V15VisualTest : VisualWindowTest() {
         data.player = data.player.copy(companionOpen = true, comments = listOf(root, second))
         player {
             fullyVisible("收起详情")
+            useCompanion()
             assertEquals(1, texts(data.player.detail!!.authorName).size)
             tap("热评")
             fullyVisible(root.message)
@@ -102,7 +104,7 @@ class V15VisualTest : VisualWindowTest() {
             val input = field().boundsInRoot
             val list = nodes.single { it.config.contains(SemanticsActions.ScrollToIndex) }
             val viewport = list.boundsInRoot
-            println("split ${width}x$height hot=$hot thread=$viewport input=$input details=${text("收起详情").boundsInRoot}")
+            println("split ${width}x$height hot=$hot thread=$viewport input=$input details=${targetView.width}x${targetView.height}")
             assertTrue(viewport.height > height * .75f)
             assertTrue(viewport.top > text(back).boundsInRoot.bottom && viewport.bottom < input.top)
             capture("v15_thread_$width", height, width)
@@ -113,6 +115,7 @@ class V15VisualTest : VisualWindowTest() {
             assertEquals(input, field().boundsInRoot)
             tap(back)
             fullyVisible(second.message)
+            usePlayer()
             tap("收起详情")
             assertFalse(data.player.companionOpen)
         }
@@ -125,8 +128,9 @@ class V15VisualTest : VisualWindowTest() {
         data.player = data.player.copy(companionOpen = true,
             activeCommentThread = CommentThreadState(root, listOf(reply)))
         player {
-            assertTrue(texts("收起详情").isEmpty())
-            val close = icon("收起详情").boundsInRoot
+            fullyVisible("收起详情")
+            useCompanion()
+            val close = icon("关闭详情").boundsInRoot
             assertTrue(close.width >= 20f)
             val list = nodes.single { it.config.contains(SemanticsActions.ScrollToIndex) }
             assertTrue(text(root.message).boundsInRoot.height > list.boundsInRoot.height * .65f)

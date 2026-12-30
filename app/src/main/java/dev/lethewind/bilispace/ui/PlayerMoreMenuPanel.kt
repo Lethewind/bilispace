@@ -374,7 +374,7 @@ internal fun MoreMenuPanel(
     // The header stays put. Feedback only replaces what is left of the tabs, so no target ever shifts.
     val roomy = contentSize.width >= 600.dp
     Row(
-        Modifier.fillMaxWidth().height(MenuHit),
+        Modifier.fillMaxWidth().height(BiliTokens.HitCompact),
         horizontalArrangement = Arrangement.spacedBy(8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -405,7 +405,7 @@ internal fun MoreMenuPanel(
         }
         SpatialTooltipIconButton(
             label = "关闭更多功能",
-            modifier = Modifier.size(MenuHit),
+            modifier = Modifier.size(BiliTokens.HitCompact),
             icon = R.drawable.ic_bili_close,
             onClick = onDismiss,
             iconSize = 20.dp,
@@ -413,7 +413,7 @@ internal fun MoreMenuPanel(
     }
     Spacer(Modifier.height(MenuGap))
 
-    val bodyHeight = (contentSize.height - MenuHit - MenuGap).coerceAtLeast(0.dp)
+    val bodyHeight = (contentSize.height - BiliTokens.HitCompact - MenuGap).coerceAtLeast(0.dp)
     val grid = with(LocalDensity.current) { moreMenuGrid(pages.values, contentSize.width, bodyHeight) }
     key(page) {
         val scroll = rememberScrollState()
@@ -442,11 +442,11 @@ internal fun MoreMenuPanel(
 private fun MoreMenuTab(label: String, active: Boolean, onClick: () -> Unit) {
     val palette = LocalBiliPalette.current
     Box(
-        Modifier.height(MenuHit).widthIn(min = 56.dp)
+        Modifier.height(BiliTokens.HitCompact).widthIn(min = BiliTokens.CompactButtonMinWidth)
             .background(if (active) palette.selectFill else palette.controlFill, CircleShape)
             .semantics { selected = active }
             .biliClickable(BiliTokens.PillRadius, cue = BiliCue.Select, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(label, style = BiliType.meta().copy(fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium),
@@ -454,7 +454,7 @@ private fun MoreMenuTab(label: String, active: Boolean, onClick: () -> Unit) {
     }
 }
 
-/** Slimmer than [BiliPill]: two lines have to fit beside the 48dp tabs. */
+/** Slimmer than [BiliPill]: two lines have to fit beside the tabs. */
 @Composable
 private fun MenuStatus(label: String, active: Boolean = false) {
     val palette = LocalBiliPalette.current

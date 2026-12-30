@@ -71,6 +71,8 @@ data class AppSettings(
     val preferHiResAudio: Boolean = false,
     val skipIntroSec: Int = 0,
     val skipOutroSec: Int = 0,
+    /** Native binaural rendering. Off until the viewer turns it on. */
+    val spatialAudio: Boolean = false,
 )
 
 data class SubtitleCue(val fromMs: Long = 0, val toMs: Long = 0, val content: String = "")
@@ -312,6 +314,8 @@ data class DanmakuItem(
     val isSelf: Boolean = false,
 )
 
+enum class SpatialDanmakuMode { FLAT, CONCENTRIC, RIBBONS }
+
 @kotlinx.serialization.Serializable
 data class DanmakuSettings(
     val enabled: Boolean = true,
@@ -327,7 +331,21 @@ data class DanmakuSettings(
     val protectPicture: Boolean = false,
     /** Wrap the lines around a curved cinema screen. Off keeps them on the flat panel. */
     val curved: Boolean = true,
+    /** Persist separately so the cinema's curved switch restores the last depth choice. */
+    val zonedDepth: Boolean = true,
 ) {
+    val spatialMode get() = when {
+        !curved -> SpatialDanmakuMode.FLAT
+        zonedDepth -> SpatialDanmakuMode.RIBBONS
+        else -> SpatialDanmakuMode.CONCENTRIC
+    }
+
+    fun withSpatialMode(mode: SpatialDanmakuMode) = when (mode) {
+        SpatialDanmakuMode.FLAT -> copy(curved = false)
+        SpatialDanmakuMode.CONCENTRIC -> copy(curved = true, zonedDepth = false)
+        SpatialDanmakuMode.RIBBONS -> copy(curved = true, zonedDepth = true)
+    }
+
     val screenLimit get() = maxOnScreen.coerceIn(1, MAX_ON_SCREEN)
 
     companion object {
@@ -685,6 +703,8 @@ interface BiliSpaceActions {
     fun seekRelative(deltaMs: Long)
     fun toggleTheaterDimming()
     fun toggleCompanion(tab: CompanionTab? = null)
+    /** Always ends closed. Every close control uses this, so a repeated press cannot reopen the panel. */
+    fun closeCompanion() = toggleCompanion(null)
     fun updateDanmakuSettings(transform: (DanmakuSettings) -> DanmakuSettings)
     fun toggleLike()
     fun giveCoin()

@@ -1,5 +1,6 @@
 package dev.lethewind.bilispace.ui
 
+import android.view.WindowManager.LayoutParams
 import androidx.annotation.DrawableRes
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.LocalIndication
@@ -22,6 +23,11 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.PopupPositionProvider
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Popup
@@ -49,13 +55,30 @@ fun BiliSpatialTheme(
         LocalBiliPalette provides palette,
         LocalBiliAppearance provides appearanceMode,
         LocalIndication provides SilentIndication,
-        content = content,
+        content = { BiliShimmerHost(content) },
     )
 }
 
+private object RightOfPlayer : PopupPositionProvider {
+    override fun calculatePosition(
+        anchorBounds: IntRect,
+        windowSize: IntSize,
+        layoutDirection: LayoutDirection,
+        popupContentSize: IntSize,
+    ) = IntOffset(anchorBounds.right, anchorBounds.center.y - popupContentSize.height / 2)
+}
+
 @Composable
-internal fun CompanionWindow(content: @Composable () -> Unit) {
-    Popup(alignment = Alignment.CenterEnd, properties = PopupProperties(focusable = true), content = content)
+internal fun CompanionWindow(onBack: (() -> Unit)?, content: @Composable () -> Unit) {
+    // Let a tap in the player go directly to its window, even while editing a comment.
+    val flags = LayoutParams.FLAG_NOT_TOUCH_MODAL or LayoutParams.FLAG_LAYOUT_NO_LIMITS or
+        (if (onBack == null) LayoutParams.FLAG_NOT_FOCUSABLE else 0)
+    Popup(
+        popupPositionProvider = RightOfPlayer,
+        onDismissRequest = onBack,
+        properties = PopupProperties(flags = flags, dismissOnClickOutside = false),
+        content = content,
+    )
 }
 
 class BiliFeedback internal constructor(private val view: android.view.View) {
@@ -170,7 +193,7 @@ fun BiliTextButton(
         else -> palette.primaryInk
     }
     Row(
-        modifier.defaultMinSize(minHeight = BiliTokens.HitMin)
+        modifier.defaultMinSize(BiliTokens.ButtonMinWidth, BiliTokens.HitMin)
             .background(if (primary && enabled) palette.buttonFill(accent) else palette.controlFill, CircleShape)
             .biliClickable(BiliTokens.PillRadius, enabled, cue, onClick = onClick)
             .padding(horizontal = 20.dp),

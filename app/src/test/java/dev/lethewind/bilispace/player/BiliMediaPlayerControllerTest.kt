@@ -14,10 +14,12 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.TrackGroup
 import androidx.media3.common.Tracks
+import androidx.media3.common.audio.AudioProcessingPipeline
 import androidx.media3.common.audio.AudioProcessor.AudioFormat
 import androidx.media3.exoplayer.ExoPlaybackException
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.MediaSource
+import com.google.common.collect.ImmutableList
 import dev.lethewind.bilispace.api.BiliCookieStore
 import dev.lethewind.bilispace.model.DashStream
 import dev.lethewind.bilispace.model.PlayStreamInfo
@@ -297,8 +299,55 @@ class BiliMediaPlayerControllerTest {
         assertNull(media.playback.value.error)
     }
 
+    @Test fun surroundCanStartDryAndSwitchWithoutReconfiguration() {
+        load()
+        val decoder = decoders.single()
+        val prepares = decoder.prepares
+        val pipeline = AudioProcessingPipeline(ImmutableList.of(decoder.audio))
+        val surround = AudioFormat(48_000, 6, C.ENCODING_PCM_FLOAT)
+        val stereo = AudioFormat(48_000, 2, C.ENCODING_PCM_FLOAT)
+        assertEquals(stereo, pipeline.configure(surround))
+        pipeline.flush()
+        assertTrue(pipeline.isOperational)
+
+        // Hold a constant front-left signal through the full ramp and kernel delay.
+        val input = ByteBuffer.allocateDirect(128 * surround.bytesPerFrame).order(ByteOrder.nativeOrder())
+        repeat(128) { input.putFloat(it * surround.bytesPerFrame, 0.4f) }
+        fun settledLeft(): Float {
+            var left = 0f
+            repeat(18) {
+                input.rewind()
+                pipeline.queueInput(input)
+                val output = pipeline.output
+                assertEquals(128 * stereo.bytesPerFrame, output.remaining())
+                left = output.getFloat(output.limit() - stereo.bytesPerFrame)
+                output.position(output.limit())
+            }
+            return left
+        }
+
+        val previous = SpatialAudioSettings.current
+        try {
+            assertFalse(previous.enabled)
+            val dry = settledLeft()
+            assertTrue(dry > 0f)
+            media.setSpatialAudio(true)
+            assertNotEquals(dry, settledLeft(), 0.01f)
+            media.setSpatialAudio(false)
+            assertEquals(dry, settledLeft(), 1e-5f)
+            assertSame(decoder, decoders.single())
+            assertEquals(prepares, decoder.prepares)
+            assertEquals(0, decoder.releases)
+        } finally {
+            SpatialAudioSettings.current = previous
+        }
+    }
+
     @Test fun warmSwitchAndRebuildMoveTheFirstNativeBlockToTheLatestHeadPose() = runTest {
         assumeTrue(java.lang.Boolean.getBoolean("bilispace.testPicoJni"))
+        // Native rendering is off by default; turn it on the way the app does.
+        val previous = SpatialAudioSettings.current
+        media.setSpatialAudio(true) // the in-app switch: reaches the decoder that already exists
         val surround = AudioFormat(48_000, 6, C.ENCODING_PCM_FLOAT)
         fun Decoder.configure() {
             audio.configure(surround)
@@ -348,6 +397,7 @@ class BiliMediaPlayerControllerTest {
         media.release()
         media.headPoseSink.push(0f, 0f, 0f, 0f, 0f, 0f, 1f)
         assertEquals(0, rebuilt.audio.latencyFrames)
+        SpatialAudioSettings.current = previous
     }
 
     @Test fun warmSwitchWaitsForPostSeekReadyBeforeSwappingSurfaceAndReleasingOld() = runTest {

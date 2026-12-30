@@ -12,12 +12,15 @@ import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.addCallback
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
+import androidx.activity.findViewTreeOnBackPressedDispatcherOwner
 import androidx.annotation.RequiresApi
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.lifecycle.Lifecycle
@@ -39,7 +42,7 @@ import kotlinx.coroutines.launch
 private fun MainBrowseUiState.backAction(): (BiliSpaceActions.() -> Unit)? = when {
     qrLogin.visible -> BiliSpaceActions::dismissQrLogin
     player.cinemaSessionActive -> BiliSpaceActions::exitCinemaStage
-    player.companionOpen -> ({ toggleCompanion() })
+    player.companionOpen -> BiliSpaceActions::closeCompanion
     player.audioOnlyMode -> ({ setAudioOnlyMode(false) })
     player.isOpen -> BiliSpaceActions::closePlayer
     settingsOpen -> BiliSpaceActions::closeSettings
@@ -232,6 +235,24 @@ internal fun BindWindowBackDispatcher(backLayers: BackLayerRegistry) {
                 boundDispatcher = null
             }
         }
+    }
+}
+
+/**
+ * Handles Back in a window that owns a dispatcher, such as the dialog behind a PICO Subwindow.
+ * The SDK leaves an enabled no-op callback there, and [LocalOnBackPressedDispatcherOwner] points at the
+ * shared stack, so a plain BackHandler never sees that window's Back. The newest callback wins.
+ */
+@Composable
+internal fun OwnWindowBackHandler(onBack: () -> Unit) {
+    val view = LocalView.current
+    val currentBack by rememberUpdatedState(onBack)
+    DisposableEffect(view) {
+        val callback = object : OnBackPressedCallback(true) {
+            override fun handleOnBackPressed() = currentBack()
+        }
+        view.findViewTreeOnBackPressedDispatcherOwner()?.onBackPressedDispatcher?.addCallback(callback)
+        onDispose { callback.remove() }
     }
 }
 

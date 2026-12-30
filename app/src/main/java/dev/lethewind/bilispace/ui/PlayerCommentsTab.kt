@@ -53,7 +53,7 @@ internal fun CommentsTab(state: PlayerUiState, actions: BiliSpaceActions, compac
     val root = thread?.root
     val comments = remember(state.comments) { state.comments.sortedByDescending { it.isPinned } }
     val mainList = rememberLazyListState()
-    val gap = if (compact) 6.dp else 10.dp
+    val gap = if (compact) 4.dp else 10.dp
     LaunchedEffect(state.commentSortMode) { mainList.scrollToItem(0) }
     Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(gap)) {
         if (thread == null) {
@@ -61,7 +61,7 @@ internal fun CommentsTab(state: PlayerUiState, actions: BiliSpaceActions, compac
                 CommentSortMode.entries.forEach { mode ->
                     val active = state.commentSortMode == mode
                     BiliChoiceChip(mode.label, active, { actions.setCommentSortMode(mode) },
-                        Modifier.weight(1f), minHeight = if (compact) 40.dp else BiliTokens.HitCompact)
+                        Modifier.weight(1f), minHeight = if (compact) 44.dp else BiliTokens.HitCompact)
                 }
             }
         } else {
@@ -74,7 +74,7 @@ internal fun CommentsTab(state: PlayerUiState, actions: BiliSpaceActions, compac
                 }
                 SpatialTooltipIconButton(
                     label = "关闭详情", icon = R.drawable.ic_bili_close, modifier = Modifier.size(44.dp),
-                    onClick = { actions.toggleCompanion(null) }, container = Color.Transparent,
+                    onClick = actions::closeCompanion, container = Color.Transparent,
                 )
             }
         }
@@ -175,7 +175,8 @@ private fun CommentRow(
                 Text(formatRelativeTime(comment.ctimeSec), style = BiliType.caption(), color = palette.secondaryInk)
             }
             Row(
-                Modifier.height(if (compact) 40.dp else 52.dp).widthIn(min = 66.dp)
+                Modifier.height(if (compact) 44.dp else BiliTokens.HitCompact)
+                    .widthIn(min = if (compact) BiliTokens.CompactButtonMinWidth else 80.dp)
                     .background(if (liked) palette.pinkSoft else palette.controlFill, CircleShape)
                     .semantics { selected = liked }
                     .biliClickable(BiliTokens.PillRadius) { actions.toggleCommentLike(comment.rpid) }

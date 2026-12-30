@@ -25,12 +25,9 @@ internal class CurvedScreenMesh(aspect: Float, scale: Float) {
     val height: Float
 
     init {
-        require(aspect.isFinite() && aspect > 0f)
-        require(scale.isFinite() && scale > 0f)
-
         // Width is the chord. The cylinder axis passes through (0, 0, radius).
-        val width = 4.6f * scale
-        height = width / aspect
+        val width = 4.6f * safeCinemaScale(scale)
+        height = width / safeCinemaAspect(aspect)
         val halfAngle = 14.0 * PI / 180.0
         val radius = width / (2 * sin(halfAngle))
         for (column in 0..SEGMENTS) {

@@ -144,6 +144,7 @@ class V16VisualTest : VisualWindowTest() {
                 tap("点赞")
                 assertTrue(data.player.detail!!.isLiked)
                 back()
+                useCompanion()
                 for (label in listOf("热评", "选集")) {
                     tap(label)
                     val list = nodes.single { it.config.contains(SemanticsActions.ScrollToIndex) }.boundsInRoot
@@ -152,14 +153,16 @@ class V16VisualTest : VisualWindowTest() {
                     snapshot(if (label == "热评") "comments" else "parts")
                 }
             }
+            usePlayer()
             tap("收起详情")
-            checkControls(if (view.width == 720) 7 else 12)
+            checkControls(count)
             snapshot("full")
         }
     }
 
-    @Test fun small() = split(5)
-    @Test @Config(qualifiers = "zh-rCN-w960dp-h640dp-land-mdpi") fun medium() = split(7)
+    @Test @Config(qualifiers = "zh-rCN-w480dp-h580dp-port-mdpi") fun narrow() = split(5)
+    @Test fun small() = split(7)
+    @Test @Config(qualifiers = "zh-rCN-w960dp-h640dp-land-mdpi") fun medium() = split(12)
     @Test @Config(qualifiers = "zh-rCN-w1280dp-h800dp-land-mdpi") fun large() = split(12)
     @Test @Config(qualifiers = "zh-rCN-w1920dp-h1080dp-land-mdpi") fun wide() = split(12)
 
@@ -207,6 +210,7 @@ class V16VisualTest : VisualWindowTest() {
             assertNotNull(data.player.activeCommentThread)
             back()
             assertNull(data.player.activeCommentThread)
+            useCompanion()
             text("热评")
             text(data.player.comments.single().message)
             assertFalse(dispatcher.hasEnabledCallbacks())

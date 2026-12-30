@@ -85,10 +85,10 @@ fun DanmakuOverlay(
             frameTick++
             return@LaunchedEffect
         }
-        val vsync = DanmakuVSyncClock.forDisplay(view.display)
+        val vsync = DanmakuVSyncClock()
         while (isActive) {
             withFrameNanos { now ->
-                if (vsync.shouldRender(now)) {
+                if (vsync.shouldRender(now, view.display)) {
                     engine.step(now, latestSettings, density.density, density.fontScale)
                     frameTick++
                 }

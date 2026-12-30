@@ -79,7 +79,6 @@ class Compat3dActivity : ComponentActivity() {
                 }
             }
         }
-        // Embedded host renders the integrated details sidebar directly inside this flat window.
         val player = state.player.forFlatWindow()
         val systemDensity = LocalDensity.current
         val metrics = resources.displayMetrics

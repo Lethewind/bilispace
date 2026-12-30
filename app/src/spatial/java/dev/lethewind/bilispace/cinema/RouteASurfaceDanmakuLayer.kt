@@ -13,6 +13,7 @@ internal class RouteASurfaceDanmakuLayer(
     auditorium: Entity,
     private val controller: ArcDanmakuController,
     mounted: () -> Boolean,
+    unlit: Boolean,
 ) : ArcDanmakuLayer {
     private var configured = controller.screen
     private var handle = ArcDanmakuJni.nativeRouteACreate(
@@ -21,10 +22,12 @@ internal class RouteASurfaceDanmakuLayer(
         ArcDanmakuJni.BASE_CLEARANCE_M, configured.minDistance,
     ).also { check(it != 0L) }
     private val layer = try {
+        ArcDanmakuJni.nativeRouteASetTransparentFallback(handle, unlit)
         ArcStreamLayer(
             auditorium, "arcdanmaku-route-a", WIDTH, HEIGHT,
             ArcDanmakuJni.ROUTE_A_VERTS, ArcDanmakuJni.ROUTE_A_INDICES,
             { v, i -> ArcDanmakuJni.nativeRouteACopyMesh(handle, v, i) }, mounted,
+            unlit = unlit, probeAlpha = !unlit && !configured.protectedContent,
         )
     } catch (e: Throwable) {
         ArcDanmakuJni.nativeRouteADestroy(handle)

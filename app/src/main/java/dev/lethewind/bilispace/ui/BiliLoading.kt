@@ -11,7 +11,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.Stable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.State
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -32,17 +39,50 @@ class BiliShimmer internal constructor(
     internal val highlight: Color,
 )
 
-/** Slow 1.4 s, low contrast sweep. Holding it does not recompose the caller. */
+// The outermost theme owns the clock. Nested themes and lazy subcompositions inherit it.
+private class ShimmerClock : State<Float> {
+    var subscribers by mutableIntStateOf(0)
+    var animation by mutableStateOf<State<Float>?>(null)
+    override val value: Float get() = animation?.value ?: 0f
+}
+
+private val LocalShimmerClock = staticCompositionLocalOf<ShimmerClock?> { null }
+
 @Composable
-fun rememberBiliShimmer(): BiliShimmer {
-    val palette = LocalBiliPalette.current
+internal fun BiliShimmerHost(content: @Composable () -> Unit) {
+    if (LocalShimmerClock.current != null) {
+        content()
+        return
+    }
+    val clock = remember { ShimmerClock() }
+    ShimmerDriver(clock)
+    CompositionLocalProvider(LocalShimmerClock provides clock, content = content)
+}
+
+@Composable
+private fun ShimmerDriver(clock: ShimmerClock) {
+    if (clock.subscribers == 0) return
     val progress = rememberInfiniteTransition(label = "bili-shimmer").animateFloat(
         initialValue = 0f,
         targetValue = 1f,
         animationSpec = infiniteRepeatable(tween(BiliMotion.ShimmerMs, easing = LinearEasing), RepeatMode.Restart),
         label = "bili-shimmer-progress",
     )
-    return remember(progress, palette) { BiliShimmer(progress, palette.skeletonBase, palette.skeletonHighlight) }
+    DisposableEffect(clock, progress) {
+        clock.animation = progress
+        onDispose { clock.animation = null }
+    }
+}
+
+@Composable
+fun rememberBiliShimmer(): BiliShimmer {
+    val palette = LocalBiliPalette.current
+    val clock = LocalShimmerClock.current ?: remember { ShimmerClock() }
+    DisposableEffect(clock) {
+        clock.subscribers++
+        onDispose { clock.subscribers-- }
+    }
+    return remember(clock, palette) { BiliShimmer(clock, palette.skeletonBase, palette.skeletonHighlight) }
 }
 
 /** The gradient is built once per size and slid across, so a frame costs one draw and no allocation. */

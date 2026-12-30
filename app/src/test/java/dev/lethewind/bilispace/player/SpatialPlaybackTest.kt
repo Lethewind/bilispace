@@ -111,7 +111,7 @@ class SpatialPlaybackTest {
         lateinit var player: ExoPlayer
         var ended = 0
         val settings = SpatialAudioSettings.current
-        SpatialAudioSettings.current = SpatialAudioSettings(wet = wet)
+        SpatialAudioSettings.current = SpatialAudioSettings(enabled = true, wet = wet)
         val media = BiliMediaPlayerController(
             BiliCookieStore(emptyMap()) {},
             createPlayer = { processor ->

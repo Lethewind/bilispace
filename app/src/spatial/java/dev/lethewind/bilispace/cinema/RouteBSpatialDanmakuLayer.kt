@@ -19,6 +19,7 @@ internal class RouteBSpatialDanmakuLayer(
     mounted: () -> Boolean,
 ) : ArcDanmakuLayer {
     private val atlas = ArcDanmakuAtlas()
+    private val drawAtlas = atlas::draw
     private var configured = controller.screen
     private var handle = nativeScreen({
         ArcDanmakuJni.nativeRouteBCreate(
@@ -48,7 +49,7 @@ internal class RouteBSpatialDanmakuLayer(
             configured = screen
         }
         controller.stepRouteB(handle, engine, settings, atlas, layer.vertices)
-        if (atlas.dirty) layer.draw(atlas::draw)
+        if (atlas.dirty) layer.draw(drawAtlas)
         layer.uploadVertices()
     }
 

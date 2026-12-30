@@ -29,6 +29,21 @@ class DanmakuClockTest {
         }
     }
 
+    @Test fun liveChangesBetween72And90HzResyncOnTheFirstTick() {
+        val clock = DanmakuVSyncClock()
+        var now = 0L
+        for (hz in listOf(72, 90, 72, 90)) {
+            val period = DanmakuVSyncClock.refreshPeriodNanos(hz.toFloat())
+            repeat(hz * 10) { i ->
+                now += period
+                val tick = now + (if (i % 2 == 0) 0L else period / 5)
+                assertTrue(clock.shouldRender(tick, hz.toFloat()))
+                assertFalse(clock.shouldRender(tick + period / 4, hz.toFloat()))
+                assertEquals(period, clock.periodNanos)
+            }
+        }
+    }
+
     @Test fun jitterStallAndClockResetNeverHalveTheRate() {
         val period = DanmakuVSyncClock.refreshPeriodNanos(90f)
         val clock = DanmakuVSyncClock(90f)

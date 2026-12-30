@@ -136,7 +136,7 @@ private fun BiliSpaceActions.perform(
         PlayerShortcut.ToggleDanmaku -> updateDanmakuSettings { it.copy(enabled = !it.enabled) }
         PlayerShortcut.SlowDown -> adjacentSpeed(player.playbackSpeed, faster = false)?.let(::setPlaybackSpeed)
         PlayerShortcut.SpeedUp -> adjacentSpeed(player.playbackSpeed, faster = true)?.let(::setPlaybackSpeed)
-        PlayerShortcut.ToggleDetails -> toggleCompanion(null)
+        PlayerShortcut.ToggleDetails -> if (player.companionOpen) closeCompanion() else toggleCompanion(null)
         // The wall belongs to the player window that has the focus.
         PlayerShortcut.Storyboard -> storyboard()
         PlayerShortcut.ToggleAudioOnly -> toggleAudioOnlyMode()

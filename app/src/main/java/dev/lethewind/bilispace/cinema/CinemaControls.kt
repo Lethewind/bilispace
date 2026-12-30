@@ -511,7 +511,15 @@ internal fun CinemaControls(
                     Row(horizontalArrangement = Arrangement.spacedBy(BiliTokens.GapCozy),
                         verticalAlignment = Alignment.CenterVertically) {
                         PanelHandles(scaleGesture, p.gestureSession)
-                        if (onRecenter != null) Key("回中") { interact { recenter() } }
+                        if (onRecenter != null) {
+                            Key("回中") { interact { recenter() } }
+                            Key("舒适视角") {
+                                interact {
+                                    scaleGesture.resetToComfort(p.cinemaScreenScale, controller::setCinemaScreenScale)
+                                    recenter()
+                                }
+                            }
+                        }
                         Key("完成调整", selected = true) { interact { scaleGesture.setAdjustmentMode(false) } }
                     }
                 }

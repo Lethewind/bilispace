@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.ComponentCallbacks2
 import android.graphics.Bitmap
 import android.graphics.Color
+import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import com.sun.net.httpserver.HttpServer
 import dev.lethewind.bilispace.api.BiliApiClient
@@ -104,6 +105,22 @@ class BiliImageCacheDiskAndThrottleTest {
         server.start()
         servers += server
         return "http://127.0.0.1:${server.address.port}/img"
+    }
+
+    @Test fun opaqueCoversDecodeAtMost800PixelsIn565AndTransparentImagesKeepAlpha() = runBlocking {
+        val source = Bitmap.createBitmap(1600, 1000, Bitmap.Config.ARGB_8888)
+        source.eraseColor(Color.MAGENTA)
+        val jpeg = ByteArrayOutputStream()
+        assertTrue(source.compress(Bitmap.CompressFormat.JPEG, 90, jpeg))
+        source.recycle()
+        val cover = cache.load(startImageServer(jpeg.toByteArray(), AtomicInteger()))!!.asAndroidBitmap()
+        assertEquals(800, cover.width)
+        assertEquals(500, cover.height)
+        assertEquals(Bitmap.Config.RGB_565, cover.config)
+        val png = encodeTestPng(color = Color.TRANSPARENT)
+        val transparent = cache.load(startImageServer(png, AtomicInteger()))!!.asAndroidBitmap()
+        assertTrue(transparent.hasAlpha())
+        assertEquals(0, Color.alpha(transparent.getPixel(0, 0)))
     }
 
     @Test

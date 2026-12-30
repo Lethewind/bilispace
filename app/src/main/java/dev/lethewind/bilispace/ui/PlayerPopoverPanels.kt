@@ -162,7 +162,7 @@ internal fun QuickJumpPanel(
     QuickJumpRow("比例直达") {
         items(listOf(0, 25, 50, 75, 90)) { percent ->
             val target = quickJumpPercentTargetMs(durationMs, percent)
-            CapsuleTextChip("$percent% · ${formatPlaybackTime(target)}", false, Modifier.widthIn(min = 122.dp), blue = true) {
+            CapsuleTextChip("$percent% · ${formatPlaybackTime(target)}", false, Modifier.widthIn(min = 140.dp), blue = true) {
                 jump(target)
             }
         }
@@ -294,7 +294,7 @@ internal fun DanmakuSettingsPanel(
 ) {
     val palette = LocalBiliPalette.current
     BoxWithConstraints(Modifier.fillMaxWidth()) {
-        val wide = maxWidth >= 640.dp
+        val wide = maxWidth >= 724.dp
         Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             if (editing) {
                 BiliChoiceChip("返回弹幕设置", false, { onSelectPanel(CinemaPanel.Danmaku) }, minHeight = MenuHit, option = false)
@@ -375,12 +375,11 @@ private fun SettingRow(label: String, options: List<Pair<String, Float>>, curren
     }
 }
 
-/** The label sits beside its options, so 48dp targets take no more height than the old stacked rows. */
 @Composable
 private fun OptionRow(label: String, options: @Composable RowScope.() -> Unit) {
     Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
         Text(label, style = BiliType.meta(), color = LocalBiliPalette.current.secondaryInk, maxLines = 1,
-            modifier = Modifier.width(60.dp))
+            modifier = Modifier.width(BiliTokens.CompactButtonMinWidth))
         options()
     }
 }
@@ -390,7 +389,7 @@ private fun RowScope.DanmakuOption(hint: String, text: String, active: Boolean, 
     val palette = LocalBiliPalette.current
     SpatialTooltipBox(hint, Modifier.weight(1f)) {
         Box(
-            Modifier.fillMaxWidth().height(MenuHit)
+            Modifier.widthIn(min = 64.dp).fillMaxWidth().height(BiliTokens.HitCompact)
                 .background(if (active) palette.blueSoft else palette.controlFill, CircleShape)
                 .semantics { selected = active }
                 .biliClickable(BiliTokens.PillRadius, cue = BiliCue.Select, onClick = onClick),

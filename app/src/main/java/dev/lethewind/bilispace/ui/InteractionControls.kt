@@ -228,7 +228,7 @@ internal fun MessageInput(
         )
         val ready = draft.text.isNotBlank() && !sending
         Box(
-            Modifier.size(76.dp, height)
+            Modifier.size(88.dp, height)
                 .background(if (ready) palette.keyFill else palette.controlFill, CircleShape)
                 .biliClickable(BiliTokens.PillRadius, enabled = ready, onClick = submit),
             contentAlignment = Alignment.Center,

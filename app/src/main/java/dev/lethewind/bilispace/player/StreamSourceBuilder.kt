@@ -74,6 +74,8 @@ internal data class BuiltStreamPlan(
     val streamKey: StreamKey?,
     val sources: List<PlaybackSource>,
     val primaryVideo: DashStream?,
+    /** The next quality down in the same response, for a network or decoder that cannot keep up. */
+    val lowerQuality: Int? = null,
 )
 
 /** Normalizes a primary CDN URL and its backup mirrors, preserving order while dropping blanks/duplicates. */
@@ -155,6 +157,9 @@ internal class StreamSourceBuilder(cookies: BiliCookieStore) {
             streamKey = selected.video?.id?.let(::key),
             sources = builtSources,
             primaryVideo = selected.video,
+            lowerQuality = selected.video?.let { video ->
+                sanitizedInfo.videoStreams.filter { it.id < video.id }.maxOfOrNull { it.id }
+            },
         )
     }
 
@@ -185,7 +190,7 @@ internal val isX86EmulatorHost: Boolean by lazy {
     Build.SUPPORTED_ABIS.any { it.startsWith("x86", ignoreCase = true) }
 }
 
-internal fun playerFactory(context: Context): (SpatialBinauralAudioProcessor) -> ExoPlayer = { processor ->
+internal fun playerFactory(context: Context, decoders: DecoderNames = DecoderNames()): (SpatialBinauralAudioProcessor) -> ExoPlayer = { processor ->
     val renderers = object : DefaultRenderersFactory(context) {
         override fun buildAudioSink(
             context: Context,
@@ -227,6 +232,7 @@ internal fun playerFactory(context: Context): (SpatialBinauralAudioProcessor) ->
             .build()
         player.setAudioAttributes(attributes, true)
         player.setHandleAudioBecomingNoisy(true)
+        decoders.track(player)
         player
     } catch (e: RuntimeException) {
         player.releaseSafely()

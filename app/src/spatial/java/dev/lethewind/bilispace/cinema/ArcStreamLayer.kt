@@ -1,9 +1,15 @@
 package dev.lethewind.bilispace.cinema
 
+import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.graphics.Rect
+import android.os.Handler
+import android.os.Looper
+import android.view.PixelCopy
 import android.view.Surface
 import com.pico.spatial.core.ecs.BoundingBox
 import com.pico.spatial.core.ecs.Entity
+import com.pico.spatial.core.ecs.ModelComponent
 import com.pico.spatial.core.ecs.VideoComponent
 import com.pico.spatial.core.ecs.resource.*
 import com.pico.spatial.core.ecs.video.DisplayMode
@@ -13,10 +19,7 @@ import com.pico.spatial.core.math.Vector3
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
-/**
- * A dynamic mesh textured by a transparent stream surface. Drawing into the surface reuses its
- * buffers, so no texture is ever allocated while playing. The entity has no collider.
- */
+/** One fixed-topology mesh. Normally backed by a reusable stream surface. */
 internal class ArcStreamLayer(
     auditorium: Entity,
     name: String,
@@ -26,12 +29,19 @@ internal class ArcStreamLayer(
     indexCount: Int,
     fill: (vertices: ByteBuffer, indices: ByteBuffer) -> Boolean,
     mounted: () -> Boolean,
+    unlit: Boolean = false,
+    probeAlpha: Boolean = false,
 ) : AutoCloseable {
     private val owned = CinemaLayer()
     val vertices: ByteBuffer =
         ArcDanmakuJni.allocateNativeByteBuffer(vertexCount * ArcDanmakuJni.VERTEX_STRIDE_BYTES)
     private val mesh: MeshResource
-    private val surface: Surface
+    private val surface: Surface?
+    private val bitmap = if (unlit) Bitmap.createBitmap(textureWidth, textureHeight, Bitmap.Config.ARGB_8888) else null
+    private val bitmapCanvas = bitmap?.let { Canvas(it) }
+    private var unlitMaterial: UnlitMaterial? = null
+    private var bitmapTexture: TextureResource? = null
+    @Volatile private var opaque = false
     private val entity: Entity
     private val writer = RawMeshBufferWriter { target ->
         vertices.rewind()
@@ -67,21 +77,33 @@ internal class ArcStreamLayer(
                         }
                     }
             }.also(owned::own)
-            val texture = SurfaceRenderTexture(textureWidth, textureHeight).retainForCinema().also(owned::own)
-            surface = checkNotNull(texture.acquireSurface())
-            draw { it.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR) }
-            val material = VideoMaterial(
-                BlendingMode.TRANSPARENT, VideoDimensionMode.MONO, MaterialCullingMode.NONE,
-                Color4(1f, 1f, 1f, 1f),
-            ).retainForCinema().also(owned::own)
-            material.bindSurfaceRenderTexture(texture)
-            material.setDepthWrite(false)
             entity = owned.child(auditorium, Entity())
-            installCinemaVideo(
-                mounted = mounted,
-                attach = { VideoComponent(mesh, material).also { entity.components.set(it) } },
-                attached = { entity.components[VideoComponent::class.java] },
-            ) { it.setDisplayMode(DisplayMode.MONO) }
+            if (unlit) {
+                surface = null
+                val material = UnlitMaterial.create(BlendingMode.TRANSPARENT).retainForCinema().also(owned::own)
+                material.setCullingMode(MaterialCullingMode.NONE)
+                material.setDepthWrite(false)
+                material.setApplyToneMapping(false)
+                unlitMaterial = material
+                entity.components.set(ModelComponent(mesh, material))
+            } else {
+                val texture = SurfaceRenderTexture(textureWidth, textureHeight).retainForCinema().also(owned::own)
+                surface = checkNotNull(texture.acquireSurface())
+                draw { it.drawColor(0, android.graphics.PorterDuff.Mode.CLEAR) }
+                if (probeAlpha) probeClearMargin(surface)
+                val material = VideoMaterial(
+                    BlendingMode.TRANSPARENT, VideoDimensionMode.MONO, MaterialCullingMode.NONE,
+                    Color4(1f, 1f, 1f, 1f),
+                ).retainForCinema().also(owned::own)
+                material.bindSurfaceRenderTexture(texture)
+                check(material.getBindSurfaceRenderTexture() === texture)
+                material.setDepthWrite(false)
+                installCinemaVideo(
+                    mounted = mounted,
+                    attach = { VideoComponent(mesh, material).also { entity.components.set(it) } },
+                    attached = { entity.components[VideoComponent::class.java] },
+                ) { it.setDisplayMode(DisplayMode.MONO) }
+            }
         } catch (e: Throwable) {
             owned.close()
             throw e
@@ -95,18 +117,66 @@ internal class ArcStreamLayer(
         }
 
     fun uploadVertices() {
-        mesh.updateRawMeshVertexBuffer(0, writer)
+        check(mesh.updateRawMeshVertexBuffer(0, writer))
+    }
+
+    // This corner is inside the clear 3% margin of our own overlay, even after the first draw.
+    private fun probeClearMargin(target: Surface) {
+        val sample = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888)
+        PixelCopy.request(target, Rect(0, 0, 8, 8), sample, { result ->
+            try {
+                opaque = result != PixelCopy.SUCCESS || (0 until 64).any {
+                    suspectAlpha(sample.getPixel(it % 8, it / 8))
+                }
+            } finally {
+                sample.recycle()
+            }
+        }, Handler(Looper.getMainLooper()))
     }
 
     fun draw(content: (Canvas) -> Unit) {
-        val canvas = surface.lockHardwareCanvas()
+        check(!opaque) { "opaque danmaku surface" }
+        val stream = surface
+        if (stream != null) {
+            val canvas = stream.lockHardwareCanvas()
+            try {
+                content(canvas)
+            } finally {
+                stream.unlockCanvasAndPost(canvas)
+            }
+            return
+        }
+        val canvas = checkNotNull(bitmapCanvas)
+        val save = canvas.save()
         try {
             content(canvas)
         } finally {
-            surface.unlockCanvasAndPost(canvas)
+            canvas.restoreToCount(save)
         }
+        // The SDK's Bitmap TextureResource is immutable. Only the last-resort
+        // Unlit path replaces this binding. Retire it after its successor binds.
+        val next = TextureResource.create(checkNotNull(bitmap)).retainForCinema()
+        try {
+            checkNotNull(unlitMaterial).setBaseColorTexture(next)
+        } catch (e: Throwable) {
+            next.close()
+            throw e
+        }
+        val old = bitmapTexture
+        bitmapTexture = next
+        old?.close()
     }
 
-    // Entities go first, then the material, texture and mesh.
-    override fun close() = owned.close()
+    override fun close() {
+        owned.close()
+        bitmapTexture?.close()
+        bitmapTexture = null
+        bitmap?.recycle()
+    }
+}
+
+internal fun suspectAlpha(argb: Int): Boolean {
+    val alpha = argb ushr 24
+    val peak = maxOf(argb shr 16 and 255, argb shr 8 and 255, argb and 255)
+    return alpha > 16 || peak > alpha + 8
 }

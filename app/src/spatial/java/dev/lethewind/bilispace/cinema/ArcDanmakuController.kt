@@ -26,6 +26,8 @@ internal class ArcDanmakuController(initial: ArcScreen) : AutoCloseable {
     var screen = initial
         private set
     private var disparity = 0L
+    private var resetRibbons = true
+    var frameSeconds = 1f / 90f
     val envelope = FloatArray(20)
     val envelopeInts = IntArray(3)
 
@@ -110,6 +112,7 @@ internal class ArcDanmakuController(initial: ArcScreen) : AutoCloseable {
 
     /** Fail closed: every line on one cylinder 8 cm in front of the screen, at its current size. */
     fun holdBaseline() {
+        resetRibbons = true
         if (disparity != 0L) ArcDanmakuJni.nativeDisparityReset(disparity)
         envelope.fill(0f)
         envelopeInts.fill(0)
@@ -128,7 +131,9 @@ internal class ArcDanmakuController(initial: ArcScreen) : AutoCloseable {
         if (!analyses || disparity == 0L) return
         val layout = if (screen.mode == Video3dMode.SIDE_BY_SIDE) ArcDanmakuJni.STEREO_SBS
             else ArcDanmakuJni.STEREO_TAB
-        ArcDanmakuJni.nativeDisparityStep(disparity, left, right, layout, dtSec, envelope, envelopeInts)
+        if (!ArcDanmakuJni.nativeDisparityStep(disparity, left, right, layout, dtSec, envelope, envelopeInts)) {
+            holdBaseline()
+        }
     }
 
     /** Route B: step the native ribbons for the engine's lines and point their UVs at [target]. */
@@ -145,10 +150,16 @@ internal class ArcDanmakuController(initial: ArcScreen) : AutoCloseable {
         target.beginFrame()
         engine.forEachVisible(settings, collect)
         target.sweep()
-        ArcDanmakuJni.nativeRouteBStep(
+        if (resetRibbons) {
+            ArcDanmakuJni.nativeRouteBResetDepth(handle)
+            resetRibbons = false
+        }
+        ArcDanmakuJni.nativeRouteBSetDt(handle, frameSeconds)
+        val used = ArcDanmakuJni.nativeRouteBStep(
             handle, envelope, envelopeInts, count, ids, tracks, colors, floats, modes,
             noText, noTextOffsets, noTextLengths, null,
         )
+        check(used == count * ArcDanmakuJni.ROUTE_B_VERTS_PER_ITEM)
         check(ArcDanmakuJni.nativeRouteBCopyBuffers(handle, vertices, null))
         mapUvs(vertices, target)
     }

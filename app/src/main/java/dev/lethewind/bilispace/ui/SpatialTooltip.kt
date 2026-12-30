@@ -15,6 +15,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.compositionLocalOf
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -91,24 +92,9 @@ fun SpatialTooltipBox(
     var suppressed by remember { mutableStateOf(false) }
     var armed by remember { mutableStateOf(false) }
     val wanted = hovered && enabled && !suppressedByHost && label.isNotBlank() && !suppressed
-
-    LaunchedEffect(wanted, delayMillis) {
-        if (wanted) {
-            delay(delayMillis)
-            armed = true
-        } else {
-            armed = false
-        }
-    }
-    // A pinch hides the label until the gaze leaves and comes back.
-    LaunchedEffect(hovered) { if (!hovered) suppressed = false }
-
-    val progress by animateFloatAsState(
-        targetValue = if (armed) 1f else 0f,
-        animationSpec = tween(if (armed) SpatialTooltipDefaults.FadeInMillis else SpatialTooltipDefaults.FadeOutMillis),
-        label = "spatial-tooltip",
-    )
-    val showBubble = !suppressedByHost && !suppressed && (armed || progress > 0.01f)
+    // Lists hold dozens of targets that nobody looks at. Timers and the fade exist only from the first hover
+    // until the label is gone again.
+    var awake by remember { mutableStateOf(false) }
     val palette = LocalBiliPalette.current
     val shape = RoundedCornerShape(highlightRadius)
     // Flat windows already get a rim that follows the target's own shape. Never outline it twice.
@@ -136,22 +122,43 @@ fun SpatialTooltipBox(
             .then(highlight),
     ) {
         content()
-        if (showBubble) {
-            val gap = with(LocalDensity.current) { SpatialTooltipDefaults.Gap.roundToPx() }
-            Popup(
-                popupPositionProvider = remember(placement, gap) { TooltipPosition(placement, gap) },
-                // Equivalent to focusable = false, plus pass through touches over the popup itself.
-                properties = PopupProperties(
-                    flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
-                    dismissOnBackPress = false,
-                    dismissOnClickOutside = false,
-                ),
-            ) {
-                Box(Modifier.graphicsLayer {
-                    alpha = progress
-                    translationY = (1f - progress) * SpatialTooltipDefaults.Lift.toPx()
-                }.padding(8.dp)) {
-                    SpatialTooltipBubble(label)
+        if (hovered || awake) {
+            LaunchedEffect(wanted, delayMillis) {
+                if (wanted) {
+                    delay(delayMillis)
+                    armed = true
+                } else {
+                    armed = false
+                }
+            }
+            val fade = animateFloatAsState(
+                targetValue = if (armed) 1f else 0f,
+                animationSpec = tween(if (armed) SpatialTooltipDefaults.FadeInMillis else SpatialTooltipDefaults.FadeOutMillis),
+                label = "spatial-tooltip",
+            )
+            val visible by remember(fade) { derivedStateOf { armed || fade.value > 0.01f } }
+            LaunchedEffect(hovered, visible) {
+                // A pinch hides the label until the gaze leaves and comes back.
+                if (!hovered) suppressed = false
+                awake = hovered || visible
+            }
+            if (visible && !suppressedByHost && !suppressed) {
+                val gap = with(LocalDensity.current) { SpatialTooltipDefaults.Gap.roundToPx() }
+                Popup(
+                    popupPositionProvider = remember(placement, gap) { TooltipPosition(placement, gap) },
+                    // Equivalent to focusable = false, plus pass through touches over the popup itself.
+                    properties = PopupProperties(
+                        flags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                        dismissOnBackPress = false,
+                        dismissOnClickOutside = false,
+                    ),
+                ) {
+                    Box(Modifier.graphicsLayer {
+                        alpha = fade.value
+                        translationY = (1f - fade.value) * SpatialTooltipDefaults.Lift.toPx()
+                    }.padding(8.dp)) {
+                        SpatialTooltipBubble(label)
+                    }
                 }
             }
         }

@@ -210,7 +210,10 @@ class V27FrontendPolishTest : VisualWindowTest() {
                 PlayerCinemaWindow(data.player, playerActions, videoSurface = {},
                     v2 = data.cinema.copy(hostMode = UiPlayerHostMode.EMBEDDED, appearanceMode = mode))
             }
-        }, verify)
+        }) {
+            useCompanion()
+            verify()
+        }
     }
 
     private fun repliesPreview() {
@@ -231,7 +234,8 @@ class V27FrontendPolishTest : VisualWindowTest() {
                 assertTrue(entry.boundsInRoot.run { line.boundsInRoot.left >= left && line.boundsInRoot.right <= right })
                 assertTrue(line.boundsInRoot.bottom <= total.boundsInRoot.top)
             }
-            assertTrue("Only two replies fit a compact list", nodes.none { node ->
+            val tall = targetView.height >= 680
+            assertEquals("A tall companion shows the third reply", tall, nodes.any { node ->
                 node.config.getOrNull(SemanticsProperties.Text)?.any { replies[2].message in it.text } == true
             })
 
@@ -239,7 +243,7 @@ class V27FrontendPolishTest : VisualWindowTest() {
             val previewLine = nodes.single { node ->
                 node.config.getOrNull(SemanticsProperties.Text)?.any { it.text == "山野相册 · UP赞：" + replies[0].message } == true
             }
-            tap(previewLine.boundsInRoot.center)
+            tap(if (tall) total.boundsInRoot.center else previewLine.boundsInRoot.center)
             assertEquals("Tapping compact reply text opens the thread without misfiring timestamps", listOf("thread 1"), events)
             text("返回热评 · 36 条回复")
             shot("compact_thread_${view.width}x${view.height}", mode)
@@ -249,7 +253,7 @@ class V27FrontendPolishTest : VisualWindowTest() {
     }
 
     @Test fun compactCommentsPreviewRepliesInASplitWindow() = repliesPreview()
-    @Test @Config(qualifiers = PORTRAIT) fun compactCommentsPreviewRepliesBelowTheVideo() = repliesPreview()
+    @Test @Config(qualifiers = PORTRAIT) fun portraitCommentsPreviewRepliesOutsideTheVideo() = repliesPreview()
 
     @Test fun repliesWithoutAPreviewKeepAFullSizeEntry() {
         data.player = data.player.copy(comments = comments.drop(1))

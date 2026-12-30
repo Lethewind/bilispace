@@ -6,6 +6,7 @@ import android.app.Application
 import androidx.media3.common.*
 import androidx.media3.exoplayer.ExoPlaybackException
 import dev.lethewind.bilispace.model.*
+import dev.lethewind.bilispace.player.SpatialAudioSettings
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -24,6 +25,34 @@ class AudioLoopControllerTest : PlaybackControllerFixture() {
     private fun assertLoop(a: Long? = null, b: Long? = null) {
         assertEquals(a, ui.abLoopStartMs)
         assertEquals(b, ui.abLoopEndMs)
+    }
+
+    @Test fun spatialSoundSwitchKeepsTheCurrentDecoderAndDanmakuMode() {
+        val previous = SpatialAudioSettings.current
+        try {
+            // A new controller must honour a missing or disabled preference in the same process.
+            SpatialAudioSettings.current = previous.copy(enabled = true)
+            start()
+            assertFalse(SpatialAudioSettings.current.enabled)
+            val original = decoder
+            val prepares = original.prepares
+            controller.updateSettings {
+                it.copy(danmakuSettings = it.danmakuSettings.withSpatialMode(SpatialDanmakuMode.CONCENTRIC))
+            }
+            for (enabled in listOf(true, false)) {
+                controller.updateSettings { it.copy(spatialAudio = enabled) }
+                clock.idle()
+                val saved = BiliSettingsStore(context).load()
+                assertEquals(enabled, saved.spatialAudio)
+                assertEquals(enabled, SpatialAudioSettings.current.enabled)
+                assertEquals(SpatialDanmakuMode.CONCENTRIC, saved.danmakuSettings.spatialMode)
+                assertSame(original, decoder)
+                assertEquals(prepares, original.prepares)
+                assertFalse(original.released)
+            }
+        } finally {
+            SpatialAudioSettings.current = previous
+        }
     }
 
     @Test fun legacySettingsDefaultOffAndUpdatesAndResetReselectTheCurrentStream() {

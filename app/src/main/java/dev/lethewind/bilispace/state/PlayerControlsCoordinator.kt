@@ -164,6 +164,8 @@ internal class PlayerControlsCoordinator(
 
     fun toggleTheaterDimming() = player { copy(theaterDimming = !theaterDimming) }
 
+    fun closeCompanion() = player { if (companionOpen) copy(companionOpen = false) else this }
+
     fun toggleCompanion(tab: CompanionTab?) = player {
         copy(
             companionOpen = !companionOpen || tab != null && tab != companionTab,

@@ -24,6 +24,9 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -50,8 +53,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.CompanionTab
@@ -147,9 +150,6 @@ internal fun EmbeddedDetails(
     actions: BiliSpaceActions,
     v2: UiV2PlayerExtra,
     callbacks: UiV2Callbacks,
-    compact: Boolean,
-    modifier: Modifier,
-    stacked: Boolean = false,
 ) {
     val palette = LocalBiliPalette.current
     val detail = state.detail
@@ -165,39 +165,50 @@ internal fun EmbeddedDetails(
         if (state.companionTab == CompanionTab.NOTES) intro = false
     }
     val threadOpen = state.activeCommentThread != null
-    val gap = if (compact) 6.dp else 12.dp
-    Column(
-        modifier.padding(start = if (stacked) 0.dp else 8.dp, top = if (stacked) 8.dp else 0.dp)
-            .biliThemedGlass(palette.floatingGlass, BiliTokens.WindowRadius)
-            .padding(if (compact) 8.dp else 12.dp),
-        verticalArrangement = Arrangement.spacedBy(gap),
+    BoxWithConstraints(
+        Modifier.size(BiliTokens.CompanionWidth, BiliTokens.CompanionHeight)
+            .biliThemedGlass(palette.floatingGlass, BiliTokens.WindowRadius),
     ) {
-        if (!threadOpen) {
-            EmbeddedDetailsHeader(state, actions, v2, callbacks, compact, intro) { intro = it }
+        val short = maxHeight < 680.dp
+        val inset = when {
+            short && !intro -> 2.dp
+            short -> 6.dp
+            else -> 12.dp
         }
-        Box(Modifier.weight(1f).fillMaxWidth()) {
-            when {
-                threadOpen || (!intro && state.companionTab == CompanionTab.COMMENTS) -> CommentsTab(state, actions, compact)
-                intro -> LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    if (detail != null) {
-                        item { Text(detail.title, style = BiliType.subtitle(), color = palette.primaryInk) }
-                        item {
-                            Text(
-                                "${formatBiliCount(detail.viewCount)} 播放  ·  ${formatBiliCount(detail.danmakuCount)} 弹幕",
-                                style = BiliType.meta(), color = palette.tertiaryInk,
-                            )
-                        }
-                        item { VideoDescription(detail, state.linkDurationSec, actions) }
-                    } else item { DetailPending(state, actions) }
+        Column(Modifier.fillMaxSize().padding(vertical = inset), verticalArrangement = Arrangement.spacedBy(inset)) {
+            if (!threadOpen) {
+                EmbeddedDetailsHeader(state, actions, v2, callbacks, short, intro) { intro = it }
+            }
+            Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 12.dp)) {
+                when {
+                    threadOpen || (!intro && state.companionTab == CompanionTab.COMMENTS) -> CommentsTab(state, actions, compact = short)
+                    intro -> LazyColumn(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        if (detail != null) {
+                            item { Text(detail.title, style = BiliType.subtitle(), color = palette.primaryInk) }
+                            item {
+                                Text(
+                                    "${formatBiliCount(detail.viewCount)} 播放  ·  ${formatBiliCount(detail.danmakuCount)} 弹幕",
+                                    style = BiliType.meta(), color = palette.tertiaryInk,
+                                )
+                            }
+                            item { VideoDescription(detail, state.linkDurationSec, actions) }
+                        } else item { DetailPending(state, actions) }
+                    }
+                    state.companionTab == CompanionTab.DANMAKU -> DanmakuListTab(state, actions)
+                    state.companionTab == CompanionTab.PARTS -> PartsTab(state, actions)
+                    state.companionTab == CompanionTab.NOTES -> SubtitleNotesPanel(state, actions)
+                    else -> RelatedTab(state, actions, callbacks.onOpenUploaderSpace)
                 }
-                state.companionTab == CompanionTab.DANMAKU -> DanmakuListTab(state, actions)
-                state.companionTab == CompanionTab.PARTS -> PartsTab(state, actions)
-                state.companionTab == CompanionTab.NOTES -> SubtitleNotesPanel(state, actions)
-                else -> RelatedTab(state, actions, callbacks.onOpenUploaderSpace)
             }
         }
     }
 }
+
+@Composable
+private fun CloseDetailsButton(actions: BiliSpaceActions, size: Dp) = SpatialTooltipIconButton(
+    label = "关闭详情", modifier = Modifier.size(size), icon = R.drawable.ic_bili_close,
+    onClick = actions::closeCompanion, container = Color.Transparent,
+)
 
 @Composable
 private fun EmbeddedDetailsHeader(
@@ -205,64 +216,67 @@ private fun EmbeddedDetailsHeader(
     actions: BiliSpaceActions,
     v2: UiV2PlayerExtra,
     callbacks: UiV2Callbacks,
-    compact: Boolean,
+    short: Boolean,
     intro: Boolean,
     onIntroChange: (Boolean) -> Unit,
 ) {
     val palette = LocalBiliPalette.current
     val detail = state.detail
-    val reading = compact && !intro && (state.companionTab == CompanionTab.COMMENTS || state.companionTab == CompanionTab.PARTS)
-    val height = if (compact) 40.dp else BiliTokens.HitMin
-    // Keep actions and tabs in reach. The canvas also has a details toggle.
-    if (!reading) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            if (detail != null && detail.authorMid > 0) {
-                UploaderPill(detail, callbacks.onOpenUploaderSpace, Modifier.weight(1f).height(height))
-                if (state.canInteract) {
-                    Spacer(Modifier.width(6.dp))
-                    val label = if (detail.isFollowing) "已关注" else "关注"
-                    SpatialTooltipBox(if (detail.isFollowing) "取消关注" else "关注 UP 主") {
-                        BiliChoiceChip(
-                            label = label, selected = detail.isFollowing,
-                            minHeight = height, onClick = actions::toggleFollowUp, option = false,
-                        )
-                    }
+    val height = if (short) BiliTokens.HitCompact else BiliTokens.HitMin
+    // Leave more than half a short window for reading: drop the uploader row, never its close button.
+    val reading = !intro && (state.companionTab == CompanionTab.COMMENTS || state.companionTab == CompanionTab.PARTS)
+    val merged = short && reading
+    if (!merged) Row(Modifier.padding(horizontal = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+        if (detail != null && detail.authorMid > 0) {
+            UploaderPill(detail, callbacks.onOpenUploaderSpace, Modifier.weight(1f).height(height))
+            if (state.canInteract) {
+                Spacer(Modifier.width(6.dp))
+                val label = if (detail.isFollowing) "已关注" else "关注"
+                SpatialTooltipBox(if (detail.isFollowing) "取消关注" else "关注 UP 主") {
+                    BiliChoiceChip(
+                        label = label, selected = detail.isFollowing,
+                        minHeight = height, onClick = actions::toggleFollowUp, option = false,
+                    )
                 }
-            } else {
-                Spacer(Modifier.weight(1f))
             }
-            SpatialTooltipIconButton(
-                label = "关闭详情", modifier = Modifier.size(height), icon = R.drawable.ic_bili_close,
-                onClick = { actions.toggleCompanion(null) }, container = Color.Transparent,
-            )
+        } else {
+            Spacer(Modifier.weight(1f))
         }
+        CloseDetailsButton(actions, height)
     }
-    if (detail != null) {
-        Row(Modifier.fillMaxWidth().height(if (compact) 46.dp else 64.dp)) {
-            when (state.relationStatus) {
-                RelationStatus.RETRY -> DetailAction("重新同步互动", "重试同步", R.drawable.ic_bili_refresh,
-                    false, actions::retryRelation)
-                RelationStatus.LOADING -> DetailAction("互动同步中", "同步中", R.drawable.ic_bili_refresh,
-                    false, actions::retryRelation, enabled = false)
-                else -> DetailAction("一键三连", "三连", R.drawable.ic_bili_spark_tv, false, actions::tripleAction)
+    if (detail != null || merged) Row(verticalAlignment = Alignment.CenterVertically) {
+        if (detail == null) Spacer(Modifier.weight(1f)) else BoxWithConstraints(Modifier.weight(1f)) {
+            // PICO Subwindow is 360dp wide. Give each action a full 60dp even there, or about 50dp when
+            // the close button shares the row, so that no action is pushed out of view.
+            val rowWidth = maxOf((if (merged) 48.dp else BiliTokens.HitMin) * 6, maxWidth)
+            Row(Modifier.horizontalScroll(rememberScrollState()).width(rowWidth).height(if (short) 56.dp else 64.dp)) {
+                when (state.relationStatus) {
+                    RelationStatus.RETRY -> DetailAction("重新同步互动", "重试同步", R.drawable.ic_bili_refresh,
+                        false, actions::retryRelation)
+                    RelationStatus.LOADING -> DetailAction("互动同步中", "同步中", R.drawable.ic_bili_refresh,
+                        false, actions::retryRelation, enabled = false)
+                    else -> DetailAction("一键三连", "三连", R.drawable.ic_bili_spark_tv, false, actions::tripleAction)
+                }
+                DetailAction(if (detail.isLiked) "取消点赞" else "点赞", formatBiliCount(detail.likeCount),
+                    R.drawable.ic_bili_like, detail.isLiked, actions::toggleLike, state, actions::tripleAction,
+                    enabled = state.canInteract)
+                DetailAction(detail.coinLabel, if (detail.isCoined) detail.coinLabel else formatBiliCount(detail.coinCount),
+                    R.drawable.ic_bili_coin, detail.isCoined, actions::giveCoin, enabled = state.canInteract && detail.canGiveCoin,
+                    tooltipOverride = if (detail.canGiveCoin) "已投 ${detail.coinsGiven}/${detail.coinLimit} 枚，本次投 1 枚" else detail.coinLabel)
+                DetailAction(state.favoriteLabel, formatBiliCount(detail.favoriteCount),
+                    R.drawable.ic_bili_star, state.defaultFavorite?.containsVideo == true, callbacks.onToggleFavorite,
+                    onLongClick = actions::openFavoritePicker, enabled = state.relationStatus != RelationStatus.LOADING,
+                    tooltipOverride = "${state.favoriteLabel}（长按选收藏夹）")
+                DetailAction(state.watchLaterLabel, if (!state.watchLaterSynced) "同步"
+                    else v2.watchLaterCount?.let(::formatBiliCount) ?: if (state.isInWatchLater) "已加入" else "稍后",
+                    R.drawable.ic_bili_watch_later, state.watchLaterSynced && state.isInWatchLater, actions::toggleWatchLater)
+                DetailAction("选收藏夹", "收藏夹", R.drawable.ic_bili_list, false, actions::openFavoritePicker)
             }
-            DetailAction(if (detail.isLiked) "取消点赞" else "点赞", formatBiliCount(detail.likeCount),
-                R.drawable.ic_bili_like, detail.isLiked, actions::toggleLike, state, actions::tripleAction,
-                enabled = state.canInteract)
-            DetailAction(detail.coinLabel, if (detail.isCoined) detail.coinLabel else formatBiliCount(detail.coinCount),
-                R.drawable.ic_bili_coin, detail.isCoined, actions::giveCoin, enabled = state.canInteract && detail.canGiveCoin,
-                tooltipOverride = if (detail.canGiveCoin) "已投 ${detail.coinsGiven}/${detail.coinLimit} 枚，本次投 1 枚" else detail.coinLabel)
-            DetailAction(state.favoriteLabel, formatBiliCount(detail.favoriteCount),
-                R.drawable.ic_bili_star, state.defaultFavorite?.containsVideo == true, callbacks.onToggleFavorite,
-                onLongClick = actions::openFavoritePicker, enabled = state.relationStatus != RelationStatus.LOADING,
-                tooltipOverride = "${state.favoriteLabel}（长按选收藏夹）")
-            DetailAction(state.watchLaterLabel, if (!state.watchLaterSynced) "同步"
-                else v2.watchLaterCount?.let(::formatBiliCount) ?: if (state.isInWatchLater) "已加入" else "稍后",
-                R.drawable.ic_bili_watch_later, state.watchLaterSynced && state.isInWatchLater, actions::toggleWatchLater)
-            DetailAction("选收藏夹", "收藏夹", R.drawable.ic_bili_list, false, actions::openFavoritePicker)
         }
+        // Outside the scrolling actions, so it stays in place.
+        if (merged) CloseDetailsButton(actions, height)
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 6.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
         val tabs = listOf(
             null to "简介", CompanionTab.PARTS to "选集", CompanionTab.DANMAKU to "弹幕",
             CompanionTab.COMMENTS to "热评", CompanionTab.RELATED to "相关推荐", CompanionTab.NOTES to "笔记",
@@ -285,7 +299,11 @@ private fun EmbeddedDetailsHeader(
             }
         }
     }
-    if (state.chapters.isNotEmpty() && (intro || state.companionTab.showsChapters)) ChapterList(state, actions)
+    if (state.chapters.isNotEmpty() && (intro || state.companionTab.showsChapters)) {
+        Box(Modifier.padding(horizontal = 12.dp).heightIn(max = if (short) 132.dp else 240.dp)) {
+            ChapterList(state, actions)
+        }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -308,46 +326,42 @@ private fun RowScope.DetailAction(
     val tooltip = tooltipOverride ?: if (likeState != null) "点赞（长按三连）" else label
     SpatialTooltipBox(tooltip, Modifier.weight(1f)) {
         val target = Modifier.fillMaxWidth().fillMaxHeight()
-        BoxWithConstraints(target) {
-            val narrow = maxWidth < 56.dp
-            val clickableModifier = when {
-                !enabled -> target.biliClickable(enabled = false, onClick = onClick)
-                likeState != null && triple != null -> target.likeGesture(likeState, onClick, triple)
-                onLongClick != null -> {
-                    val source = remember { MutableInteractionSource() }
-                    target
-                        .clip(RoundedCornerShape(BiliTokens.ControlRadius))
-                        .biliSpatialHover(true)
-                        .combinedClickable(
-                            interactionSource = source,
-                            indication = rememberBiliIndication(BiliTokens.ControlRadius),
-                            role = Role.Button,
-                            onClick = {
-                                feedback(BiliCue.Click)
-                                onClick()
-                            },
-                            onLongClick = {
-                                feedback(BiliCue.Select)
-                                onLongClick()
-                            },
-                        )
-                }
-                else -> target.biliClickable(radius = BiliTokens.ControlRadius, onClick = onClick)
+        val clickableModifier = when {
+            !enabled -> target.biliClickable(enabled = false, onClick = onClick)
+            likeState != null && triple != null -> target.likeGesture(likeState, onClick, triple)
+            onLongClick != null -> {
+                val source = remember { MutableInteractionSource() }
+                target
+                    .clip(RoundedCornerShape(BiliTokens.ControlRadius))
+                    .biliSpatialHover(true)
+                    .combinedClickable(
+                        interactionSource = source,
+                        indication = rememberBiliIndication(BiliTokens.ControlRadius),
+                        role = Role.Button,
+                        onClick = {
+                            feedback(BiliCue.Click)
+                            onClick()
+                        },
+                        onLongClick = {
+                            feedback(BiliCue.Select)
+                            onLongClick()
+                        },
+                    )
             }
-            Column(
-                clickableModifier,
-                horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.Center,
-            ) {
-                BiliIcon(icon, tint = ink, size = if (narrow) 21.dp else 24.dp, contentDescription = label)
-                Spacer(Modifier.height(if (narrow) 2.dp else 4.dp))
-                Text(
-                    caption, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
-                    style = if (narrow) BiliType.caption().copy(fontSize = 11.sp, lineHeight = 15.sp)
-                        else BiliType.caption(),
-                    color = ink, maxLines = 1, softWrap = false,
-                )
-            }
+            else -> target.biliClickable(radius = BiliTokens.ControlRadius, onClick = onClick)
+        }
+        Column(
+            clickableModifier,
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.Center,
+        ) {
+            BiliIcon(icon, tint = ink, size = 24.dp, contentDescription = label)
+            Spacer(Modifier.height(4.dp))
+            Text(
+                caption, modifier = Modifier.fillMaxWidth(), textAlign = TextAlign.Center,
+                style = BiliType.caption(),
+                color = ink, maxLines = 1, softWrap = false,
+            )
         }
     }
 }
@@ -416,7 +430,7 @@ private fun DanmakuListTab(state: PlayerUiState, actions: BiliSpaceActions) {
             Text("共 ${matches.size} 条", style = BiliType.meta(), color = palette.secondaryInk,
                 modifier = Modifier.weight(1f).padding(start = 8.dp))
             SpatialTooltipBox("定位到当前播放时间") {
-                CapsuleTextChip("定位当前", false, Modifier.size(96.dp, 48.dp), enabled = matches.isNotEmpty()) {
+                CapsuleTextChip("定位当前", false, Modifier.widthIn(min = 104.dp).height(BiliTokens.HitCompact), enabled = matches.isNotEmpty()) {
                     // Read the live clock once per click, never collect it in the list.
                     val index = nearestDanmakuIndex(matches, clock?.value ?: state.positionMs)
                     if (index >= 0) scope.launch { listState.animateScrollToItem(index) }
@@ -494,26 +508,26 @@ internal fun BoxScope.CompanionPanel(state: PlayerUiState, actions: BiliSpaceAct
         modifier = Modifier
             .size(width = BiliTokens.CompanionWidth, height = BiliTokens.CompanionHeight)
             .biliThemedGlass(fill = palette.floatingGlass, radius = BiliTokens.WindowRadius, clipContent = false)
-            .padding(16.dp),
+            .padding(horizontal = 8.dp, vertical = 16.dp),
     ) {
         val threadOpen = state.activeCommentThread != null
         if (!threadOpen) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(Modifier.weight(1f), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(Modifier.weight(1f).horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     CompanionTab.entries.forEach { tab ->
                         CompanionTabChip(
                             tab = tab,
                             selected = state.companionTab == tab,
                             onClick = { if (state.companionTab != tab) actions.toggleCompanion(tab) },
-                            modifier = Modifier.weight(1f),
+                            modifier = Modifier.width(BiliTokens.CompactButtonMinWidth),
                         )
                     }
                 }
-                Spacer(Modifier.width(BiliTokens.GapCozy))
+                Spacer(Modifier.width(8.dp))
                 SpatialTooltipIconButton(
                     label = "收起伴随栏",
                     icon = R.drawable.ic_bili_close,
-                    onClick = { actions.toggleCompanion(null) },
+                    onClick = actions::closeCompanion,
                     cue = BiliCue.Close,
                     container = Color.Transparent,
                     placement = SpatialTooltipPlacement.Above,
@@ -549,7 +563,7 @@ internal fun BoxScope.CompanionPanel(state: PlayerUiState, actions: BiliSpaceAct
 @Composable
 private fun CompanionTabChip(tab: CompanionTab, selected: Boolean, onClick: () -> Unit, modifier: Modifier = Modifier) {
     val palette = LocalBiliPalette.current
-    SpatialTooltipBox(tab.displayLabel(), modifier) {
+    SpatialTooltipBox(tab.displayLabel(), modifier.widthIn(min = BiliTokens.CompactButtonMinWidth)) {
         Column(
             modifier = Modifier.fillMaxWidth()
                 .heightIn(min = BiliTokens.HitMin)
@@ -618,7 +632,7 @@ private fun PartsTab(state: PlayerUiState, actions: BiliSpaceActions, onOpenUplo
             }
         }
         val listState = rememberLazyListState()
-        LaunchedEffect(detail.bvid, query, descending) {
+        LaunchedEffect(detail.bvid, parts.size, episodes.size, query, descending) {
             // Open a long list on the episode being watched, with the one before it still in sight.
             val part = if (parts.size > 1) partIndices.indexOf(state.currentPartIndex) else -1
             val episode = episodeIndices.indexOfFirst { episodes[it].bvid == detail.bvid }

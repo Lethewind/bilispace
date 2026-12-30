@@ -17,6 +17,25 @@ class SettingsAndLoginTest {
     private var stored: String? = null
     private fun store() = BiliSettingsStore({ stored }, { stored = it })
 
+    @Test fun spatialDanmakuRoundTripsAndMigratesTheLegacyCurveSwitch() {
+        assertEquals(SpatialDanmakuMode.RIBBONS, store().load().danmakuSettings.spatialMode)
+        for (curved in listOf(false, true)) {
+            stored = """{"danmakuSettings":{"curved":$curved,"opacity":0.55}}"""
+            val legacy = store().load().newPlayer().danmakuSettings
+            assertEquals(if (curved) SpatialDanmakuMode.RIBBONS else SpatialDanmakuMode.FLAT, legacy.spatialMode)
+            for (mode in SpatialDanmakuMode.entries) {
+                val style = legacy.withSpatialMode(mode)
+                store().save(AppSettings(danmakuSettings = style))
+                val restored = store().load().newPlayer().danmakuSettings
+                assertEquals(mode, restored.spatialMode)
+                assertEquals(0.55f, restored.opacity)
+                assertEquals(mode != SpatialDanmakuMode.FLAT, restored.curved)
+                assertTrue(restored.enabled)
+                if (restored.curved) assertEquals(mode, restored.copy(curved = false).copy(curved = true).spatialMode)
+            }
+        }
+    }
+
     @Test fun firstLaunchUsesEmbeddedAndProductDefaults() {
         val settings = store().load()
         assertEquals(AppearanceMode.DARK, settings.appearanceMode)

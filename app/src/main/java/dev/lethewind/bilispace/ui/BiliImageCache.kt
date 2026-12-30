@@ -7,7 +7,7 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.util.LruCache
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -19,10 +19,14 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.snapshots.Snapshot
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -38,6 +42,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.sp
 import dev.lethewind.bilispace.R
 import kotlinx.coroutines.CancellationException
@@ -52,6 +57,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
@@ -117,7 +123,7 @@ internal class NetworkRecoveryTracker(
  *   caps (6 covers, 2 sprite sheets), and in-flight request de-duplication.
  */
 object BiliImageCache {
-    const val MAX_DECODE_DIMENSION_PX = 1280
+    const val MAX_DECODE_DIMENSION_PX = 800
     const val MEMORY_BUDGET_BYTES = 48 * 1024 * 1024
     const val DISK_CACHE_BUDGET_BYTES = 64L * 1024L * 1024L
     const val COVER_DECODE_CONCURRENCY = 6
@@ -168,12 +174,20 @@ object BiliImageCache {
     private val coverPermits = Semaphore(COVER_DECODE_CONCURRENCY)
     private val sheetPermits = Semaphore(SHEET_DECODE_CONCURRENCY)
 
-    // Recycled cells can cancel their await without aborting a shared download.
+    /** One download and decode with everyone waiting for it. Guarded by [lock]. */
+    private class SharedRequest {
+        lateinit var job: Deferred<ImageBitmap?>
+        var waiters = 0
+        var decoding = false
+    }
+
+    // Recycled cells can cancel their await without aborting a shared download. When the last one leaves,
+    // a decode that has not started yet is dropped; the bytes still reach the disk cache.
     private val loaderScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val lock = Any()
     private val generation = AtomicLong()
-    private val inFlight = mutableMapOf<String, Deferred<ImageBitmap?>>()
-    private val sheetInFlight = mutableMapOf<String, Deferred<ImageBitmap?>>()
+    private val inFlight = mutableMapOf<String, SharedRequest>()
+    private val sheetInFlight = mutableMapOf<String, SharedRequest>()
     private val retrySignal = MutableStateFlow(0L)
     private var networkManager: WeakReference<ConnectivityManager>? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
@@ -327,10 +341,13 @@ object BiliImageCache {
         return url
     }
 
-    /** Rounds request widths into a few buckets so the LRU gets hits across slightly different layouts. */
-    private fun bucket(px: Int): Int {
-        val buckets = intArrayOf(64, 128, 240, 360, 480, 640, 800, 960, 1280)
-        return buckets.firstOrNull { it >= px } ?: buckets.last()
+    private val widths = intArrayOf(64, 128, 240, 360, 480, 640, MAX_DECODE_DIMENSION_PX)
+
+    // Keep the current CDN size across a few pixels of jitter at a bucket midpoint.
+    internal fun bucket(px: Int, previous: Int = 0): Int {
+        val width = px.coerceIn(widths.first(), widths.last())
+        val nearest = widths.minBy { abs(it - width) }
+        return if (previous > 0 && abs(previous - width) <= abs(nearest - width) + 16) previous else nearest
     }
 
     fun peek(url: String): ImageBitmap? = if (url.isBlank()) null else memory.get(url)
@@ -340,7 +357,7 @@ object BiliImageCache {
         return if (custom != null) {
             loadDecoded(url, sheet = false) { custom(url) }
         } else {
-            loadRemote(url, sheet = false, maxEdge = MAX_DECODE_DIMENSION_PX, config = Bitmap.Config.ARGB_8888)
+            loadRemote(url, sheet = false, maxEdge = MAX_DECODE_DIMENSION_PX, config = Bitmap.Config.RGB_565)
         }
     }
 
@@ -444,39 +461,45 @@ object BiliImageCache {
         sheet: Boolean,
         maxEdge: Int,
         config: Bitmap.Config,
-    ): ImageBitmap? = loadShared(key, sheet, absorbSharedCancel = true) { token, permits ->
+    ): ImageBitmap? = loadShared(key, sheet, absorbSharedCancel = true) { token, gate ->
         if (token != generation.get()) return@loadShared null
         val bytes = fetchBytes(key, expectedToken = token) ?: return@loadShared null
         if (token != generation.get()) return@loadShared null
-        permits.withPermit {
-            if (token != generation.get()) null else decodeBytes(bytes, maxEdge, config)
-        }
+        gate { if (token != generation.get()) null else decodeBytes(bytes, maxEdge, config) }
     }
 
     internal suspend fun loadDecoded(key: String, sheet: Boolean, decode: () -> ImageBitmap?): ImageBitmap? =
-        loadShared(key, sheet, absorbSharedCancel = false) { token, permits ->
-            permits.withPermit {
-                if (token != generation.get()) null else decode()
-            }
+        loadShared(key, sheet, absorbSharedCancel = false) { token, gate ->
+            gate { if (token != generation.get()) null else decode() }
         }
 
     private suspend fun loadShared(
         key: String,
         sheet: Boolean,
         absorbSharedCancel: Boolean,
-        produce: suspend (token: Long, permits: Semaphore) -> ImageBitmap?,
+        produce: suspend (token: Long, gate: suspend (() -> ImageBitmap?) -> ImageBitmap?) -> ImageBitmap?,
     ): ImageBitmap? {
         if (key.isBlank()) return null
         val cache = if (sheet) sheets else memory
         val pending = if (sheet) sheetInFlight else inFlight
         val request = synchronized(lock) {
             cache.get(key)?.let { return it }
-            pending[key] ?: run {
+            val shared = pending[key] ?: run {
+                val entry = SharedRequest()
                 val token = generation.get()
                 val permits = if (sheet) sheetPermits else coverPermits
                 val job = loaderScope.async(start = CoroutineStart.LAZY) {
                     val image = try {
-                        produce(token, permits)
+                        produce(token) { decode ->
+                            permits.withPermit {
+                                synchronized(lock) {
+                                    // An uncontended permit does not check for cancellation by itself.
+                                    this@async.ensureActive()
+                                    entry.decoding = true
+                                }
+                                decode()
+                            }
+                        }
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
@@ -488,19 +511,28 @@ object BiliImageCache {
                     }
                     image
                 }
-                pending[key] = job
+                entry.job = job
+                pending[key] = entry
                 job.invokeOnCompletion {
-                    synchronized(lock) { pending.remove(key, job) }
+                    synchronized(lock) { pending.remove(key, entry) }
                 }
-                job
+                entry
             }
+            shared.waiters++
+            shared
         }
         return try {
-            request.await()
+            request.job.await()
         } catch (cancelled: CancellationException) {
             // Distinguish cache-clear cancellation of the shared job from caller-scope cancellation:
             // keep active UI slots alive so they settle cleanly and can recover on retry.
             if (absorbSharedCancel && currentCoroutineContext().isActive) null else throw cancelled
+        } finally {
+            val abandoned = synchronized(lock) {
+                (--request.waiters == 0 && !request.decoding && !request.job.isCompleted)
+                    .also { if (it) pending.remove(key, request) }
+            }
+            if (abandoned) request.job.cancel()
         }
     }
 
@@ -541,7 +573,7 @@ object BiliImageCache {
         stale?.let { (manager, callback) ->
             runCatching { manager.unregisterNetworkCallback(callback) }
         }
-        cancelled.forEach { it.cancel() }
+        cancelled.forEach { it.job.cancel() }
         cancelCallsOlderThan(newToken)
         return newToken
     }
@@ -627,7 +659,7 @@ object BiliImageCache {
         url: String,
         expectedToken: Long = generation.get(),
         maxEdge: Int = MAX_DECODE_DIMENSION_PX,
-        config: Bitmap.Config = Bitmap.Config.ARGB_8888,
+        config: Bitmap.Config = Bitmap.Config.RGB_565,
     ): ImageBitmap? {
         val bytes = fetchBytes(url, expectedToken) ?: return null
         if (generation.get() != expectedToken) return null
@@ -683,6 +715,8 @@ private fun rememberBiliImage(url: String, targetWidthPx: Int, targetHeightPx: I
 /**
  * 16:10 video cover: shimmer while loading, a 220 ms fade-in once decoded, a quiet placeholder when it fails.
  * Pass `aspectRatio = null` to fill the incoming constraints instead.
+ * [scrolling] is only sampled when a cover arrives: it then appears at once, without a fade.
+ * A caller that knows its [width] saves the subcomposition that would measure it.
  */
 @Composable
 fun BiliCoverImage(
@@ -690,31 +724,48 @@ fun BiliCoverImage(
     modifier: Modifier = Modifier,
     contentDescription: String? = null,
     aspectRatio: Float? = 16f / 10f,
+    scrolling: () -> Boolean = NotScrolling,
+    width: Dp = Dp.Unspecified,
 ) {
     val sized = if (aspectRatio != null) modifier.fillMaxWidth().aspectRatio(aspectRatio) else modifier
-    BoxWithConstraints(sized) {
-        val density = LocalDensity.current
-        val widthPx = with(density) { maxWidth.toPx() }.toInt().coerceIn(64, 1280)
-        val heightPx = if (aspectRatio != null) (widthPx / aspectRatio).toInt() else with(density) {
-            if (maxHeight.value.isFinite()) maxHeight.toPx().toInt() else (widthPx * 10 / 16)
-        }
-        val image = rememberBiliImage(url, widthPx, heightPx.coerceAtLeast(1))
-        val fade = animateFloatAsState(
-            if (image.bitmap != null) 1f else 0f, tween(BiliMotion.CoverFadeMs), label = "cover-fade",
+    if (width.isSpecified) {
+        val maxWidth = with(LocalDensity.current) { width.roundToPx() }
+        Box(sized) { CoverContent(url, maxWidth, aspectRatio ?: (16f / 10f), contentDescription, scrolling) }
+    } else BoxWithConstraints(sized) {
+        val ratio = aspectRatio ?: if (constraints.hasBoundedHeight && constraints.maxHeight > 0) {
+            constraints.maxWidth.toFloat() / constraints.maxHeight
+        } else 16f / 10f
+        CoverContent(url, constraints.maxWidth, ratio, contentDescription, scrolling)
+    }
+}
+
+private val NotScrolling = { false }
+
+@Composable
+private fun CoverContent(url: String, maxWidthPx: Int, ratio: Float, contentDescription: String?, scrolling: () -> Boolean) {
+    var previous by remember(url) { mutableIntStateOf(BiliImageCache.bucket(maxWidthPx)) }
+    val widthPx = BiliImageCache.bucket(maxWidthPx, previous)
+    if (widthPx != previous) SideEffect { previous = widthPx }
+    val image = rememberBiliImage(url, widthPx, (widthPx / ratio).toInt().coerceAtLeast(1))
+    val loaded = image.bitmap != null
+    val waited = remember { booleanArrayOf(false) }
+    if (!loaded) waited[0] = true
+    // Decided once per arrival, so neither a scroll start nor a stop recomposes or replays anything.
+    val fade = remember(loaded) {
+        if (loaded && waited[0] && !Snapshot.withoutReadObservation(scrolling)) Animatable(0f) else null
+    }
+    if (fade != null) LaunchedEffect(fade) { fade.animateTo(1f, tween(BiliMotion.CoverFadeMs)) }
+    if (image.bitmap == null) {
+        if (image.settled) CoverPlaceholder(contentDescription)
+        else Box(Modifier.fillMaxSize().biliShimmer(rememberBiliShimmer()))
+    } else {
+        val layer = if (fade != null) Modifier.graphicsLayer { alpha = fade.value } else Modifier
+        Image(
+            bitmap = image.bitmap,
+            contentDescription = contentDescription,
+            modifier = Modifier.fillMaxSize().then(layer),
+            contentScale = ContentScale.Crop,
         )
-        val opaque by remember(fade) { derivedStateOf { fade.value >= 1f } }
-        when {
-            image.bitmap == null && image.settled -> CoverPlaceholder(contentDescription)
-            !opaque -> Box(Modifier.fillMaxSize().biliShimmer(rememberBiliShimmer()))
-        }
-        if (image.bitmap != null) {
-            Image(
-                bitmap = image.bitmap,
-                contentDescription = contentDescription,
-                modifier = Modifier.fillMaxSize().graphicsLayer { alpha = fade.value },
-                contentScale = ContentScale.Crop,
-            )
-        }
     }
 }
 

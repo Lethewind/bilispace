@@ -16,6 +16,7 @@ import dev.lethewind.bilispace.model.*
 import dev.lethewind.bilispace.player.AvcFallbacks
 import dev.lethewind.bilispace.player.BiliMediaPlayerController
 import dev.lethewind.bilispace.player.QualitySwitchUnavailable
+import dev.lethewind.bilispace.player.SpatialAudioSettings
 import dev.lethewind.bilispace.ui.BiliImageCache
 import dev.lethewind.bilispace.ui.qualityLabel
 import kotlinx.coroutines.*
@@ -241,6 +242,8 @@ class BiliSpaceController internal constructor(
     }
 
     init {
+        // The stored switch applies before the first decoder exists.
+        SpatialAudioSettings.current = SpatialAudioSettings.current.copy(enabled = settings.spatialAudio)
         scope.launch {
             state.map { s ->
                 s.user?.let { LibrarySnapshot(it.mid, s.historyItems, s.watchLaterItems, s.followedSeasons, s.librarySubTab) }
@@ -315,6 +318,14 @@ class BiliSpaceController internal constructor(
             }
         }
         val next = store.save(if (windowFailed) value.copy(detachedPlayerWindow = windows.detached) else value)
+        if (next.spatialAudio != old.spatialAudio) {
+            val player = media
+            if (player == null) {
+                SpatialAudioSettings.current = SpatialAudioSettings.current.copy(enabled = next.spatialAudio)
+            } else {
+                player.setSpatialAudio(next.spatialAudio)
+            }
+        }
         if (next.playbackLoopMode != PlaybackLoopMode.AUTO_NEXT ||
             old.autoPlayRelated && !next.autoPlayRelated) cancelUpNext()
         val filtered = partAssets.filterDanmakuIfNeeded(old.danmakuSettings, next.danmakuSettings)
@@ -1114,6 +1125,12 @@ class BiliSpaceController internal constructor(
         if (current.companionOpen && current.companionTab == CompanionTab.NOTES) {
             partAssets.requestSubtitleCues()
         }
+    }
+
+    override fun closeCompanion() {
+        if (!current.companionOpen) return
+        if (current.activeCommentThread != null) interactions.closeCommentThread()
+        controls.closeCompanion()
     }
 
     override fun toggleAudioOnlyMode() = setAudioOnlyMode(!current.audioOnlyMode)

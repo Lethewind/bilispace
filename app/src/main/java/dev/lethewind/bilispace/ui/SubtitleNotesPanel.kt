@@ -138,7 +138,7 @@ internal fun SubtitleNotesPanel(
                 keyboardActions = KeyboardActions(onDone = { submitNote() }),
                 modifier = Modifier
                     .weight(1f)
-                    .height(48.dp)
+                    .height(BiliTokens.HitCompact)
                     .background(palette.controlFill, CircleShape)
                     .semantics { contentDescription = "输入笔记短备注" },
                 decorationBox = { inner ->
@@ -163,7 +163,7 @@ internal fun SubtitleNotesPanel(
             )
             Box(
                 modifier = Modifier
-                    .height(48.dp)
+                    .widthIn(min = 88.dp).height(BiliTokens.HitCompact)
                     .clip(CircleShape)
                     .background(palette.keyFill)
                     .biliClickable(radius = BiliTokens.PillRadius, onClick = submitNote)
@@ -212,7 +212,7 @@ internal fun SubtitleNotesPanel(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(44.dp)
+                        .widthIn(min = BiliTokens.CompactButtonMinWidth).height(BiliTokens.HitCompact)
                         .clip(CircleShape)
                         .background(if (active) palette.selectFill else palette.controlFill)
                         .semantics { selected = active }
@@ -235,7 +235,7 @@ internal fun SubtitleNotesPanel(
                 val canExport = state.videoNotes.isNotEmpty()
                 Box(
                     modifier = Modifier
-                        .height(44.dp)
+                        .widthIn(min = BiliTokens.CompactButtonMinWidth).height(BiliTokens.HitCompact)
                         .clip(CircleShape)
                         .background(if (copiedFeedback) palette.blueSoft else palette.controlFill)
                         .semantics { contentDescription = "导出 Markdown 到剪贴板" }

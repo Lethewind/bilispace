@@ -8,6 +8,13 @@ import kotlin.math.roundToInt
 
 internal val cinemaScaleRange = 0.75f..1.45f
 
+/** The size the seat was laid out for. */
+internal const val CINEMA_COMFORT_SCALE = 1f
+/** Net change below this is hand tremor, both when starting a pinch and when releasing it. */
+private const val PINCH_DEAD_ZONE = .05f - 1e-6f
+/** Smaller steps than this are not visible on the screen, but would redraw it every frame. */
+private const val PREVIEW_STEP = .002f
+
 internal const val CINEMA_PANEL_METERS_PER_DP = .00125f
 
 internal data class PanelPose(val x: Float = 0f, val y: Float = 0f, val yaw: Float = 0f)
@@ -51,10 +58,14 @@ internal class CinemaScaleGesture(private val now: () -> Long = SystemClock::ela
         if (preview == null || !factor.isFinite() || factor <= 0f) return
         // Check motion before clamping: an older 75% preference must survive a stationary pinch.
         accumulated *= factor
-        if (!scaling && abs(accumulated / start - 1f) < .05f - 1e-6f) return
+        if (!scaling && abs(accumulated / start - 1f) < PINCH_DEAD_ZONE) return
         scaling = true
-        accumulated = accumulated.coerceIn(.8f, 1.4f)
-        preview = accumulated
+        // An older preference outside 80..140% must not jump inwards while the hands move outwards.
+        val low = minOf(start, .8f)
+        val high = maxOf(start, 1.4f)
+        accumulated = accumulated.coerceIn(low, high)
+        val shown = preview ?: return
+        if (abs(accumulated - shown) >= PREVIEW_STEP || accumulated == low || accumulated == high) preview = accumulated
     }
 
     fun cancel() {
@@ -66,7 +77,7 @@ internal class CinemaScaleGesture(private val now: () -> Long = SystemClock::ela
     fun finish(save: (Float) -> Unit) {
         val value = preview ?: return
         cancel()
-        if (!scaling || value == start) return
+        if (!scaling || abs(value / start - 1f) < PINCH_DEAD_ZONE) return
         val scale = (value * 5f).roundToInt().coerceIn(4, 7) / 5f
         if (scale == start) return
         save(scale)
@@ -130,6 +141,14 @@ internal class CinemaScaleGesture(private val now: () -> Long = SystemClock::ela
         cancel()
         finishPanel(commit = false)
         panel = PanelPose()
+    }
+
+    /** Default size and panel pose. Repeating it writes nothing; the caller recentres the seat itself. */
+    fun resetToComfort(currentScale: Float, save: (Float) -> Unit) {
+        centerPanel()
+        if (currentScale == CINEMA_COMFORT_SCALE) return
+        save(CINEMA_COMFORT_SCALE)
+        savedPercent = (CINEMA_COMFORT_SCALE * 100).roundToInt()
     }
 
     fun canTap() = preview == null && handle == null && now() >= ignoreTapsUntil

@@ -49,7 +49,7 @@ class V25LayoutPolishTest : VisualWindowTest() {
     }
 
     @Test @Config(qualifiers = "zh-rCN-w480dp-h850dp-port-hdpi")
-    fun portraitEmbeddedPlayerStacksDetailsBelowVideo() {
+    fun portraitEmbeddedPlayerKeepsDetailsOutsideVideo() {
         data.player = data.player.copy(
             isOpen = true, isPlaying = false, inMainWindow = true, companionOpen = true,
             companionTab = CompanionTab.COMMENTS,
@@ -61,11 +61,11 @@ class V25LayoutPolishTest : VisualWindowTest() {
             )
         }) {
             val backButton = icon("返回列表").boundsInRoot
-            val detailsClose = icon("关闭详情").boundsInRoot
-            assertTrue(
-                "Portrait details should sit below the video header: detailsTop=${detailsClose.top}, backBottom=${backButton.bottom}",
-                detailsClose.top > backButton.bottom + 120f * density,
-            )
+            useCompanion()
+            assertTrue(icon("关闭详情").boundsInRoot.width > 0f)
+            val platformWidth = if (dev.lethewind.bilispace.BuildConfig.FLAVOR == "spatial") 360f else 460f
+            assertEquals(platformWidth, targetView.width / density, 1f)
+            usePlayer()
             // Video controls remain full-width across the portrait viewport.
             val more = icon("更多功能").boundsInRoot
             assertTrue("Controls should span near right edge: moreRight=${more.right}, viewWidth=${view.width}",
@@ -102,6 +102,7 @@ class V25LayoutPolishTest : VisualWindowTest() {
                 v2 = data.cinema.copy(hostMode = UiPlayerHostMode.EMBEDDED),
             )
         }) {
+            useCompanion()
             // Single unified 6-action row: 收藏夹 sits inline with 稍后 on the same row.
             val favFolder = text("收藏夹").boundsInRoot
             val watchLater = text("稍后").boundsInRoot

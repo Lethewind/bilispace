@@ -27,16 +27,20 @@ class BiliMediaPlayerController internal constructor(
     private val allowWarmSwitch: Boolean,
     private val x86Emulator: Boolean,
     tablesReady: BooleanSupplier = BooleanSupplier { true },
+    private val decoders: DecoderNames = DecoderNames(),
     private val onEnded: () -> Unit,
 ) {
     internal constructor(
         cookies: BiliCookieStore, createPlayer: () -> ExoPlayer, allowWarmSwitch: Boolean, onEnded: () -> Unit,
     ) : this(cookies, { createPlayer() }, allowWarmSwitch, isX86EmulatorHost, onEnded = onEnded)
 
-    constructor(context: Context, cookies: BiliCookieStore, onEnded: () -> Unit) : this(
-        cookies, playerFactory(context.applicationContext),
+    constructor(context: Context, cookies: BiliCookieStore, onEnded: () -> Unit) :
+        this(context, cookies, DecoderNames(), onEnded)
+
+    private constructor(context: Context, cookies: BiliCookieStore, decoders: DecoderNames, onEnded: () -> Unit) : this(
+        cookies, playerFactory(context.applicationContext, decoders),
         context.getSystemService(ActivityManager::class.java)?.isLowRamDevice != true, isX86EmulatorHost,
-        AcousticTables.prepare(context.applicationContext), onEnded,
+        AcousticTables.prepare(context.applicationContext), decoders, onEnded,
     )
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -47,6 +51,15 @@ class BiliMediaPlayerController internal constructor(
     val playback = mutablePlayback.asStateFlow()
     internal var avcFallbacks = AvcFallbacks()
     internal var streamRefresher: (suspend (StreamRefreshRequest) -> PlayStreamInfo?)? = null
+    /** The response behind the current sources. A lower quality comes from here without another request. */
+    private var streamInfo: PlayStreamInfo? = null
+    private var activeQuality = 0
+    internal var danmakuMode = DanmakuRenderMode.WINDOW
+        set(value) {
+            if (field == value) return
+            field = value
+            logSnapshot("danmaku")
+        }
     private var muted = false
     private var volumeLevel = 1f
     private val outputVolume get() = if (muted) 0f else volumeLevel
@@ -56,6 +69,11 @@ class BiliMediaPlayerController internal constructor(
     val videoSize = mutableSize.asStateFlow()
     private val audio = PlayerAudioRouter(createPlayer, tablesReady)
     internal val headPoseSink: HeadPoseSink get() = audio
+
+    fun setSpatialAudio(enabled: Boolean) {
+        SpatialAudioSettings.current = SpatialAudioSettings.current.copy(enabled = enabled)
+        audio.setEnabled(enabled)
+    }
     private var player = audio.create()
     private var activeListener: Player.Listener? = null
     private var refreshJob: Job? = null
@@ -74,6 +92,18 @@ class BiliMediaPlayerController internal constructor(
                 delay(if (player.isPlaying) 60L else 250L)
             }
         }
+    }
+
+    // Only a known clear video can be sampled. Recheck the selected decoder format after
+    // every source switch, even if the playback Surface itself has not changed.
+    internal fun readableVideoSource(): Long {
+        if (released || player.playbackState != Player.STATE_READY) return -1L
+        val item = player.currentMediaItem?.localConfiguration ?: return -1L
+        val format = player.videoFormat ?: return -1L
+        if (item.drmConfiguration != null || format.drmInitData != null ||
+            format.cryptoType != C.CRYPTO_TYPE_NONE
+        ) return -1L
+        return recovery.currentSourceId
     }
 
     internal fun setInteracting(pressed: Boolean) {
@@ -114,9 +144,18 @@ class BiliMediaPlayerController internal constructor(
         }
     }
 
+    internal fun diagnostics(): PlaybackDiagnostics? = if (released) null else statsCollector.diagnose(
+        player, recovery.currentSource, activeQuality, decoders, audio.path(player), danmakuMode, recovery.counts)
+
+    private fun logSnapshot(reason: String) {
+        diagnostics()?.let { diagnostic("playback snapshot reason=$reason ${it.summary()}") }
+    }
+
+    private fun resumePosition() = recovery.resumePosition(player.currentPosition)
+
     private fun retryWith(next: Int) {
         recovery.selectSource(next)
-        prepare(player.currentPosition, player.playWhenReady)
+        prepare(resumePosition(), player.playWhenReady)
     }
 
     private fun createListener(boundPlayer: ExoPlayer): Player.Listener = object : Player.Listener {
@@ -147,6 +186,7 @@ class BiliMediaPlayerController internal constructor(
             if (!isActiveOwner()) return
             diagnostic("first frame")
             recovery.onRenderedFirstFrame(SystemClock.elapsedRealtime())
+            logSnapshot("first_frame")
         }
 
         override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -169,7 +209,7 @@ class BiliMediaPlayerController internal constructor(
             ErrorRecoveryAction.Ignore -> Unit
             ErrorRecoveryAction.RebuildDecoder -> {
                 diagnostic("codec flush retry")
-                if (!rebuildDecoder(player.currentPosition, player.playWhenReady)) {
+                if (!rebuildDecoder(resumePosition(), player.playWhenReady)) {
                     recovery.setPlaybackError("播放失败 (${error.errorCodeName})")
                     publish()
                 }
@@ -184,14 +224,56 @@ class BiliMediaPlayerController internal constructor(
             }
             ErrorRecoveryAction.RestartRenderers -> {
                 diagnostic("HEVC decoder retry")
-                restartRenderers(player.currentPosition, player.playWhenReady)
+                restartRenderers(resumePosition(), player.playWhenReady)
+            }
+            is ErrorRecoveryAction.RetryLater -> {
+                diagnostic("playback network retry attempt=${action.attempt} delayMs=${action.delayMs}")
+                retryLater(action.delayMs, sourceGen, loadGen)
+            }
+            is ErrorRecoveryAction.LowerQuality -> {
+                if (!lowerQuality(action.request, player.playWhenReady)) {
+                    recovery.setPlaybackError("播放失败 (${error.errorCodeName})")
+                    publish()
+                }
             }
             is ErrorRecoveryAction.Fail -> {
                 diagnostic("playback failed")
+                logSnapshot("failed")
                 recovery.setPlaybackError(action.message)
                 publish()
             }
         }
+    }
+
+    private fun retryLater(delayMs: Long, sourceGen: Long, loadGen: Long) {
+        cancelRefreshJob()
+        refreshJob = scope.launch {
+            delay(delayMs)
+            if (released || !recovery.isLoadCurrent(loadGen) || !recovery.isSourceCurrent(sourceGen)) return@launch
+            refreshJob = null
+            recovery.beginDelayedRetry()
+            // Read both now: the viewer can pause or seek during the wait.
+            prepare(resumePosition(), player.playWhenReady)
+        }
+        publish()
+    }
+
+    /** Rebuild from the response already at hand. The remaining budgets carry over, so this cannot loop. */
+    private fun lowerQuality(request: StreamRefreshRequest, play: Boolean): Boolean {
+        val info = streamInfo ?: return false
+        val position = resumePosition()
+        val plan = runCatching {
+            sourceBuilder.buildPlan(
+                info, request.quality, position, switching = true,
+                request.preferHevc, request.preferHiResAudio, x86Emulator, avcFallbacks,
+            )
+        }.onFailure { diagnostic("lower quality build failed", it) }.getOrNull() ?: return false
+        diagnostic("playback lower quality from=$activeQuality to=${plan.quality}")
+        recovery.commitPlan(plan, request.copy(quality = plan.quality), resetBudget = false)
+        activeQuality = plan.quality
+        statsCollector.clear()
+        prepare(position, play)
+        return true
     }
 
     private fun refreshExpiredStream(
@@ -212,7 +294,7 @@ class BiliMediaPlayerController internal constructor(
                 null
             }
             if (released || !recovery.isLoadCurrent(loadGen) || !recovery.isSourceCurrent(sourceGen)) return@launch
-            val position = player.currentPosition.coerceAtLeast(0L)
+            val position = resumePosition()
             val plan = refreshed?.let { info ->
                 runCatching {
                     sourceBuilder.buildPlan(
@@ -228,6 +310,8 @@ class BiliMediaPlayerController internal constructor(
             }
             val play = player.playWhenReady
             recovery.commitPlan(plan, request.copy(quality = plan.quality), resetBudget = false)
+            streamInfo = refreshed
+            activeQuality = plan.quality
             statsCollector.clear()
             refreshJob = null
             prepare(position, play)
@@ -244,7 +328,12 @@ class BiliMediaPlayerController internal constructor(
     private fun publish(tick: Boolean = false) {
         if (released) return
         recovery.clearStallErrorIfProgressed(player.currentPosition.coerceAtLeast(0L))
-        val sample = statsCollector.collect(player, recovery.currentSource, recovery.errorMessage)
+        // A failed player is always idle, so READY alone means the position can be trusted.
+        recovery.notePosition(player.currentPosition, ready = player.playbackState == Player.STATE_READY)
+        val collected = statsCollector.collect(player, recovery.currentSource, recovery.errorMessage)
+        // The decoder is idle while a refresh or a delayed retry is pending; to the viewer it is loading.
+        val sample = collected.copy(
+            buffering = collected.buffering || recovery.isRefreshInFlight, activeQuality = activeQuality)
         when (val decision = recovery.evaluateStall(sample, player, SystemClock.elapsedRealtime(), tick, avcFallbacks)) {
             StallDecision.None -> mutablePlayback.value = sample
             is StallDecision.ReportStallError -> {
@@ -254,17 +343,23 @@ class BiliMediaPlayerController internal constructor(
             is StallDecision.SwitchSource -> {
                 diagnostic("playback stall positionMs=${sample.positionMs} aheadMs=${sample.bufferedMs - sample.positionMs} " +
                     "codec=${decision.codec} attempt=${decision.attempt} rebuild=false")
-                prepare(sample.positionMs, true)
+                prepare(recovery.resumePosition(sample.positionMs), true)
             }
             is StallDecision.Reprepare -> {
                 diagnostic("playback low-buffer stall positionMs=${sample.positionMs} aheadMs=${sample.bufferedMs - sample.positionMs} " +
                     "codec=${decision.codec} attempt=${decision.attempt} reprepare=true")
-                prepare(sample.positionMs, true)
+                prepare(recovery.resumePosition(sample.positionMs), true)
             }
             is StallDecision.RestartRenderers -> {
                 diagnostic("playback stall positionMs=${sample.positionMs} aheadMs=${sample.bufferedMs - sample.positionMs} " +
                     "codec=${decision.codec} attempt=${decision.attempt} rebuild=true")
-                restartRenderers(sample.positionMs, true)
+                restartRenderers(recovery.resumePosition(sample.positionMs), true)
+            }
+            is StallDecision.LowerQuality -> {
+                if (!lowerQuality(decision.request, true)) {
+                    recovery.setPlaybackError("缓冲超时，请点击重试或切换清晰度", stall = true)
+                    mutablePlayback.value = sample.copy(error = recovery.errorMessage)
+                }
             }
         }
     }
@@ -329,11 +424,13 @@ class BiliMediaPlayerController internal constructor(
         ensureLoading(id)
         val refreshMeta = StreamRefreshRequest(info.bvid, info.cid, plan.quality, preferHevc, preferHiResAudio, null)
         recovery.commitPlan(plan, refreshMeta, resetBudget = true, advanceSource = warmIndex != null)
+        streamInfo = info
+        activeQuality = plan.quality
         statsCollector.clear()
         if (warmIndex == null) {
             // A second decoder may simply be busy. Only skip a track on a format failure.
             warmError?.let { recovery.applyWarmSwitchFormatFallback(it, avcFallbacks) }
-            prepare(if (switching) player.currentPosition else startMs, !switching || player.playWhenReady)
+            prepare(if (switching) resumePosition() else startMs, !switching || player.playWhenReady)
         } else {
             recovery.selectSource(warmIndex)
             checkAudioSelection()
@@ -576,6 +673,8 @@ class BiliMediaPlayerController internal constructor(
         if (released) return
         cancelRefreshJob()
         recovery.clear()
+        streamInfo = null
+        activeQuality = 0
         statsCollector.clear()
         player.stop()
         player.clearMediaItems()
@@ -587,7 +686,10 @@ class BiliMediaPlayerController internal constructor(
     private fun canPlay() = !released && player.playbackState != Player.STATE_ENDED &&
         player.playbackState != Player.STATE_IDLE
 
-    fun isActivelyPlaying(): Boolean = canPlay() && player.playWhenReady
+    // A pending recovery starts playback by itself, so it has to obey pause and resume as well.
+    private fun recovering() = !released && recovery.isRefreshInFlight
+
+    fun isActivelyPlaying(): Boolean = (canPlay() || recovering()) && player.playWhenReady
 
     fun pause() {
         if (released) return
@@ -596,6 +698,10 @@ class BiliMediaPlayerController internal constructor(
     }
 
     fun resume() {
+        if (recovering()) {
+            if (!player.playWhenReady) player.play()
+            return
+        }
         if (canPlay() && !player.playWhenReady && recovery.errorMessage == null && player.playerError == null) {
             player.play()
         }
@@ -604,7 +710,7 @@ class BiliMediaPlayerController internal constructor(
     fun retryFromCurrentPosition(): Boolean {
         if (released || !recovery.onManualRetry()) return false
         cancelRefreshJob()
-        prepare(player.currentPosition, true)
+        prepare(resumePosition(), true)
         return true
     }
 

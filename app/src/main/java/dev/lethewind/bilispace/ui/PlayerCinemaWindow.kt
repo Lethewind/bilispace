@@ -16,18 +16,13 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -39,15 +34,14 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.paneTitle
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.DpSize
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import dev.lethewind.bilispace.PlayerHost
 import dev.lethewind.bilispace.BuildConfig
@@ -172,8 +166,6 @@ private fun CinemaContent(
         // The restart, skip and up-next buttons slide down with the controls. Hold still while one is aimed at.
         val transientSource = remember { MutableInteractionSource() }
         val transientHovered = transientSource.collectIsHoveredAsState()
-        // Right and bottom edges of the picture in pixels. The details panel beside or below it has no transport bar.
-        val pictureBounds = remember { floatArrayOf(Float.MAX_VALUE, Float.MAX_VALUE) }
         val bump: () -> Unit = {
             idle = false
             interactionStamp++
@@ -211,13 +203,6 @@ private fun CinemaContent(
         }
         val prepareOverlay = rememberOverlayBackHandler(overlayOpen, dismissOverlay)
         val embedded = v2.hostMode == UiPlayerHostMode.EMBEDDED
-        var detailsFocused by remember { mutableStateOf(false) }
-        LaunchedEffect(state.companionOpen) {
-            if (!state.companionOpen && detailsFocused) {
-                detailsFocused = false
-                keyFocus.requester.requestFocus()
-            }
-        }
         LaunchedEffect(state.audioOnlyMode) {
             if (state.audioOnlyMode) {
                 panel = null
@@ -230,10 +215,17 @@ private fun CinemaContent(
             when {
                 overlayOpen() -> dismissOverlay()
                 state.cinemaSessionActive -> actions.exitCinemaStage()
-                state.companionOpen -> actions.toggleCompanion(null)
+                state.companionOpen -> actions.closeCompanion()
                 state.audioOnlyMode -> actions.setAudioOnlyMode(false)
                 else -> actions.closePlayer()
             }
+        }
+        var detailsWereOpen by remember { mutableStateOf(state.companionOpen) }
+        LaunchedEffect(state.companionOpen) {
+            val closed = detailsWereOpen && !state.companionOpen
+            detailsWereOpen = state.companionOpen
+            // The closed window took its focus along. Keys and Back belong to the player again.
+            if (closed && !covered && !modalOpen()) keyFocus.requester.requestFocus()
         }
         val canHide = !pinned && !confirmTriple && !showGuide && sharePosition == null && !state.favoritePickerVisible &&
             state.playbackActive && state.error == null && panel == null && (!pressing || idle) &&
@@ -258,10 +250,7 @@ private fun CinemaContent(
         // Observe before children consume input. A held scrub stays active even outside the bar.
         BoxWithConstraints(modifier = modifier.fillMaxSize().playerKeyShortcuts(
             keyFocus, state, actions,
-            // The error card is a row of buttons, and the embedded details hold tabs, lists and text fields.
-            navigationReserved = {
-                modalOpen() || state.error != null || (embedded && state.companionOpen && detailsFocused)
-            },
+            navigationReserved = { modalOpen() || state.error != null },
             onBack = keyBack,
             onHandled = bump,
             onStoryboard = {
@@ -271,33 +260,11 @@ private fun CinemaContent(
                 }
             },
         ).clipToBounds().background(backdrop).observeChromePointers(
-            pictureBounds, onPressing = { pressing = it }, onBottomHovered = { bottomHovered = it },
+            onPressing = { pressing = it }, onBottomHovered = { bottomHovered = it },
         )) {
-            val stackedDetails = maxWidth < 680.dp && maxHeight > maxWidth
-            val panelWidth = minOf(380.dp, (maxWidth - 800.dp).coerceAtLeast(280.dp))
-            val stackedVideoHeight = minOf(
-                maxHeight * 0.48f,
-                maxOf(
-                    340.dp,
-                    maxWidth * (9f / 16f) + if (pinned) CinemaTokens.BarHeight + CinemaTokens.CanvasToBarGap + CinemaTokens.BottomInset else 0.dp,
-                ),
-            )
-            val panelHeight = (maxHeight - stackedVideoHeight).coerceAtLeast(220.dp)
-            val revealX by animateDpAsState(
-                if (embedded && state.companionOpen && !stackedDetails) panelWidth else 0.dp, tween(280), label = "embedded-details-x",
-            )
-            val revealY by animateDpAsState(
-                if (embedded && state.companionOpen && stackedDetails) panelHeight else 0.dp, tween(280), label = "embedded-details-y",
-            )
-            val videoWidth = maxWidth - revealX
-            val videoHeight = maxHeight - revealY
-            val rightEdge = with(LocalDensity.current) { videoWidth.toPx() }
-            val bottomEdge = with(LocalDensity.current) { videoHeight.toPx() }
-            SideEffect {
-                pictureBounds[0] = rightEdge
-                pictureBounds[1] = bottomEdge
-            }
-            Box(Modifier.width(videoWidth).height(videoHeight)) {
+            val videoWidth = maxWidth
+            val videoHeight = maxHeight
+            Box(Modifier.fillMaxSize()) {
                 val availableWidth = if (pinned) videoWidth else videoWidth - CinemaTokens.OverlayInset * 2
                 val barHeight = CinemaTokens.BarHeight
                 val budget = videoHeight - barHeight - CinemaTokens.CanvasToBarGap - CinemaTokens.BottomInset
@@ -317,7 +284,6 @@ private fun CinemaContent(
                 CinemaCanvas(
                     gesturesBlocked = covered || confirmTriple || showGuide || sharePosition != null ||
                         state.favoritePickerVisible,
-                    detailsFocused = detailsFocused,
                     state = state,
                     actions = actions,
                     v2 = v2,
@@ -349,8 +315,6 @@ private fun CinemaContent(
                     },
                     onShowGuide = { prepareOverlay(); panel = null; showGuide = true; bump() },
                     onTapCanvas = {
-                        // Leaving the details for the picture hands the arrows and Space back to playback.
-                        if (detailsFocused) keyFocus.requester.requestFocus()
                         if (panel == null && canHide && !idle) idle = true
                         else { panel = null; bump() }
                     },
@@ -400,31 +364,17 @@ private fun CinemaContent(
                     onClose = { panel = null; keyFocus.requester.requestFocus(); bump() },
                 )
             }
-            if (embedded && !stackedDetails && revealX > 0.dp) {
-                EmbeddedDetails(
-                    state, actions, v2, v2Callbacks, compact = maxHeight < 680.dp,
-                    modifier = Modifier.align(Alignment.CenterEnd)
-                        .offset { IntOffset((panelWidth - revealX).roundToPx(), 0) }
-                        .width(panelWidth).fillMaxHeight().onFocusChanged { detailsFocused = it.hasFocus },
-                )
-            }
-            if (embedded && stackedDetails && revealY > 0.dp) {
-                EmbeddedDetails(
-                    state, actions, v2, v2Callbacks, compact = panelHeight < 520.dp,
-                    stacked = true,
-                    modifier = Modifier.align(Alignment.BottomCenter)
-                        .offset { IntOffset(0, (panelHeight - revealY).roundToPx()) }
-                        .fillMaxWidth().height(panelHeight).onFocusChanged { detailsFocused = it.hasFocus },
-                )
-            }
-            if (!embedded && state.companionOpen) {
-                CompanionWindow {
-                    // A separate platform window with its own focus. Only media keys and B act on playback here.
-                    Box(Modifier.playerKeyShortcuts(
+            if (state.companionOpen) {
+                CompanionWindow(onBack = keyBack.takeUnless { covered || modalOpen() }) {
+                    Box(Modifier.semantics { paneTitle = "播放详情" }.playerKeyShortcuts(
                         remember { PlayerKeyFocus() }, state, actions,
                         navigationReserved = { true }, onBack = keyBack, onHandled = bump,
                     )) {
-                        CompanionPanel(state = state, actions = actions, v2Callbacks = v2Callbacks)
+                        if (embedded) {
+                            EmbeddedDetails(state, actions, v2, v2Callbacks)
+                        } else {
+                            CompanionPanel(state, actions, v2Callbacks)
+                        }
                     }
                 }
             }
@@ -454,7 +404,6 @@ private fun CinemaContent(
 }
 
 private fun Modifier.observeChromePointers(
-    pictureBounds: FloatArray,
     onPressing: (Boolean) -> Unit,
     onBottomHovered: (Boolean) -> Unit,
 ) = pointerInput(Unit) {
@@ -471,10 +420,8 @@ private fun Modifier.observeChromePointers(
             val bottomHovered = when (event.type) {
                 PointerEventType.Enter, PointerEventType.Move -> !pressing &&
                     event.changes.any {
-                        val bottom = minOf(size.height.toFloat(), pictureBounds[1])
-                        it.position.x < pictureBounds[0] &&
-                            it.position.y >= bottom - 64.dp.toPx() &&
-                            it.position.y <= bottom
+                        it.position.x in 0f..size.width.toFloat() &&
+                            it.position.y in (size.height - 64.dp.toPx())..size.height.toFloat()
                     }
                 else -> false
             }

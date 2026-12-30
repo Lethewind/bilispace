@@ -33,6 +33,19 @@ def prepareHostManifests = tasks.register('prepareHostManifests') {
     }
 }
 
+def hostJniDir = layout.buildDirectory.dir('host-jni')
+def configureHostJni = tasks.register('configureHostJni', Exec) {
+    def ndk = androidComponents.sdkComponents.ndkDirectory.get().asFile
+    def llvm = new File(ndk, 'toolchains/llvm/prebuilt/linux-x86_64/bin')
+    environment 'JAVA_HOME', System.getProperty('java.home')
+    commandLine 'cmake', '-S', file('src/main/cpp'), '-B', hostJniDir.get().asFile, '-G', 'Ninja',
+        "-DCMAKE_CXX_COMPILER=${llvm}/clang++", "-DCMAKE_ASM_COMPILER=${llvm}/clang"
+}
+def buildHostJni = tasks.register('buildHostJni', Exec) {
+    dependsOn configureHostJni
+    commandLine 'cmake', '--build', hostJniDir.get().asFile, '--target', 'pico', 'arcdanmaku_jni'
+}
+
 android {
     sourceSets {
         main.manifest.srcFile(manifestDir.map { it.file('main/AndroidManifest.xml') })
@@ -42,26 +55,42 @@ android {
 
     namespace 'dev.lethewind.bilispace'
     compileSdk 37
+    ndkVersion "29.0.14206865"
+    externalNativeBuild {
+        cmake {
+            path file("src/main/cpp/CMakeLists.txt")
+            version "3.18.4"
+        }
+    }
     buildToolsVersion "37.0.0"
 
     defaultConfig {
         applicationId 'dev.lethewind.bilispace'
         minSdk 35
         targetSdk 35
-        versionCode 43
-        versionName "1.5.2"
-        ndk { abiFilters 'arm64-v8a' }
+        versionCode 45
+        versionName "1.6.1"
+        ndk { abiFilters 'arm64-v8a', 'x86_64' }
+        externalNativeBuild {
+            cmake { arguments "-DANDROID_STL=c++_static" }
+        }
     }
 
     flavorDimensions += 'mode'
     productFlavors {
         spatial {
             dimension 'mode'
+            externalNativeBuild {
+                cmake { targets 'pico', 'arcdanmaku_jni' }
+            }
         }
         compat3d {
             dimension 'mode'
             applicationIdSuffix '.compat3d'
             minSdk 32
+            externalNativeBuild {
+                cmake { targets 'pico' }
+            }
         }
     }
 
@@ -86,18 +115,14 @@ android {
             inputs.dir(rootProject.file("qa")).withPathSensitivity(PathSensitivity.RELATIVE)
             systemProperty "bilispace.visualDir", screenshots.get().asFile.absolutePath
 
-            // Optional Linux JVM builds of libpico / libarcdanmaku_jni. Only Android arm64 builds enter the APK.
+            // On a clean build the libraries appear only after CMake runs.
             def hostJni = providers.gradleProperty("picoJniDir").orNull
-            if (hostJni) {
-                def directory = rootProject.file(hostJni)
-                systemProperty "java.library.path", directory.absolutePath
-                [libpico: "bilispace.testPicoJni", libarcdanmaku_jni: "bilispace.testArcJni"].each { name, flag ->
-                    def library = new File(directory, "${name}.so")
-                    if (library.exists()) {
-                        inputs.file(library).withPathSensitivity(PathSensitivity.NONE)
-                        systemProperty flag, "true"
-                    }
-                }
+            if (!hostJni) dependsOn buildHostJni
+            def directory = hostJni ? rootProject.file(hostJni) : hostJniDir.get().asFile
+            systemProperty "java.library.path", directory.absolutePath
+            [libpico: "bilispace.testPicoJni", libarcdanmaku_jni: "bilispace.testArcJni"].each { library, flag ->
+                inputs.file(new File(directory, "${library}.so")).withPathSensitivity(PathSensitivity.NONE)
+                systemProperty flag, "true"
             }
 
             // Robolectric resolves the platform jar separately from Gradle.

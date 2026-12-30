@@ -301,7 +301,11 @@ internal class CinemaScene(private val stage: StageSession) {
         return current.cinemaVideo(target, requirePanelFrame = flat)
     }
 
+    private var screenScale = 1f
+
     fun publishHeadPose() {
+        // The engine can be bound after the first layout; the router drops repeats.
+        engine?.headPoseSink?.screen(0f, 0f, CINEMA_SCREEN_Z, screenScale)
         if (closed || !head.valid || !head.enabledInHierarchy || !auditorium.valid) return
         val camera = head.pose
         val eye = camera.position
@@ -373,8 +377,8 @@ internal class CinemaScene(private val stage: StageSession) {
             }) { layer.show(settings.environment) }
         }
         appliedOptions = settings
-        val safeScale = if (settings.scale.isFinite() && settings.scale > 0f) settings.scale.coerceIn(0.75f, 1.45f) else 1f
-        val safeAspect = if (aspect.isFinite() && aspect > 0f) aspect.coerceIn(0.4f, 4.0f) else DEFAULT_ASPECT
+        val safeScale = safeCinemaScale(settings.scale)
+        val safeAspect = safeCinemaAspect(aspect)
         val scale = safeScale * min(1f, safeAspect / DEFAULT_ASPECT)
         screen.pose.scaleVector = Vector3(scale, scale * DEFAULT_ASPECT / safeAspect, scale)
         val flatScale = panelScale * scale
@@ -382,6 +386,8 @@ internal class CinemaScene(private val stage: StageSession) {
         val layout = computeCinemaDanmakuLayout(safeScale, safeAspect)
         appliedAspect = safeAspect
         placeControls(settings, safeScale, safeAspect, layout)
+        screenScale = scale
+        engine?.headPoseSink?.screen(0f, 0f, CINEMA_SCREEN_Z, scale)
         arcAllowed = danmakuVisible && !adjusting
         if (!arcAllowed) arc?.hide()
         danmakuPanel?.let { overlay ->
@@ -408,7 +414,7 @@ internal class CinemaScene(private val stage: StageSession) {
     /** Recenter and tray changes both start from the stored pose, never the previous offset. */
     private fun reapplyControls() {
         val options = appliedOptions ?: return
-        val scale = if (options.scale.isFinite() && options.scale > 0f) options.scale.coerceIn(0.75f, 1.45f) else 1f
+        val scale = safeCinemaScale(options.scale)
         placeControls(options, scale, appliedAspect, computeCinemaDanmakuLayout(scale, appliedAspect))
     }
 
@@ -438,19 +444,25 @@ internal class CinemaScene(private val stage: StageSession) {
     val arcEligible get() = !closed && arc != null && arcAllowed && arcScreen != null &&
         curve?.ready == true && mounted()
 
-    /**
-     * Curved danmaku follow the curved screen only; flat playback keeps the panel. Returns true
-     * while the curve draws them. The app plays no DRM content, so nothing is marked protected;
-     * a frame the system refuses to copy keeps the concentric baseline.
-     */
-    fun renderArcDanmaku(engine: DanmakuEngine, settings: DanmakuSettings, nowNanos: Long): Boolean {
+    private val readback = ArcReadbackGuard()
+
+    fun renderArcDanmaku(
+        engine: DanmakuEngine, settings: DanmakuSettings, nowNanos: Long, periodNanos: Long,
+        windowFlags: Int?,
+    ): Boolean {
         val output = arc ?: return false
         val screen = arcScreen
         if (!arcEligible || screen == null) {
             output.hide()
             return false
         }
-        return output.render(engine, settings, screen, surface, nowNanos)
+        val video = surface
+        val sourceId = if (screen.mode == Video3dMode.MONO) -1L
+            else readback.source(windowFlags, this.engine, video)
+        val blocked = sourceId < 0L
+        val guarded = if (screen.protectedContent == blocked) screen
+            else screen.copy(protectedContent = blocked).also { arcScreen = it }
+        return output.render(engine, settings, guarded, video, sourceId, nowNanos, periodNanos)
     }
 
     private fun addTapTargets(physics: PhysicsMaterialResource) {

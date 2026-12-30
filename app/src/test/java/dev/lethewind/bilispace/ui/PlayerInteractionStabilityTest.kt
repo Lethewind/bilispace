@@ -93,9 +93,11 @@ class PlayerInteractionStabilityTest : VisualWindowTest() {
         player(embedded = true) {
             settle(4_500)
             assertFalse(barVisible())
-            hover(MotionEvent.ACTION_HOVER_ENTER, Offset(view.width - 100f, view.height - 20f))
+            useCompanion()
+            hover(MotionEvent.ACTION_HOVER_ENTER, Offset(targetView.width - 100f, targetView.height - 20f))
+            usePlayer()
             assertFalse("Reading the end of the details", barVisible())
-            hover(MotionEvent.ACTION_HOVER_MOVE, Offset(200f, view.height - 20f))
+            hover(MotionEvent.ACTION_HOVER_ENTER, Offset(view.width - 100f, view.height - 20f))
             assertTrue("The picture keeps its hot edge", barVisible())
         }
     }
@@ -199,6 +201,7 @@ class PlayerInteractionStabilityTest : VisualWindowTest() {
         data.player = data.player.copy(isPlaying = false, inMainWindow = true, companionOpen = true,
             detail = data.player.detail!!.copy(authorMid = 0, authorName = author))
         player(embedded = true) {
+            useCompanion()
             assertTrue(texts("关注").isEmpty())
             assertTrue(texts(author).isEmpty())
             data.player = data.player.copy(detail = data.player.detail!!.copy(authorMid = 7),
@@ -229,12 +232,14 @@ class PlayerInteractionStabilityTest : VisualWindowTest() {
         data.player = data.player.copy(isPlaying = false, inMainWindow = true, companionOpen = true,
             companionTab = CompanionTab.COMMENTS, accountMid = 7)
         player(embedded = true) {
+            useCompanion()
             tap("热评")
             type("只属于第一个账号")
             data.player = data.player.copy(accountMid = 8)
             settle()
             assertEquals("", typed())
             tap(icon("关闭详情").boundsInRoot.center)
+            usePlayer()
             settle(600)
             composer()
             type("只属于第二个账号")
@@ -334,6 +339,7 @@ class PlayerInteractionStabilityTest : VisualWindowTest() {
     @Test fun aRejectedCommentKeepsItsText() {
         data.player = data.player.copy(isPlaying = false, inMainWindow = true, companionOpen = true, companionTab = CompanionTab.COMMENTS)
         player(embedded = true) {
+            useCompanion()
             tap("热评")
             tap(field().boundsInRoot.center)
             assertTrue(field().config[SemanticsProperties.Focused])
@@ -357,6 +363,7 @@ class PlayerInteractionStabilityTest : VisualWindowTest() {
         data.player = data.player.copy(isPlaying = false, inMainWindow = true, companionOpen = true,
             relatedVideos = emptyList(), relatedLoading = true, danmakuList = emptyList(), danmakuLoading = true)
         player(embedded = true) {
+            useCompanion()
             tap("相关推荐")
             text("正在加载相关推荐…")
             assertTrue(texts("暂无相关推荐").isEmpty())
@@ -386,6 +393,7 @@ class PlayerInteractionStabilityTest : VisualWindowTest() {
         val detail = data.player.detail!!.copy(bvid = "ep30", parts = data.player.detail!!.parts.take(1), season = VideoSeason(1, title = "合集", episodes = episodes))
         data.player = data.player.copy(isPlaying = false, inMainWindow = true, companionOpen = true, detail = detail)
         player(embedded = true) {
+            useCompanion()
             tap("选集")
             text("第 30 集")
             text("第 29 集")

@@ -1,100 +1,138 @@
 package dev.lethewind.bilispace.cinema
 
 import android.graphics.Bitmap
+import android.opengl.EGL14
 import android.os.Handler
 import android.os.HandlerThread
 import android.view.PixelCopy
 import android.view.Surface
+import android.view.WindowManager
 import dev.lethewind.bilispace.model.Video3dMode
+import dev.lethewind.bilispace.player.BiliMediaPlayerController
 import dev.lethewind.bilispace.state.diagnostic
 import java.util.concurrent.atomic.AtomicInteger
 
-/**
- * 15 Hz low-resolution copy of the decoder's last frame for disparity analysis. Read-only and
- * optional: any refusal (protected buffers, unsupported surface) leaves the baseline in place.
- */
-internal class ArcVideoTap : AutoCloseable {
-    private val state = AtomicInteger(IDLE)
-    private var thread: HandlerThread? = null
-    private var bitmap: Bitmap? = null
-    private var pixels = IntArray(0)
-    private var mode = Video3dMode.MONO
-    private var requestedNanos = 0L
-    private var consumedNanos = 0L
-    private var failures = 0
-    private var reported = false
-    val left = ByteArray(ArcDanmakuJni.ANALYZE_PIXELS)
-    val right = ByteArray(ArcDanmakuJni.ANALYZE_PIXELS)
+internal inline fun guardedSource(flags: Int?, sourceId: Long, eglReady: () -> Boolean): Long {
+    if (flags == null || flags and WindowManager.LayoutParams.FLAG_SECURE != 0 || sourceId < 0L) return -1L
+    return if (eglReady()) sourceId else -1L
+}
 
-    /** Hands a finished pair to [consume], then asks for the next one when due. */
-    fun poll(source: Surface, next: Video3dMode, nowNanos: Long, consume: (ByteArray, ByteArray, Float) -> Unit) {
-        if (state.get() == READY) {
-            val dt = if (consumedNanos == 0L) PERIOD_NANOS else nowNanos - consumedNanos
-            consumedNanos = nowNanos
-            if (mode == next) consume(left, right, (dt / 1e9f).coerceIn(0.001f, 0.2f))
-            state.set(IDLE)
+internal class ArcReadbackGuard {
+    private val configs = IntArray(1)
+    private val display by lazy { EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY) }
+
+    // PixelCopy runs on a worker. Check the initialized display, not a thread-local
+    // GL context on the Compose callback thread. The SDK owns EGL initialization.
+    fun source(flags: Int?, player: BiliMediaPlayerController?, video: Surface?): Long = runCatching {
+        if (video?.isValid != true || player == null || !player.ownsSurface(video)) return -1L
+        guardedSource(flags, player.readableVideoSource()) {
+            display != EGL14.EGL_NO_DISPLAY &&
+                EGL14.eglGetConfigs(display, null, 0, 0, configs, 0) && configs[0] > 0
         }
-        if (failures >= MAX_FAILURES || !source.isValid || nowNanos - requestedNanos < PERIOD_NANOS ||
-            !state.compareAndSet(IDLE, COPYING)
-        ) return
-        requestedNanos = nowNanos
-        mode = next
-        val width = if (next == Video3dMode.SIDE_BY_SIDE) ArcDanmakuJni.ANALYZE_W * 2 else ArcDanmakuJni.ANALYZE_W
-        val height = if (next == Video3dMode.TOP_AND_DOWN) ArcDanmakuJni.ANALYZE_H * 2 else ArcDanmakuJni.ANALYZE_H
-        try {
-            val target = bitmap?.takeIf { it.width == width && it.height == height }
-                ?: Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888).also {
-                    bitmap = it
-                    pixels = IntArray(width * height)
-                }
-            val worker = thread ?: HandlerThread("arc-video-tap").also { it.start(); thread = it }
-            PixelCopy.request(source, target, { result -> finished(result, target) }, Handler(worker.looper))
-        } catch (e: Exception) {
-            failures = MAX_FAILURES
+    }.getOrDefault(-1L)
+}
+
+/** One outstanding copy per source generation. A retired tap cannot publish into its successor. */
+internal class ArcVideoTap(
+    val source: Surface, val mode: Video3dMode, val sourceId: Long,
+) : AutoCloseable, PixelCopy.OnPixelCopyFinishedListener {
+    private val state = AtomicInteger(IDLE)
+    private val sbs = mode == Video3dMode.SIDE_BY_SIDE
+    private val width = if (sbs) W * 2 else W
+    private val bitmap = Bitmap.createBitmap(width, if (sbs) H else H * 2, Bitmap.Config.ARGB_8888)
+    private val pixels = IntArray(W * H * 2)
+    private val left = ByteArray(W * H)
+    private val right = ByteArray(W * H)
+    private val thread = HandlerThread("arc-video-tap").apply { start() }
+    private val handler = Handler(thread.looper)
+    private var requested = -1L
+    private var consumed = -1L
+    private var failures = 0
+
+    fun poll(now: Long, core: ArcDanmakuController) {
+        if (failures >= MAX_FAILURES) return
+        val age = now - requested
+        if (requested >= 0 && age !in 0..TIMEOUT) {
+            core.holdBaseline()
+            // Never reuse a bitmap still owned by a stalled PixelCopy.
+            if (state.compareAndSet(COPYING, CLOSED)) {
+                close()
+                return
+            }
             state.set(IDLE)
+            consumed = -1L
+        }
+        when (state.get()) {
+            CLOSED, COPYING -> return
+            FAILED -> {
+                core.holdBaseline()
+                consumed = -1L
+                failures++
+                state.set(IDLE)
+                if (failures >= MAX_FAILURES) {
+                    close()
+                    return
+                }
+            }
+            READY -> {
+                val dt = if (consumed < 0L) PERIOD else now - consumed
+                core.analyse(left, right, (dt / 1e9f).coerceIn(0.001f, 0.2f))
+                consumed = now
+                failures = 0
+                state.set(IDLE)
+            }
+        }
+        if (requested >= 0L && age in 0 until PERIOD) return
+        requested = now
+        state.set(COPYING)
+        try {
+            PixelCopy.request(source, bitmap, this, handler)
+        } catch (e: Exception) {
+            core.holdBaseline()
+            close()
             diagnostic("arc danmaku video tap unavailable", e)
         }
     }
 
-    private fun finished(result: Int, source: Bitmap) {
+    override fun onPixelCopyFinished(result: Int) {
+        if (state.get() != COPYING) return
         if (result != PixelCopy.SUCCESS) {
-            if (++failures == MAX_FAILURES) diagnostic("arc danmaku video tap stopped result=$result")
-            state.set(IDLE)
+            state.compareAndSet(COPYING, FAILED)
             return
         }
-        failures = 0
-        source.getPixels(pixels, 0, source.width, 0, 0, source.width, source.height)
-        val sbs = source.width > ArcDanmakuJni.ANALYZE_W
-        for (y in 0 until ArcDanmakuJni.ANALYZE_H) {
-            for (x in 0 until ArcDanmakuJni.ANALYZE_W) {
-                val at = y * ArcDanmakuJni.ANALYZE_W + x
-                left[at] = luma(pixels[y * source.width + x])
-                right[at] = luma(
-                    if (sbs) pixels[y * source.width + ArcDanmakuJni.ANALYZE_W + x]
-                    else pixels[(ArcDanmakuJni.ANALYZE_H + y) * source.width + x])
+        try {
+            bitmap.getPixels(pixels, 0, width, 0, 0, width, bitmap.height)
+            val offset = if (sbs) W else W * H
+            for (y in 0 until H) for (x in 0 until W) {
+                val at = y * width + x
+                left[y * W + x] = luma(pixels[at])
+                right[y * W + x] = luma(pixels[at + offset])
             }
+            state.compareAndSet(COPYING, READY)
+        } catch (e: Exception) {
+            state.compareAndSet(COPYING, FAILED)
         }
-        if (!reported) {
-            reported = true
-            diagnostic("arc danmaku video tap delivering")
-        }
-        state.set(READY)
     }
 
     private fun luma(argb: Int): Byte =
         ((77 * (argb shr 16 and 0xFF) + 150 * (argb shr 8 and 0xFF) + 29 * (argb and 0xFF) + 128) shr 8).toByte()
 
     override fun close() {
-        thread?.quitSafely()
-        thread = null
         failures = MAX_FAILURES
+        state.set(CLOSED)
+        thread.quitSafely()
     }
 
     private companion object {
+        const val W = ArcDanmakuJni.ANALYZE_W
+        const val H = ArcDanmakuJni.ANALYZE_H
         const val IDLE = 0
         const val COPYING = 1
         const val READY = 2
-        const val PERIOD_NANOS = 66_000_000L
+        const val FAILED = 3
+        const val CLOSED = 4
+        const val PERIOD = 66_666_667L
+        const val TIMEOUT = PERIOD * 3
         const val MAX_FAILURES = 30
     }
 }

@@ -514,6 +514,7 @@ private fun LoginMethodTab(
     val palette = LocalBiliPalette.current
     Row(
         modifier = modifier
+            .widthIn(min = BiliTokens.ButtonMinWidth)
             .height(BiliTokens.HitCompact)
             .clip(RoundedCornerShape(BiliTokens.PillRadius))
             .background(
@@ -526,7 +527,7 @@ private fun LoginMethodTab(
             )
             .biliClickable(radius = BiliTokens.PillRadius, cue = BiliCue.Select, role = Role.Tab, onClick = onClick)
             .semantics { this.selected = selected }
-            .padding(horizontal = if (showIcon) 14.dp else 6.dp),
+            .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center,
     ) {

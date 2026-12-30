@@ -6,7 +6,7 @@ import java.nio.ByteOrder
 /**
  * JNI bridge to `libarcdanmaku_jni.so` (`contracts/arcdanmaku_abi.h`).
  *
- * Supports both Android `arm64-v8a` / `x86_64` APK packaging and host Linux JVM
+ * Supports Android `arm64-v8a` APK packaging and host Linux JVM
  * verification via `-Djava.library.path` (`-PpicoJniDir`).
  */
 internal object ArcDanmakuJni {
@@ -163,6 +163,8 @@ internal object ArcDanmakuJni {
         baseClearance: Float,
         minSafeDist: Float,
     )
+
+    @JvmStatic external fun nativeRouteBResetDepth(handle: Long)
 
     @JvmStatic external fun nativeRouteBSetDt(handle: Long, dtSec: Float)
 

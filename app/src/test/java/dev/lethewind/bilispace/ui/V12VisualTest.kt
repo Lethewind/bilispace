@@ -79,6 +79,7 @@ class V12VisualTest : VisualWindowTest() {
         }) {
             val subscriptions = clock.subscriptionCount.value
             assertTrue(subscriptions > 0)
+            useCompanion()
             tap("弹幕")
             text("搜索弹幕找名场面…")
             assertEquals(subscriptions, clock.subscriptionCount.value)
@@ -91,6 +92,7 @@ class V12VisualTest : VisualWindowTest() {
             }
             assertEquals(before, outer to surface)
             assertEquals(subscriptions, clock.subscriptionCount.value)
+            usePlayer()
             text("04:12")
             println("20 × 60 ms: outer/surface $before -> ${outer to surface}, subscriptions $subscriptions -> ${clock.subscriptionCount.value}")
         }
@@ -105,6 +107,7 @@ class V12VisualTest : VisualWindowTest() {
             PlayerCinemaWindow(data.player, actions, v2 = data.cinema.copy(hostMode = UiPlayerHostMode.EMBEDDED),
                 videoSurface = {})
         }) {
+            useCompanion()
             text("共 4 条")
             assertEquals(2, texts("云海翻涌").size)
             search("云海")
@@ -128,6 +131,7 @@ class V12VisualTest : VisualWindowTest() {
             PlayerCinemaWindow(data.player, actions, v2 = data.cinema.copy(hostMode = UiPlayerHostMode.EMBEDDED),
                 videoSurface = { Image(frame, "video", it, contentScale = ContentScale.Crop) })
         }) {
+            useCompanion()
             tap("弹幕")
             text("共 37 条")
             text("搜索弹幕找名场面…")
@@ -136,7 +140,9 @@ class V12VisualTest : VisualWindowTest() {
             text("我")
             assertTrue(text("02:18").boundsInRoot.top < text("云海上的第一缕光").boundsInRoot.top)
             assertTrue(texts("云海剧透").isEmpty() && texts("山巅").isEmpty())
+            usePlayer()
             assertTrue(icon("播放进度条").boundsInRoot.width > 200f)
+            useCompanion()
             snapshot("danmaku_list_search")
             tap("定位当前")
             settle(800)

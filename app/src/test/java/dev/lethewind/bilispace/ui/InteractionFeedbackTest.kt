@@ -13,6 +13,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -233,6 +235,69 @@ class InteractionFeedbackTest : VisualWindowTest() {
         hover(MotionEvent.ACTION_HOVER_EXIT, Offset(1f, 1f))
         assertEquals("Hover animation leaked into composition", before, recompositions)
         assertArrayEquals(rest, pixels(title))
+    }
+
+    @Test fun scrollingShowsTheFirstDecodedFrameWithoutFadingOrReplayingOnStop() {
+        val url = "https://example.invalid/scrolling.jpg"
+        val cover = Bitmap.createBitmap(64, 40, Bitmap.Config.RGB_565)
+        cover.eraseColor(android.graphics.Color.RED)
+        var scrolling by mutableStateOf(true)
+        val release = java.util.concurrent.CountDownLatch(1)
+        BiliImageCache.coverDecoder = {
+            check(release.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            cover.asImageBitmap()
+        }
+        try {
+            window({
+                BiliSpatialTheme {
+                    Box(Modifier.fillMaxSize()) {
+                        BiliCoverImage(url, Modifier.size(160.dp, 100.dp), "滚动封面", scrolling = { scrolling })
+                    }
+                }
+            }) {
+                assertTrue(animating)
+                release.countDown()
+                val deadline = System.nanoTime() + 5_000_000_000L
+                while (nodes.none { it.describes("滚动封面") } && System.nanoTime() < deadline) {
+                    Thread.sleep(5)
+                    settle(16)
+                }
+                val area = icon("滚动封面").boundsInRoot
+                val frame = pixels(area)
+                assertEquals(android.graphics.Color.RED, frame[frame.size / 2])
+                scrolling = false
+                settle(64)
+                assertArrayEquals(frame, pixels(area))
+                assertFalse(animating)
+            }
+        } finally {
+            release.countDown()
+            BiliImageCache.resetCoverDecoder()
+        }
+    }
+
+    @Test fun shimmerSharesOneClockAcrossTilesAndStopsAfterTheLastSubscriber() {
+        var count by mutableStateOf(3)
+        val clocks = mutableListOf<State<Float>>()
+        window({
+            BiliSpatialTheme {
+                repeat(count) {
+                    val shimmer = rememberBiliShimmer()
+                    SideEffect { clocks += shimmer.progress }
+                    Box(Modifier.size(100.dp).biliShimmer(shimmer))
+                }
+            }
+        }) {
+            assertTrue(clocks.size >= 3)
+            assertTrue(clocks.all { it === clocks.first() })
+            val first = clocks.first().value
+            count = 1
+            settle(160)
+            assertNotEquals(first, clocks.first().value)
+            count = 0
+            settle()
+            assertFalse(animating)
+        }
     }
 
     @Test fun skeletonAndRefreshSpinWithoutRecomposing() {

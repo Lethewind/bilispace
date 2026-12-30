@@ -46,12 +46,11 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
     }
 
     // Mutually exclusive views are captured before and after the actual click, at native density.
-    private fun snapshot(width: Int = view.width): Bitmap {
-        val bitmap = Bitmap.createBitmap(width, view.height, Bitmap.Config.ARGB_8888)
+    private fun snapshot(): Bitmap {
+        val bitmap = Bitmap.createBitmap(targetView.width, targetView.height, Bitmap.Config.ARGB_8888)
         bitmap.eraseColor(0xff566478.toInt())
         val canvas = Canvas(bitmap)
-        canvas.translate((width - view.width).toFloat(), 0f)
-        view.draw(canvas)
+        targetView.draw(canvas)
         return bitmap
     }
 
@@ -250,6 +249,7 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
         data.player = data.player.copy(companionOpen = true, comments = listOf(root), commentsHasMore = true)
         extra = extra.copy(hostMode = UiPlayerHostMode.EMBEDDED)
         player(actions) {
+            useCompanion()
             tap("热评")
             tap("最新")
             assertEquals(CommentSortMode.LATEST, data.player.commentSortMode)
@@ -258,7 +258,7 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
             tap("128")
             assertEquals(listOf(21L), likes)
             icon("取消评论点赞")
-            val main = snapshot(760)
+            val main = snapshot()
             assertTrue(text("加载更多评论").boundsInRoot.bottom < field().boundsInRoot.top)
             tap("加载更多评论")
             icon("正在加载更多")
@@ -283,7 +283,7 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
             extra = extra.copy(appearanceMode = UiAppearanceMode.LIGHT)
             settle()
             assertTrue(text("加载更多回复").boundsInRoot.bottom < field().boundsInRoot.top)
-            pair("31_comments_thread_and_sort", main, snapshot(760))
+            pair("31_comments_thread_and_sort", main, snapshot())
             tap("加载更多回复")
             icon("正在加载更多")
             assertEquals(listOf("评论", "回复"), loads)
@@ -344,7 +344,9 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
             cinema = true
             settle()
             fun open() {
+                useCompanion()
                 tap("收藏夹")
+                usePlayer()
                 text("选择收藏夹")
                 icon("正在加载收藏夹")
                 assertTrue(texts(data.cinema.subtitleText).isEmpty())
@@ -376,7 +378,7 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
                 title, data.cards[i].coverUrl, 555 + 45 * i)
         }
         val detail = original.copy(parts = original.parts.take(1), season = VideoSeason(12, "山海之间", episodes))
-        data.player = data.player.copy(detail = detail, companionOpen = true, companionTab = CompanionTab.PARTS,
+        data.player = data.player.copy(detail = detail, isPlaying = false, companionOpen = true, companionTab = CompanionTab.PARTS,
             danmakuList = emptyList())
         extra = extra.copy(hostMode = UiPlayerHostMode.EMBEDDED)
         val opened = mutableListOf<VideoCard>()
@@ -387,6 +389,7 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
             }
         }
         player(actions) {
+            useCompanion()
             tap("选集")
             text("第 2 / 5 集")
             assertTrue(texts("P1").isEmpty())
@@ -399,14 +402,16 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
             tap(titles[2])
             assertEquals(listOf(VideoCard("season2", 103, 203, titles[2], data.cards[2].coverUrl, detail.authorName,
                 detail.authorFaceUrl, detail.authorMid, 645)), opened)
-            val video = icon("video").boundsInRoot
-            tap(nodes.single { it.describes("加入稍后再看") && it.boundsInRoot.left > video.right }.boundsInRoot.center)
+            tap(icon("加入稍后再看").boundsInRoot.center)
             assertTrue(data.player.isInWatchLater)
+            usePlayer()
+            val video = icon("video").boundsInRoot
             tap(icon("更多功能").boundsInRoot.center)
             tap(nodes.single { it.describes("移出稍后再看") && it.boundsInRoot.right <= video.right }.boundsInRoot.center)
             assertFalse(data.player.isInWatchLater)
             data.player = data.player.copy(detail = detail.copy(parts = original.parts))
             settle()
+            useCompanion()
             assertTrue(text("暮色").boundsInRoot.bottom < text("合集 · 山海之间").boundsInRoot.top)
         }
     }
@@ -639,6 +644,7 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
         data.player = data.player.copy(companionOpen = true, danmakuList = emptyList(),
             comments = listOf(root.copy(topReplies = listOf(reply))))
         player(actions) {
+            useCompanion()
             tap("热评")
             tapLink(root.message, "02：15")
             tapLink("追光者：${reply.message}", "04:08")
@@ -667,9 +673,10 @@ class BiliSpaceVisualVerificationTest : VisualWindowTest() {
             playbackStats = PlaybackStats("1920×1080", "30", "AVC", "5.2", "AAC · 48 kHz", "MP4", 26),
             detail = data.player.detail!!.copy(description = body, tags = tags))
         player(actions) {
+            assertTrue(text("26s").boundsInRoot.bottom < text(extra.subtitleText).boundsInRoot.top)
+            useCompanion()
             assertTrue(text(body).boundsInRoot.bottom < text("# 延时摄影").boundsInRoot.top)
             assertTrue(text("# 自然风光").boundsInRoot.top > text("# 延时摄影").boundsInRoot.bottom)
-            assertTrue(text("26s").boundsInRoot.bottom < text(extra.subtitleText).boundsInRoot.top)
             capture("39_video_tags_and_desc_links")
             tapLink(body, "05：20")
             tapLink(body, bvid)

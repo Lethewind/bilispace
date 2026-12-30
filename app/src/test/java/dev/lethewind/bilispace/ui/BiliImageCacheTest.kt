@@ -41,6 +41,16 @@ class BiliImageCacheTest {
         assertEquals(0L, cache.memoryBytes())
     }
 
+    @Test fun coverBucketResistsLayoutJitterButResizesForAnotherColumnWidth() {
+        val url = "https://i0.hdslb.com/bfs/archive/cover.jpg"
+        assertEquals("$url@800w_500h_1c.webp", cache.normalizeUrl(url, 1280, 800))
+        assertEquals(640, cache.bucket(719))
+        assertEquals(640, cache.bucket(721, previous = 640))
+        assertEquals(800, cache.bucket(719, previous = 800))
+        assertEquals(800, cache.bucket(740, previous = 640))
+        assertEquals(480, cache.bucket(490, previous = 800))
+    }
+
     @Test fun samplingHandlesOddEdgesAndBothOrientations() {
         val limit = BiliImageCache.SHEET_MAX_EDGE_PX
         assertEquals(1, cache.computeSampleSize(limit, limit, limit))

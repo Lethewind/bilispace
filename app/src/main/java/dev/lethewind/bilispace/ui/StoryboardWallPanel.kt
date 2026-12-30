@@ -623,11 +623,11 @@ private fun Badge(text: String, lit: Boolean, modifier: Modifier) {
 private fun Chip(label: String, selected: Boolean, enabled: Boolean = true, onClick: () -> Unit) {
     val palette = LocalBiliPalette.current
     Box(
-        Modifier.heightIn(min = BiliTokens.HitCompact).widthIn(min = 56.dp)
+        Modifier.heightIn(min = BiliTokens.HitCompact).widthIn(min = 64.dp)
             .background(if (selected) palette.selectFill else palette.controlFill, CircleShape)
             .semantics { this.selected = selected }
             .biliClickable(BiliTokens.PillRadius, enabled = enabled, onClick = onClick)
-            .padding(horizontal = 12.dp),
+            .padding(horizontal = 16.dp),
         contentAlignment = Alignment.Center,
     ) {
         Label(

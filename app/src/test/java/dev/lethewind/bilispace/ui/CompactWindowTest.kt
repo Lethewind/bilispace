@@ -3,7 +3,11 @@ package dev.lethewind.bilispace.ui
 import android.app.Application
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import androidx.compose.foundation.layout.Box
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import dev.lethewind.bilispace.model.CompanionTab
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.text.TextLayoutResult
@@ -225,6 +229,56 @@ class CompactWindowTest : VisualWindowTest() {
     @Test @Config(qualifiers = DESK) fun skeletonMatchesInDeskWindow() = skeletonMatchesLoadedTiles()
     @Test @Config(qualifiers = SPLIT) fun skeletonMatchesInSplitWindow() = skeletonMatchesLoadedTiles()
 
+    @Test @Config(qualifiers = SPATIAL_MIN)
+    fun commentsAndTabsInASeparateWindowLeaveTheVideoSurfaceUnchanged() {
+        val likes = mutableListOf<Long>()
+        val actions = object : BiliSpaceActions by data {
+            override fun toggleCompanion(tab: CompanionTab?) {
+                data.player = data.player.copy(
+                    companionOpen = tab != null || !data.player.companionOpen,
+                    companionTab = tab ?: data.player.companionTab,
+                )
+            }
+            override fun closeCompanion() = toggleCompanion(null)
+            override fun toggleCommentLike(rpid: Long) { likes += rpid }
+        }
+        data.player = data.player.copy(isPlaying = false, inMainWindow = true, companionOpen = false)
+        window({
+            MainBrowseWindow(
+                data.browse.copy(player = data.player), actions, v2 = data.extra, v2Callbacks = data.callbacks,
+                embeddedVideoSurface = { Box(it.semantics { contentDescription = "视频表面" }) },
+            )
+        }) {
+            val before = icon("视频表面").boundsInRoot
+            assertEquals(Rect(0f, 0f, view.width.toFloat(), view.height.toFloat()), before)
+            tap("详情 / 评论")
+            assertTrue(texts("热评").isEmpty())
+            for (label in listOf("热评", "选集", "相关推荐")) {
+                useCompanion()
+                assertTrue(targetView.rootView !== view.rootView)
+                tap(label)
+                if (label == "热评") {
+                    val comment = data.player.comments.single()
+                    assertReadable(comment.message)
+                    val like = button(icon("点赞评论"))
+                    assertWhole(like, "点赞评论")
+                    assertTrue(like.boundsInRoot.width.dp() >= 72f)
+                    tap(like.boundsInRoot.center)
+                    assertEquals(listOf(comment.rpid), likes)
+                    assertTrue(button(text("发送")).boundsInRoot.width.dp() >= 88f)
+                }
+                usePlayer()
+                val open = icon("视频表面").boundsInRoot
+                assertEquals(label, before.width, open.width, 0f)
+                assertEquals(label, before.height, open.height, 0f)
+                assertEquals(label, before, open)
+            }
+            tap("收起详情")
+            assertFalse(data.player.companionOpen)
+            assertEquals(before, icon("视频表面").boundsInRoot)
+        }
+    }
+
     private fun assertSplitControlBarHasNoOverflow() {
         data.player = data.player.copy(
             isOpen = true,
@@ -295,14 +349,14 @@ class CompactWindowTest : VisualWindowTest() {
             assertWhole(button(icon("返回列表")), "Ambient back (full 720)")
             assertWhole(button(icon("恢复看画面")), "Ambient restore (full 720)")
 
-            // Open details drawer -> ambient canvas narrows to 440dp -> compact icon top bar prevents squeezing.
+            // Opening the companion leaves the ambient canvas at the full 720dp.
             data.player = data.player.copy(companionOpen = true)
             settle()
-            for (desc in listOf("返回列表", "打开画面墙", "展开字幕与笔记", "恢复看画面")) {
-                val btn = button(icon(desc))
-                assertWhole(btn, "Ambient compact $desc")
+            for (desc in listOf("返回列表", "打开画面墙", "笔记", "恢复看画面")) {
+                val btn = button(if (desc == "笔记") text(desc) else icon(desc))
+                assertWhole(btn, "Ambient $desc")
                 assertTrue(
-                    "Ambient compact $desc width >= 48dp, got ${btn.boundsInRoot.width.dp()}dp",
+                    "Ambient $desc width >= 48dp, got ${btn.boundsInRoot.width.dp()}dp",
                     btn.boundsInRoot.width.dp() >= 48f,
                 )
             }

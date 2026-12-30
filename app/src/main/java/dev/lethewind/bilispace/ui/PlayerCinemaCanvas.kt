@@ -63,7 +63,6 @@ import kotlinx.coroutines.delay
 @Composable
 internal fun CinemaCanvas(
     gesturesBlocked: Boolean,
-    detailsFocused: Boolean,
     state: PlayerUiState,
     actions: BiliSpaceActions,
     v2: UiV2PlayerExtra,
@@ -100,7 +99,11 @@ internal fun CinemaCanvas(
             latestActions.dismissToast(toastSequence)
         }
     }
-    val menuPadding = if (controls == ControlLayout.Wide) 8.dp else 6.dp
+    val menuPadding = when {
+        canvasSize.height < 420.dp -> 2.dp
+        controls == ControlLayout.Wide -> 8.dp
+        else -> 6.dp
+    }
     val menuWidth = minOf(680.dp, canvasSize.width - PopoverInset * 2) - menuPadding * 2
     // The menu header never scrolls. Below this width it has no room for feedback beside the tabs.
     val feedbackInMenu = panel == CinemaPanel.More && menuWidth >= 340.dp
@@ -128,8 +131,8 @@ internal fun CinemaCanvas(
             )
         }
 
-        if (panel != null || detailsFocused && !gesturesBlocked) {
-            Box(Modifier.fillMaxSize().pointerInput(panel, detailsFocused) { detectTapGestures { latestTap() } })
+        if (panel != null) {
+            Box(Modifier.fillMaxSize().pointerInput(panel) { detectTapGestures { latestTap() } })
         } else if (!gesturesBlocked && !state.audioOnlyMode && state.isOpen && !state.theaterStageActive && state.error == null &&
             !state.loading && LocalWindowInfo.current.isWindowFocused
         ) {
@@ -209,7 +212,10 @@ internal fun CinemaCanvas(
                 v2 = v2,
                 feedback = if (panel != null && !feedbackInMenu) message else null,
                 onUploader = v2Callbacks.onOpenUploaderSpace,
-                onDetails = { actions.toggleCompanion(null); onInteraction() },
+                onDetails = {
+                    if (state.companionOpen) actions.closeCompanion() else actions.toggleCompanion(null)
+                    onInteraction()
+                },
                 onClose = actions::closePlayer,
             )
         }

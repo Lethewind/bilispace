@@ -135,7 +135,7 @@ private fun QuickJumpTimeButton(
     val palette = LocalBiliPalette.current
     SpatialTooltipBox("精准空降跳转", enabled = enabled) {
         Box(
-            Modifier.width(84.dp).height(48.dp)
+            Modifier.width(BiliTokens.ButtonMinWidth).height(BiliTokens.HitCompact)
                 .background(if (active) palette.selectFill else palette.controlFill, CircleShape)
                 .semantics { selected = active }
                 .biliClickable(radius = BiliTokens.PillRadius, enabled = enabled, onClick = onClick),
@@ -361,7 +361,7 @@ internal fun CinemaScrubber(
             if (preview != null) {
                 val usable = (track.width - 2 * inset).coerceAtLeast(1f)
                 val thumbX = (inset + usable * lastPreviewFraction).roundToInt()
-                // Allow a little overhang past the track ends (the bar has 84 dp time labels on each side).
+                // Allow a little overhang past the track ends beside the time labels.
                 val overhang = 84.dp.roundToPx()
                 val x = (thumbX - preview.width / 2).coerceIn(-overhang, track.width - preview.width + overhang)
                 val y = -12.dp.roundToPx() - preview.height

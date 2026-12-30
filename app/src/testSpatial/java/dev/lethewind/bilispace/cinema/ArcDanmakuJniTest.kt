@@ -8,6 +8,8 @@ import dev.lethewind.bilispace.model.DanmakuItem
 import dev.lethewind.bilispace.model.DanmakuMode
 import dev.lethewind.bilispace.model.DanmakuSettings
 import dev.lethewind.bilispace.model.Video3dMode
+import dev.lethewind.bilispace.model.SpatialDanmakuMode
+import dev.lethewind.bilispace.ui.DanmakuVSyncClock
 import dev.lethewind.bilispace.ui.DanmakuEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -50,6 +52,155 @@ class ArcDanmakuJniTest {
         val bitmap = Bitmap.createBitmap(256, 64, Bitmap.Config.ARGB_8888)
         atlas.draw(Canvas(bitmap))
         return IntArray(256 * 64).also { bitmap.getPixels(it, 0, 256, 0, 0, 256, 64) }
+    }
+
+    @Test fun fallbackOrderAndTransparentMargin() {
+        assertEquals(ArcPath.RIBBONS, ArcPath.first(DanmakuSettings().spatialMode))
+        assertEquals(ArcPath.SURFACE, ArcPath.first(SpatialDanmakuMode.CONCENTRIC))
+        assertEquals(ArcPath.PANEL, ArcPath.first(SpatialDanmakuMode.FLAT))
+        assertEquals(ArcPath.SURFACE, ArcPath.RIBBONS.fallback())
+        assertEquals(ArcPath.UNLIT, ArcPath.SURFACE.fallback())
+        assertEquals(ArcPath.PANEL, ArcPath.UNLIT.fallback())
+        assertFalse(suspectAlpha(0))
+        assertTrue(suspectAlpha(0xFF000000.toInt()))
+        assertTrue(suspectAlpha(0x00220000))
+    }
+
+    @Test fun eglFailureAndSecureWindowsDenyReadbackBeforePixelCopy() {
+        val secure = android.view.WindowManager.LayoutParams.FLAG_SECURE
+        assertEquals(-1L, guardedSource(null, 1) { error("unknown flags") })
+        assertEquals(-1L, guardedSource(secure, 1) { error("secure window") })
+        assertEquals(-1L, guardedSource(0, -1) { error("protected media") })
+        assertEquals(-1L, guardedSource(0, 1) { false })
+        assertEquals(1L, guardedSource(0, 1) { true })
+    }
+
+    @Test fun revokedOrInvalidStereoResetsAnAlreadyPushedRibbonInOneVsync() {
+        requireHost()
+        val engine = engine("复位")
+        val (left, right) = stereoPair()
+        val atlas = ArcDanmakuAtlas(512, 128)
+        val vertices = ArcDanmakuJni.allocateNativeByteBuffer(90 * 1024)
+        val indices = ArcDanmakuJni.allocateNativeByteBuffer(30 * 1024)
+        val settings = DanmakuSettings()
+        ArcDanmakuController(screen()).use { core ->
+            val handle = ArcDanmakuJni.nativeRouteBCreate(
+                -4.8f, 4.6f, 14f, DEFAULT_ASPECT, 1f, 0.064f, 0.08f, 0.85f)
+            try {
+                assertTrue(ArcDanmakuJni.nativeRouteBCopyBuffers(handle, vertices, indices))
+                assertEquals(2879, indices.getInt(indices.capacity() - 4))
+                fun frame(): Float {
+                    core.stepRouteB(handle, engine, settings, atlas, vertices)
+                    assertEquals(1, core.count)
+                    val x = vertices.getFloat(0)
+                    val z = vertices.getFloat(8)
+                    return kotlin.math.hypot(x, z - (radius(1f) - 4.8f))
+                }
+                for (fault in 0..2) {
+                    core.setScreen(screen())
+                    core.analyse(left, right, 1f / 15)
+                    assertTrue(frame() < core.baselineRadius - .5f)
+                    when (fault) {
+                        0 -> core.setScreen(screen(protected = true))
+                        1 -> core.analyse(left, ByteArray(1), 1f / 15)
+                        2 -> core.holdBaseline()
+                    }
+                    assertEquals(core.baselineRadius, frame(), 1e-4f)
+                    for (q in 7..10) assertEquals(-4.72f, core.envelope[q], 1e-5f)
+                }
+            } finally {
+                ArcDanmakuJni.nativeRouteBDestroy(handle)
+            }
+        }
+    }
+
+    @Test fun routeAScaleSweepAndUnlitFlipUseActualMeshVertices() {
+        requireHost()
+        val vertices = ArcDanmakuJni.allocateNativeByteBuffer(130 * 32)
+        val indices = ArcDanmakuJni.allocateNativeByteBuffer(384 * 4)
+        val ids = LongArray(1)
+        val ints = IntArray(1)
+        val floats = FloatArray(6)
+        val bytes = ByteArray(2)
+        val jni = ArcDanmakuJni
+        val handle = jni.nativeRouteACreate(1920, 1080, -4.8f, 4.6f, 14f, DEFAULT_ASPECT, 1f, .064f, .08f, .85f)
+        try {
+            ArcDanmakuController(screen()).use { core ->
+                for (scalePercent in 100..145) {
+                    val scale = scalePercent / 100f
+                    val video = CurvedScreenMesh(DEFAULT_ASPECT, scale)
+                    core.setScreen(screen(scale))
+                    jni.nativeRouteASetConfig(handle, -4.8f, 4.6f, 14f, DEFAULT_ASPECT, scale, .064f, .08f, .85f)
+                    for (unlit in listOf(false, true)) {
+                        jni.nativeRouteASetTransparentFallback(handle, unlit)
+                        jni.nativeRouteAStep(handle, core.envelope, core.envelopeInts, 0,
+                            ids, ints, ints, floats, bytes, bytes, ints, ints, null)
+                        assertTrue(jni.nativeRouteACopyMesh(handle, vertices, indices))
+                        assertEquals(if (unlit) 0f else 1f, vertices.getFloat(28), 0f)
+                        assertEquals(if (unlit) 1f else 0f, vertices.getFloat(60), 0f)
+                        for (i in 0 until 130) {
+                            val expected = -4.8f + video.positions[i * 3 + 2] + .08f * video.normals[i * 3 + 2]
+                            assertEquals(expected, vertices.getFloat(i * 32 + 8), .015f)
+                        }
+                    }
+                }
+            }
+        } finally {
+            jni.nativeRouteADestroy(handle)
+        }
+    }
+
+    @Test fun nativeAndOverlayClocksDeliverEvery72And90HzCallback() {
+        requireHost()
+        for (hz in listOf(72, 90)) {
+            val clock = DanmakuVSyncClock(hz.toFloat())
+            val handle = ArcDanmakuJni.nativeVsyncCreate()
+            try {
+                val period = DanmakuVSyncClock.refreshPeriodNanos(hz.toFloat())
+                repeat(hz * 10) { i ->
+                    val tick = period * i + if (i % 2 == 0) 0L else period / 5
+                    assertTrue(clock.shouldRender(tick))
+                    assertTrue(ArcDanmakuJni.nativeVsyncShouldRender(handle, tick, hz.toFloat()))
+                }
+            } finally {
+                ArcDanmakuJni.nativeVsyncDestroy(handle)
+            }
+        }
+    }
+
+    @Test fun adversarialStereoNeverPushesAnyQuadrant() {
+        requireHost()
+        val (a, b) = stereoPair()
+        val left = ByteArray(a.size)
+        val right = ByteArray(a.size)
+        for (mode in listOf(Video3dMode.SIDE_BY_SIDE, Video3dMode.TOP_AND_DOWN)) {
+            ArcDanmakuController(screen(mode = mode)).use { core ->
+                for (pattern in 0..4) {
+                    core.holdBaseline()
+                    for (i in a.indices) {
+                        val x = i % 160
+                        val y = i / 160
+                        val subtitle = y >= 77
+                        val logo = y < 9 && (x < 13 || x >= 147)
+                        val visible = when (pattern) {
+                            0 -> subtitle
+                            1 -> logo
+                            2 -> subtitle || logo
+                            3 -> false
+                            else -> x in 20..22 && y in 22..24
+                        }
+                        val background = if (pattern == 3) (i % 5).toByte() else 96.toByte()
+                        left[i] = if (visible) a[i] else background
+                        right[i] = if (visible) b[i] else background
+                    }
+                    repeat(15) {
+                        core.analyse(left, right, 1f / 15)
+                        assertEquals(1, core.envelopeInts[1])
+                        for (q in 7..10) assertEquals(-4.72f, core.envelope[q], 1e-5f)
+                    }
+                }
+            }
+        }
     }
 
     @Test fun chineseIsDrawnWithRealOutlinedGlyphs() {

@@ -73,8 +73,8 @@ internal fun computeCinemaControlsPose(
     eyeDropM: Float = CINEMA_FALLBACK_EYE_DROP_M,
     settingsExpanded: Boolean = false,
 ): CinemaControlsPose {
-    val safeScale = if (screenScale.isFinite() && screenScale > 0f) screenScale.coerceIn(0.75f, 1.45f) else 1f
-    val safeAspect = if (aspect.isFinite() && aspect > 0f) aspect.coerceIn(0.4f, 4.0f) else DEFAULT_ASPECT
+    val safeScale = safeCinemaScale(screenScale)
+    val safeAspect = safeCinemaAspect(aspect)
     val yaw = if (yawRad.isFinite()) yawRad else 0f
     val eyeDrop = if (eyeDropM.isFinite()) eyeDropM.coerceIn(0f, 1.5f) else CINEMA_FALLBACK_EYE_DROP_M
     val effectiveScale = safeScale * min(1f, safeAspect / DEFAULT_ASPECT)
@@ -117,7 +117,7 @@ internal data class CinemaDanmakuLayout(
 
 /** How far behind its centre the far edge of a yawed, pitched control panel reaches. */
 private fun controlsDepthExtent(controls: CinemaControlsPose, halfYaw: Float): Float {
-    val yaw = halfYaw * 2f
+    val yaw = if (halfYaw.isFinite()) halfYaw * 2f else 0f
     val halfWidth = CINEMA_CONTROLS_PANEL_WIDTH_DP * CINEMA_PANEL_METERS_PER_DP / 2f
     return halfWidth * abs(sin(yaw)) +
         CINEMA_CONTROLS_HALF_HEIGHT_M * abs(sin(controls.pitchHalfRad * 2f) * cos(yaw))
@@ -133,7 +133,7 @@ internal fun arcDanmakuMinDistance(
     aspect: Float,
     halfYaw: Float,
 ): Float {
-    val scale = (screenScale.coerceIn(0.75f, 1.45f) * min(1f, aspect / DEFAULT_ASPECT))
+    val scale = safeCinemaScale(screenScale) * min(1f, safeCinemaAspect(aspect) / DEFAULT_ASPECT)
     val sagitta = CINEMA_SCREEN_BASE_SAGITTA_M * scale
     val nearestAllowedZ = controls.positionZ - controlsDepthExtent(controls, halfYaw) - 0.1f
     val push = (nearestAllowedZ - CINEMA_SCREEN_Z - sagitta) / cos(CINEMA_CURVE_HALF_ANGLE_RAD).toFloat()
@@ -155,8 +155,8 @@ internal fun computeCinemaDanmakuLayout(
     screenScale: Float,
     aspect: Float,
 ): CinemaDanmakuLayout {
-    val safeScale = if (screenScale.isFinite() && screenScale > 0f) screenScale.coerceIn(0.75f, 1.45f) else 1f
-    val safeAspect = if (aspect.isFinite() && aspect > 0f) aspect.coerceIn(0.4f, 4.0f) else DEFAULT_ASPECT
+    val safeScale = safeCinemaScale(screenScale)
+    val safeAspect = safeCinemaAspect(aspect)
     val effectiveScale = safeScale * min(1f, safeAspect / DEFAULT_ASPECT)
     val screenWidthM = CINEMA_SCREEN_BASE_WIDTH_M * effectiveScale
     val screenHeightM = screenWidthM / safeAspect

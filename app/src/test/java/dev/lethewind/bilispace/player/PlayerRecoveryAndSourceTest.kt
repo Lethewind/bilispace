@@ -10,6 +10,7 @@ import android.os.Looper
 import android.view.Surface
 import androidx.media3.common.C
 import androidx.media3.common.Format
+import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
@@ -67,6 +68,7 @@ class PlayerRecoveryAndSourceTest {
         var parameters = PlaybackParameters.DEFAULT
         var volume = 1f
         var surface: Surface? = null
+        var currentItem: MediaItem? = null
         var videoFormat: Format? = null
         var audioFormat: Format? = null
         var videoSize = VideoSize(1920, 1080)
@@ -120,6 +122,7 @@ class PlayerRecoveryAndSourceTest {
                 "setVideoSurface" -> surface = args.single() as Surface
                 "clearVideoSurface" -> surface = null
                 "setVideoTextureView", "clearVideoTextureView" -> surface = null
+                "getCurrentMediaItem" -> currentItem
                 "getVideoFormat" -> videoFormat
                 "getAudioFormat" -> audioFormat
                 "getVideoSize" -> videoSize
@@ -158,6 +161,28 @@ class PlayerRecoveryAndSourceTest {
         x86Emulator = false,
         onEnded = onEnded,
     ).also(createdControllers::add)
+
+    @Test fun readbackRequiresClearItemAndDecoderAndReadyPlayer() {
+        val decoders = mutableListOf<FakeDecoder>()
+        val media = controller(decoders)
+        val decoder = decoders.single()
+        assertEquals(-1L, media.readableVideoSource())
+        val clear = MediaItem.fromUri("file:///clear.mp4")
+        decoder.currentItem = clear
+        assertEquals(-1L, media.readableVideoSource())
+        decoder.videoFormat = Format.Builder().setSampleMimeType(MimeTypes.VIDEO_H264).build()
+        assertTrue(media.readableVideoSource() >= 0)
+        decoder.currentItem = clear.buildUpon().setDrmConfiguration(
+            MediaItem.DrmConfiguration.Builder(C.WIDEVINE_UUID).build()
+        ).build()
+        assertEquals(-1L, media.readableVideoSource())
+        decoder.currentItem = clear
+        decoder.videoFormat = Format.Builder().setCryptoType(C.CRYPTO_TYPE_FRAMEWORK).build()
+        assertEquals(-1L, media.readableVideoSource())
+        decoder.videoFormat = Format.Builder().build()
+        decoder.state = Player.STATE_BUFFERING
+        assertEquals(-1L, media.readableVideoSource())
+    }
 
     private fun httpStatusError(code: Int): PlaybackException {
         val spec = DataSpec.Builder().setUri(Uri.parse("https://cdn.example.org/video.m4s")).build()

@@ -586,4 +586,23 @@ class ButtonHardeningTest : PlaybackControllerFixture() {
         assertNull(ui.activeCommentThread)
         assertEquals(CompanionTab.NOTES, ui.companionTab)
     }
+
+    @Test fun closingDetailsTwiceStaysClosedOnEveryTab() {
+        start()
+        controller.closeCompanion()
+        assertFalse(ui.companionOpen)
+        for (tab in CompanionTab.entries) {
+            controller.toggleCompanion(tab)
+            assertTrue("$tab opens", ui.companionOpen)
+            controller.closeCompanion()
+            controller.closeCompanion()
+            assertFalse("$tab must stay closed", ui.companionOpen)
+            assertEquals(tab, ui.companionTab)
+        }
+        controller.toggleCompanion(CompanionTab.COMMENTS)
+        controller.openCommentThread(CommentItem(5, "作者", "", 1, "内容", 0, 0))
+        controller.closeCompanion()
+        assertNull(ui.activeCommentThread)
+        assertFalse(ui.companionOpen)
+    }
 }

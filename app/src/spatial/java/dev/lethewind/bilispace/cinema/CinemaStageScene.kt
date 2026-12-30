@@ -34,6 +34,7 @@ import com.pico.spatial.ui.platform.Material
 import com.pico.spatial.ui.platform.MaterialHighlight
 import dev.lethewind.bilispace.model.*
 import dev.lethewind.bilispace.LaunchActivity
+import dev.lethewind.bilispace.player.DanmakuRenderMode
 import dev.lethewind.bilispace.state.BiliSpaceController
 import dev.lethewind.bilispace.state.BindWindowBackDispatcher
 import dev.lethewind.bilispace.state.WindowLocals
@@ -104,7 +105,7 @@ internal fun CinemaStageScene(controller: BiliSpaceController, mixed: Boolean, r
     var retired by remember(stage) { mutableStateOf(false) }
     Box(Modifier.fillMaxSize()) {
         if (!retired && !stage.exitRequested) {
-            CinemaSpatialContent(controller, stage, owner, onRetire = { retired = true })
+            CinemaSpatialContent(controller, stage, owner, activity, onRetire = { retired = true })
         }
         if (retired || phase != CinemaStageHost.State.Presenting) {
             CinemaStageReturn(phase, controller::exitCinemaStage, finishHost) {
@@ -125,6 +126,7 @@ private fun CinemaSpatialContent(
     controller: BiliSpaceController,
     stage: StageSession,
     owner: Any,
+    activity: Activity?,
     onRetire: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -193,6 +195,11 @@ private fun CinemaSpatialContent(
     val engine by remember(controller) {
         controller.state.map { controller.media }.distinctUntilChanged()
     }.collectAsState(initial = controller.media)
+    DisposableEffect(engine, arcDrawing) {
+        val current = engine
+        current?.danmakuMode = if (arcDrawing) DanmakuRenderMode.CINEMA_ARC else DanmakuRenderMode.CINEMA_PANEL
+        onDispose { current?.danmakuMode = DanmakuRenderMode.WINDOW }
+    }
     val gesture = remember(scene) { CinemaScaleGesture() }
     val window = LocalWindowInfo.current
     DisposableEffect(lifecycle, gesture) {
@@ -447,10 +454,10 @@ private fun CinemaSpatialContent(
         }
     }
     // Surface binding collects a long-lived flow. Tracking must run alongside that collector.
-    LaunchedEffect(ready, scene) {
+    LaunchedEffect(ready, scene, activity) {
         if (!ready) return@LaunchedEffect
         try {
-            val vsync = DanmakuVSyncClock.forDisplay(view.display)
+            val vsync = DanmakuVSyncClock()
             val fontScale = converter.fontScale
             var lastDanmakuSize = Float.NaN
             while (stage.owns(owner)) {
@@ -459,7 +466,7 @@ private fun CinemaSpatialContent(
                     scene.publishHeadPose()
                     val player = controller.state.value.player
                     // Submit a size change on the very next frame, even with the playback clock stopped.
-                    if (!vsync.shouldRender(now) && lastDanmakuSize == player.danmakuSettings.fontScale) return@withFrameNanos
+                    if (!vsync.shouldRender(now, view.display) && lastDanmakuSize == player.danmakuSettings.fontScale) return@withFrameNanos
                     lastDanmakuSize = player.danmakuSettings.fontScale
                     val settings = player.cinemaDanmaku()
                     if (!curvedDanmakuWanted(scene.arcEligible, settings)) {
@@ -474,7 +481,9 @@ private fun CinemaSpatialContent(
                     } else {
                         arcEngine.clearActive()
                     }
-                    arcDrawing = scene.renderArcDanmaku(arcEngine, settings, now)
+                    arcDrawing = scene.renderArcDanmaku(
+                        arcEngine, settings, now, vsync.periodNanos, activity?.window?.attributes?.flags,
+                    )
                 }
             }
         } catch (e: CancellationException) {

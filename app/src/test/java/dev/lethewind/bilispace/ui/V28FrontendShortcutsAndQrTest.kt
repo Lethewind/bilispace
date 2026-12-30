@@ -66,6 +66,7 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
             data.player = data.player.copy(danmakuSettings = transform(data.player.danmakuSettings))
             log += "danmaku ${data.player.danmakuSettings.enabled}"
         }
+        override fun closeCompanion() = toggleCompanion(null)
         // Same rule as PlayerControlsCoordinator.
         override fun toggleCompanion(tab: CompanionTab?) {
             log += "details"
@@ -79,7 +80,9 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
         KEYCODE_RIGHT_BRACKET, KEYCODE_C)
 
     private fun send(action: Int, code: Int, meta: Int = 0): Boolean {
-        val handled = (view.context as ComponentActivity).dispatchKeyEvent(KeyEvent(0, 0, action, code, 0, meta))
+        val event = KeyEvent(0, 0, action, code, 0, meta)
+        val handled = if (targetView === view) (view.context as ComponentActivity).dispatchKeyEvent(event)
+            else targetView.rootView.dispatchKeyEvent(event)
         settle(64)
         return handled
     }
@@ -171,7 +174,9 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
         assertEquals(listOf("details"), press(KEYCODE_C))
         assertTrue(data.player.companionOpen)
         settle()
+        useCompanion()
         val search = field().boundsInRoot.center
+        usePlayer()
         assertEquals(listOf("details"), press(KEYCODE_C))
         assertFalse(data.player.companionOpen)
         settle()
@@ -179,10 +184,12 @@ class V28FrontendShortcutsAndQrTest : VisualWindowTest() {
         assertEquals(listOf("details"), press(KEYCODE_C))
         assertTrue(data.player.companionOpen)
         settle()
+        useCompanion()
         tap(search)
         assertTrue(field().config[SemanticsProperties.Focused])
         assertLettersAreFree("Details search")
         assertTrue(data.player.companionOpen)
+        usePlayer()
         tap(Offset(view.width * .2f, view.height * .4f))
         assertEquals("The picture takes the keys back", listOf("details"), press(KEYCODE_C))
         assertFalse(data.player.companionOpen)

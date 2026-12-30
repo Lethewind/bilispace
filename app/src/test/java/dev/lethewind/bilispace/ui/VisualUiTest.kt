@@ -10,6 +10,8 @@ import android.os.Looper
 import android.os.SystemClock
 import android.view.InputDevice
 import android.view.MotionEvent
+import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inspector.WindowInspector
 import android.webkit.WebResourceRequest
@@ -69,6 +71,8 @@ import org.robolectric.RobolectricTestRunner
 import org.robolectric.Shadows.shadowOf
 import org.robolectric.annotation.Config
 import org.robolectric.annotation.GraphicsMode
+import org.robolectric.util.ReflectionHelpers
+import org.robolectric.util.ReflectionHelpers.ClassParameter
 
 abstract class VisualWindowTest {
     private val clock = BroadcastFrameClock()
@@ -76,6 +80,43 @@ abstract class VisualWindowTest {
     internal val data = VisualFixtures()
     protected lateinit var view: ComposeView
     private lateinit var recomposer: Recomposer
+    private var companionContent: View? = null
+    protected val targetView: View get() = companionContent ?: view
+
+    /** Switch both semantics and input to the actual Compose root in the platform window. */
+    protected fun useCompanion() {
+        val window = WindowInspector.getGlobalWindowViews()
+            .filterIsInstance<ViewGroup>()
+            .filter { it !== view.rootView }
+            .single { root -> root.descendants.filterIsInstance<RootForTest>().any { owner ->
+                owner.semanticsOwner.unmergedRootSemanticsNode.walk().any {
+                    it.config.getOrNull(SemanticsProperties.PaneTitle) == "播放详情"
+                }
+            } }
+        val child = window.descendants.first { it is RootForTest }
+        setWindowFocus(window, true)
+        (child as RootForTest).measureAndLayoutForTest()
+        child.requestFocusFromTouch()
+        companionContent = child
+        settle(64)
+        assertTrue(child.width > 0 && child.height > 0)
+    }
+
+    // Mirror ActivityController.windowFocusChanged for a window without an Activity.
+    private fun setWindowFocus(window: View, focused: Boolean) {
+        val root = ReflectionHelpers.callInstanceMethod<Any>(window, "getViewRootImpl")
+        ReflectionHelpers.callInstanceMethod<Unit>(
+            root, "windowFocusChanged", ClassParameter.from(Boolean::class.javaPrimitiveType!!, focused),
+        )
+        settle(64)
+    }
+
+    protected fun usePlayer() {
+        companionContent?.takeIf { it.isAttachedToWindow }?.let { setWindowFocus(it.rootView, false) }
+        companionContent = null
+        view.rootView.dispatchWindowFocusChanged(true)
+        settle(64)
+    }
 
     /** Grows only when a recomposition changed something. Draw and layer animations leave it alone. */
     protected val recompositions: Long get() = recomposer.changeCount
@@ -107,6 +148,7 @@ abstract class VisualWindowTest {
                 settle()
                 verify()
             } finally {
+                companionContent = null
                 view.disposeComposition()
                 recomposer.cancel()
                 scope.cancel()
@@ -150,6 +192,9 @@ abstract class VisualWindowTest {
             clock.sendFrame(frameTime)
             // A synthetic frame has no platform draw pass to lay out newly composed children.
             (view.getChildAt(0) as? RootForTest)?.measureAndLayoutForTest()
+            if (companionContent?.isAttachedToWindow == true) {
+                (companionContent as RootForTest).measureAndLayoutForTest()
+            }
         }
     }
 
@@ -162,7 +207,7 @@ abstract class VisualWindowTest {
     protected fun SemanticsNode.walk(): List<SemanticsNode> = listOf(this) + children.flatMap { it.walk() }
 
     protected val nodes: List<SemanticsNode>
-        get() = (view.getChildAt(0) as RootForTest).semanticsOwner.unmergedRootSemanticsNode.walk()
+        get() = ((companionContent ?: view.getChildAt(0)) as RootForTest).semanticsOwner.unmergedRootSemanticsNode.walk()
 
     protected fun texts(label: String) = nodes.filter {
         it.config.getOrNull(SemanticsProperties.Text)?.any { value -> value.text == label } == true
@@ -189,7 +234,7 @@ abstract class VisualWindowTest {
     protected fun touch(start: Long, action: Int, point: Offset) {
         val event = MotionEvent.obtain(start, SystemClock.uptimeMillis(), action, point.x, point.y, 0)
         try {
-            val handled = view.dispatchTouchEvent(event)
+            val handled = targetView.dispatchTouchEvent(event)
             if (action != MotionEvent.ACTION_CANCEL) assertTrue("Unhandled touch at $point", handled)
         } finally {
             event.recycle()
@@ -202,12 +247,19 @@ abstract class VisualWindowTest {
         assertEquals(height, view.height)
         val paint = Paint()
         for (glyph in "设置搜索弹幕") assertTrue("Missing glyph $glyph", paint.hasGlyph(glyph.toString()))
-        val bitmap = Bitmap.createBitmap(view.width, view.height, Bitmap.Config.ARGB_8888)
+        // Keep the full player and render the adjacent window in its own pixel space.
+        val side = companionContent
+        val bitmap = Bitmap.createBitmap(width + (side?.width ?: 0), maxOf(height, side?.height ?: 0), Bitmap.Config.ARGB_8888)
         bitmap.eraseColor(0xff566478.toInt()) // Neutral backdrop behind the translucent spatial window.
         val canvas = Canvas(bitmap)
         view.draw(canvas)
-        // Popup lives in a separate Android window. Include it at its actual screen coordinates.
-        for (popup in tooltipWindows()) {
+        if (side != null) {
+            canvas.save()
+            canvas.translate(width.toFloat(), (bitmap.height - side.height) / 2f)
+            side.draw(canvas)
+            canvas.restore()
+        }
+        for (popup in tooltipWindows().filterNot { it === side?.rootView }) {
             val params = popup.layoutParams as WindowManager.LayoutParams
             canvas.save()
             canvas.translate(params.x.toFloat(), params.y.toFloat())
@@ -216,14 +268,14 @@ abstract class VisualWindowTest {
         }
         check(bitmap)
         val samples = mutableSetOf<Int>()
-        for (y in 0 until height step 13) {
+        for (y in 0 until bitmap.height step 13) {
             for (x in 0 until bitmap.width step 13) samples.add(bitmap.getPixel(x, y))
         }
         assertTrue("Blank frame: $name", samples.size > 100)
         val output = File(System.getProperty("bilispace.visualDir", "build/visual-checks"), "$name.png")
         output.parentFile?.mkdirs()
         output.outputStream().buffered().use { assertTrue(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
-        println("$name ${bitmap.width}x$height sampled colors=${samples.size}")
+        println("$name ${bitmap.width}x${bitmap.height} sampled colors=${samples.size}")
         val background = bitmap.getPixel(0, 0)
         bitmap.recycle()
         return background
@@ -251,9 +303,9 @@ abstract class VisualWindowTest {
         )
         try {
             if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_UP) {
-                assertTrue(view.dispatchTouchEvent(event))
+                assertTrue(targetView.dispatchTouchEvent(event))
             } else {
-                view.dispatchGenericMotionEvent(event)
+                targetView.dispatchGenericMotionEvent(event)
             }
         } finally {
             event.recycle()
@@ -730,10 +782,13 @@ class VisualUiTest : VisualWindowTest() {
                 videoSurface = { Image(frame, contentDescription = "video", modifier = it) })
         }) {
             val video = icon("video").boundsInRoot
-            assertTrue(text("章节").boundsInRoot.left > video.right)
+            assertFullWindow()
+            useCompanion()
+            text("章节")
             val active = text(chapters[1].title)
             assertTrue(nodes.any { it.config.getOrNull(SemanticsProperties.Selected) == true &&
                 it.boundsInRoot.contains(active.boundsInRoot.center) })
+            usePlayer()
             val resume = text("已从 02:58 继续播放").commonBounds(text("重头看"))
             val bar = text("03:00").commonBounds(icon("暂停"))
             assertTrue(resume.right < video.center.x && resume.bottom < bar.top)
@@ -748,7 +803,9 @@ class VisualUiTest : VisualWindowTest() {
             }
             tap("重头看")
             assertTrue(restarted)
+            useCompanion()
             tap(chapters[2].title)
+            usePlayer()
             assertEquals(240_000L, data.player.positionMs)
             val track = icon("播放进度条").boundsInRoot
             val down = SystemClock.uptimeMillis()
@@ -881,19 +938,21 @@ class VisualUiTest : VisualWindowTest() {
                 v2Callbacks = callbacks, videoSurface = { Image(frame, contentDescription = "video", modifier = it) },
             )
         }) {
-            assertFullWindow()
+            val closed = assertFullWindow()
             tap("光影手记")
             tap("详情 / 评论")
-            val video = icon("video").boundsInRoot
-            assertEquals(1960f, video.width, 1f)
-            assertTrue(text("简介").boundsInRoot.left > video.right)
+            assertEquals(closed, assertFullWindow())
+            useCompanion()
+            text("简介")
             text("高山延时摄影")
             tap("关注")
             tap("三连")
             assertFalse("三连需要明确确认", "三连" in events)
+            usePlayer()
             tap("确认三连")
+            useCompanion()
             for (label in listOf("点赞", "投币", "收藏", "加入稍后再看")) {
-                tap(nodes.single { it.describes(label) && it.boundsInRoot.left > video.right }.boundsInRoot.center)
+                tap(icon(label).boundsInRoot.center)
             }
             tap("选集")
             tap("暮色")
@@ -903,7 +962,8 @@ class VisualUiTest : VisualWindowTest() {
             tap("相关推荐")
             tap(icon(data.cards[1].title).boundsInRoot.center)
             tap(icon("关闭详情").boundsInRoot.center)
-            assertFullWindow()
+            usePlayer()
+            assertEquals(closed, assertFullWindow())
             assertEquals(listOf("1 光影手记", "关注", "三连", "点赞", "投币", "收藏", "稍后", "P2", "demo1"), events)
         }
     }
@@ -1111,6 +1171,7 @@ class VisualUiTest : VisualWindowTest() {
             assertTrue(nodes.none { it.describes("进度预览帧") })
             data.player = data.player.copy(companionOpen = true)
             settle()
+            useCompanion()
             tap("热评")
             val comment = text("期待下一期！").boundsInRoot.center
             val reports = android.view.SpaceFlingCheckerProxy.reports

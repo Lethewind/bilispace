@@ -9,9 +9,9 @@ import java.nio.ByteOrder
 import java.util.IdentityHashMap
 import java.util.function.BooleanSupplier
 
-/** Sampled once per new decoder so a format cannot change beneath an active sink. */
+/** Route and wet are sampled per new decoder; [enabled] also reaches running ones. */
 internal data class SpatialAudioSettings(
-    val enabled: Boolean = true,
+    val enabled: Boolean = false,
     val route: Int = PicoBridge.ROUTE_B,
     /** Zero on purpose: films carry their own room. The cinema environments only change the picture. */
     val wet: Float = 0f,
@@ -24,9 +24,12 @@ internal data class SpatialAudioSettings(
 internal fun interface HeadPoseSink {
     /** Head to auditorium, metres and xyzw. The receiver stamps the audio clock. */
     fun push(x: Float, y: Float, z: Float, qx: Float, qy: Float, qz: Float, qw: Float)
+
+    /** Screen centre relative to the auditorium, and its width relative to the default. */
+    fun screen(x: Float, y: Float, z: Float, widthScale: Float) = Unit
 }
 
-/** Decoder ownership is main-thread only. Selection and pose delivery share one lock. */
+/** Decoder ownership is main-thread only. The processors receive everything through atomics. */
 internal class PlayerAudioRouter(
     private val factory: (SpatialBinauralAudioProcessor) -> ExoPlayer,
     private val tablesReady: BooleanSupplier,
@@ -38,7 +41,8 @@ internal class PlayerAudioRouter(
 
     fun create(): ExoPlayer {
         val settings = SpatialAudioSettings.current
-        val processor = SpatialBinauralAudioProcessor(settings.route, settings.wet, settings.enabled, tablesReady)
+        val processor = SpatialBinauralAudioProcessor(
+            settings.route, settings.wet, settings.enabled, true, tablesReady)
         try {
             val player = factory(processor)
             check(!processors.containsKey(player))
@@ -57,6 +61,7 @@ internal class PlayerAudioRouter(
         active?.select(false)
         active = next
         if (latest.hasRemaining()) next.offerPose(latest)
+        screen?.let { next.offerScreen(it[0], it[1]) }
         next.select(true)
     }
 
@@ -71,6 +76,24 @@ internal class PlayerAudioRouter(
         latest.putLong(now).putFloat(x).putFloat(y).putFloat(z)
         latest.putFloat(qx).putFloat(qy).putFloat(qz).putFloat(qw).flip()
         target.offerPose(latest)
+    }
+
+    private var screen: FloatArray? = null
+
+    @Synchronized
+    override fun screen(x: Float, y: Float, z: Float, widthScale: Float) {
+        if (!x.isFinite() || !z.isFinite() || !widthScale.isFinite()) return
+        val next = floatArrayOf(kotlin.math.atan2(x, -z), widthScale.coerceIn(0.5f, 1.5f))
+        if (screen?.contentEquals(next) == true) return
+        screen = next
+        active?.offerScreen(next[0], next[1])
+    }
+
+    fun path(player: ExoPlayer): AudioPath = processors[player]?.audioPath() ?: AudioPath.DRY
+
+    /** Applies the persisted switch to decoders that already exist. */
+    fun setEnabled(enabled: Boolean) {
+        processors.values.forEach { it.setEnabled(enabled) }
     }
 
     fun release(player: ExoPlayer) {

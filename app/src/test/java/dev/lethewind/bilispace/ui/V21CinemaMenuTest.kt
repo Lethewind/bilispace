@@ -143,13 +143,15 @@ class V21CinemaMenuTest : VisualWindowTest() {
         }
     }
 
+    @Test @Config(qualifiers = "zh-rCN-w420dp-h393dp-land-220dpi")
+    fun menuInTightWindow() = menuTargets("narrow", split = true, scrolls = true)
     @Test @Config(qualifiers = SHORT) fun menuInShortWindow() = menuTargets("medium")
-    @Test @Config(qualifiers = SHORT) fun menuInShortSplit() = menuTargets("narrow", split = true, scrolls = true)
+    @Test @Config(qualifiers = SHORT) fun menuInShortSplit() = menuTargets("medium", split = true)
     @Test @Config(qualifiers = NARROW) fun menuInNarrowWindow() = menuTargets("medium")
-    @Test @Config(qualifiers = NARROW) fun menuInNarrowSplit() = menuTargets("narrow", split = true, scrolls = true)
-    @Test @Config(qualifiers = SPLIT) fun menuInMediumSplit() = menuTargets("narrow", split = true)
+    @Test @Config(qualifiers = NARROW) fun menuInNarrowSplit() = menuTargets("medium", split = true)
+    @Test @Config(qualifiers = SPLIT) fun menuInMediumSplit() = menuTargets("medium", split = true)
     @Test @Config(qualifiers = LANDSCAPE) fun menuInLandscape() = menuTargets("wide")
-    @Test @Config(qualifiers = LANDSCAPE) fun menuInLandscapeSplit() = menuTargets("medium", split = true)
+    @Test @Config(qualifiers = LANDSCAPE) fun menuInLandscapeSplit() = menuTargets("wide", split = true)
     @Test fun menuInWideWindow() = menuTargets("wide")
     @Test fun menuInWideSplit() = menuTargets("wide", split = true)
 
@@ -364,7 +366,10 @@ class V21CinemaMenuTest : VisualWindowTest() {
                 Box { CompanionPanel(data.player, actions, callbacks) }
             }
         }) {
-            if (open != null) tap(open)
+            if (open != null) {
+                useCompanion()
+                tap(open)
+            }
             verify(events)
         }
     }
@@ -421,7 +426,7 @@ class V21CinemaMenuTest : VisualWindowTest() {
             tap(card.title)
             assertEquals(listOf("video ${card.bvid}"), events)
             // The merged node a headset announces names the action; the bare uploader name alone would not.
-            val merged = (view.getChildAt(0) as RootForTest).semanticsOwner.rootSemanticsNode.walk()
+            val merged = (targetView as? RootForTest ?: view.getChildAt(0) as RootForTest).semanticsOwner.rootSemanticsNode.walk()
             val announced = merged.single { it.boundsInRoot == target }
             assertEquals(listOf("进入 UP 主 ${card.authorName} 的投稿空间"),
                 announced.config.getOrNull(SemanticsProperties.ContentDescription))

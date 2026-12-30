@@ -41,6 +41,8 @@ import dev.lethewind.bilispace.model.QualityOption
 import dev.lethewind.bilispace.model.Video3dMode
 import dev.lethewind.bilispace.state.LocalPlaybackPositionMs
 import dev.lethewind.bilispace.cinema.CinemaScaleGesture
+import dev.lethewind.bilispace.cinema.PanelHandle
+import dev.lethewind.bilispace.cinema.PanelPose
 import androidx.activity.OnBackPressedDispatcher
 import androidx.activity.OnBackPressedDispatcherOwner
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
@@ -434,6 +436,32 @@ class CinemaStagePanelTest : VisualWindowTest() {
             assertTrue(gesture.adjusting)
             tap("取消")
             assertEquals(listOf("playUpNext", "cancelUpNext"), events)
+        }
+    }
+
+    @Test fun comfortKeyRestoresSizeAndPanelAndRecentresTheSeat() {
+        val gesture = CinemaScaleGesture()
+        gesture.setAdjustmentMode(true)
+        gesture.beginPanel(PanelHandle.MOVE)
+        gesture.movePanel(100f, 0f)
+        gesture.finishPanel(true)
+        val sizes = mutableListOf<Float>()
+        var recentered = 0
+        val testActions = object : BiliSpaceActions by actions {
+            override fun setCinemaScreenScale(scale: Float) { sizes += scale }
+        }
+        data.player = data.player.copy(cinemaScreenScale = 1.4f)
+        window({
+            BiliSpatialTheme(UiAppearanceMode.DARK) {
+                CinemaControls(data.player, true, testActions, mutableIntStateOf(0), scaleGesture = gesture,
+                    onRecenter = { recentered++; true })
+            }
+        }) {
+            tap("舒适视角")
+            assertEquals(listOf(1f), sizes)
+            assertEquals(1, recentered)
+            assertEquals(PanelPose(), gesture.panel)
+            text("完成调整")
         }
     }
 

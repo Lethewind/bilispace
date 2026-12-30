@@ -62,6 +62,7 @@ import dev.lethewind.bilispace.R
 import dev.lethewind.bilispace.model.AppSettings
 import dev.lethewind.bilispace.model.BiliSpaceActions
 import dev.lethewind.bilispace.model.DanmakuSettings
+import dev.lethewind.bilispace.model.SpatialDanmakuMode
 import dev.lethewind.bilispace.model.PlaybackLoopMode
 import dev.lethewind.bilispace.model.VideoAspectMode
 import dev.lethewind.bilispace.model.UserProfile
@@ -147,7 +148,13 @@ fun SettingsView(
     var showGuide by remember { mutableStateOf(false) }
     val prepareGuide = rememberOverlayBackHandler({ showGuide }) { showGuide = false }
     val appearance: LazyListScope.() -> Unit = {
-        item(key = "appearance") { AppearanceGroup(settings, onSettingsChange) }
+        // One lazy item, so the single-column scroll positions of the other groups stay put.
+        item(key = "appearance") {
+            Column(verticalArrangement = Arrangement.spacedBy(BiliTokens.GapMin)) {
+                AppearanceGroup(settings, onSettingsChange)
+                SoundGroup(appSettings, actions)
+            }
+        }
     }
     val playback: LazyListScope.() -> Unit = {
         item(key = "playback") { PlaybackGroup(settings, onSettingsChange, appSettings, actions) }
@@ -226,6 +233,18 @@ private fun AppearanceGroup(settings: UiAppSettings, onChange: (UiAppSettings) -
             options = listOf("3 列舒适" to 3, "4 列默认" to 4, "5 列极速" to 5),
             selected = settings.safeGridColumns,
             onSelect = { onChange(settings.copy(gridColumns = it)) },
+        )
+    }
+}
+
+@Composable
+private fun SoundGroup(appSettings: AppSettings, actions: BiliSpaceActions) {
+    SettingsGroupCard(icon = R.drawable.ic_bili_headphones, title = "声音", subtitle = "头部追踪双耳声场") {
+        SettingSwitchRow(
+            title = "空间声",
+            description = "仅 48 kHz 立体声与 5.1 生效",
+            checked = appSettings.spatialAudio,
+            onCheckedChange = { enabled -> actions.updateSettings { it.copy(spatialAudio = enabled) } },
         )
     }
 }
@@ -380,6 +399,20 @@ private fun DanmakuGroup(
             onCheckedChange = { onChange(settings.copy(danmakuEnabledByDefault = it)) },
         )
         SettingDivider()
+        if (BuildConfig.FLAVOR == "spatial") {
+            SettingChoiceRow(
+                title = "空间弹幕",
+                description = "在曲面或立体影院中生效",
+                options = listOf(
+                    "关闭（平面）" to SpatialDanmakuMode.FLAT,
+                    "同心曲面" to SpatialDanmakuMode.CONCENTRIC,
+                    "分区景深" to SpatialDanmakuMode.RIBBONS,
+                ),
+                selected = filters.spatialMode,
+                onSelect = { mode -> updateFilters { it.withSpatialMode(mode) } },
+            )
+            SettingDivider()
+        }
         SettingSwitchGroup(described = false) { switchModifier ->
             SettingSwitchRow("顶部弹幕", null, filters.showTop, switchModifier) { enabled ->
                 updateFilters { it.copy(showTop = enabled) }
@@ -737,7 +770,9 @@ private fun SettingLabel(title: String, description: String?, modifier: Modifier
 @Composable
 private fun SettingDivider() {
     val palette = LocalBiliPalette.current
-    Box(Modifier.padding(vertical = 6.dp).fillMaxWidth().height(1.dp).background(palette.hairline))
+    // Keep the additional spatial row inside a tall two-column window without shrinking hit targets.
+    val compact = BuildConfig.FLAVOR == "spatial" && LocalSettingRows.current == SettingRows.ChipsInline
+    Box(Modifier.padding(vertical = if (compact) 4.dp else 6.dp).fillMaxWidth().height(1.dp).background(palette.hairline))
 }
 
 @Composable

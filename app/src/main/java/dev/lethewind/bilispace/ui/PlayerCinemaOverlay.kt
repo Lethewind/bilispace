@@ -120,7 +120,7 @@ internal fun CanvasInfoStrip(
     val embedded = v2.hostMode == UiPlayerHostMode.EMBEDDED
     val detail = state.detail
     val iconsOnly = width < 360.dp
-    val showUploader = !embedded || width >= (if (state.companionOpen) 620.dp else 560.dp)
+    val showUploader = !embedded || width >= 560.dp
     Row(
         modifier = Modifier
             .fillMaxWidth()

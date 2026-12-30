@@ -152,10 +152,10 @@ internal fun CinemaControlBar(
                 style = BiliType.mono(),
                 color = palette.tertiaryInk,
                 textAlign = TextAlign.End,
-                modifier = Modifier.width(if (wide) 84.dp else 64.dp),
+                modifier = Modifier.width(BiliTokens.ButtonMinWidth),
             )
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(4.dp))
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(gap),
@@ -369,7 +369,7 @@ internal fun CapsuleTextChip(
     Box(
         modifier = modifier
             .heightIn(min = BiliTokens.HitMin)
-            .widthIn(min = if (compact) 56.dp else 72.dp)
+            .widthIn(min = if (compact) 64.dp else BiliTokens.CompactButtonMinWidth)
             .clip(RoundedCornerShape(BiliTokens.PillRadius))
             .background(if (blue) palette.blueSoft else if (active) palette.selectFill else palette.controlFill)
             .semantics {
@@ -377,7 +377,7 @@ internal fun CapsuleTextChip(
                 if (contentDescription != null) this.contentDescription = contentDescription
             }
             .biliClickable(radius = BiliTokens.PillRadius, enabled = enabled, onClick = onClick)
-            .padding(horizontal = if (compact) 4.dp else 8.dp),
+            .padding(horizontal = if (compact) 8.dp else 12.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(text = text, style = BiliType.mono(), color = if (blue) palette.blueInk else palette.primaryInk, maxLines = 1)

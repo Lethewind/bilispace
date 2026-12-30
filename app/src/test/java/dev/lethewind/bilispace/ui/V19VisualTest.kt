@@ -116,7 +116,7 @@ class V19VisualTest : VisualWindowTest() {
     @Test fun narrowSplit() = checkSplit()
 
     @Test @Config(qualifiers = "zh-rCN-w960dp-h540dp-land-mdpi")
-    fun shortSplit() = checkSplit()
+    fun shortSplit() = checkSplit(compact = false)
 
     @Test @Config(qualifiers = "zh-rCN-w1280dp-h800dp-land-mdpi")
     fun regularSplit() = checkSplit(compact = false)
@@ -135,6 +135,7 @@ class V19VisualTest : VisualWindowTest() {
                 PlayerCinemaWindow(data.player, data, videoSurface = { SideEffect { compositions++ } }, v2 = embedded)
             }
         }) {
+            useCompanion()
             val actions = listOf(
                 "三连" to "一键三连", "52.6万" to "点赞", "43.8万" to "投币",
                 "95.4万" to "收藏", "稍后" to "加入稍后再看", "收藏夹" to "选收藏夹",
@@ -151,6 +152,8 @@ class V19VisualTest : VisualWindowTest() {
                 }
                 assertEquals(caption, detailIcon.boundsInRoot.center.x, box.left + (left + right) / 2, 1f)
             }
+            capture("v19_details_${view.width}x${view.height}", view.height, view.width)
+            usePlayer()
             tap(icon("更多功能").boundsInRoot.center)
             capture("v19_split_${view.width}x${view.height}", view.height, view.width)
             listOf("弹幕与互动", "发弹幕", "弹幕设置", "字幕", "点赞", "投币", "收藏", "稍后再看",

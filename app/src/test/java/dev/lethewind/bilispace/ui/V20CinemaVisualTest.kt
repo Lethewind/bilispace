@@ -49,7 +49,7 @@ class V20CinemaVisualTest : VisualWindowTest() {
     fun narrowSplit() = checkMenu(720, 580, split = true, shortcuts = true, dark = true)
 
     @Test @Config(qualifiers = "zh-rCN-w960dp-h540dp-land-xhdpi")
-    fun shortLightSplit() = checkMenu(960, 540, split = true, shortcuts = true, dense = true)
+    fun shortLightSplit() = checkMenu(960, 540, split = true, dense = true)
 
     @Test @Config(qualifiers = "zh-rCN-w1280dp-h800dp-land-xhdpi")
     fun wideSplit() = checkMenu(1280, 800, split = true, dense = true, dark = true)
@@ -112,7 +112,7 @@ class V20CinemaVisualTest : VisualWindowTest() {
         }
     }
 
-    @Test @Config(qualifiers = "zh-rCN-w698dp-h393dp-land-220dpi")
+    @Test @Config(qualifiers = "zh-rCN-w420dp-h393dp-land-220dpi")
     fun repeatedToastRestartsTimeoutAndHeaderStaysWhileTilesScroll() {
         val message = "已是最后一章"
         var dismissedAt = 0L
@@ -296,7 +296,8 @@ class V20CinemaVisualTest : VisualWindowTest() {
         }) {
             fun snapshot(suffix: String, check: (Bitmap) -> Unit = {}) =
                 capture("${name}_$suffix", height * 2, width * 2, check)
-            assertEquals(split, icon("video").boundsInRoot.width < view.width)
+            assertEquals(view.width.toFloat(), icon("video").boundsInRoot.width, 0f)
+            assertEquals(view.height.toFloat(), icon("video").boundsInRoot.height, 0f)
             fun checkBleed(slot: String, area: Rect) {
                 var before = IntArray(0)
                 snapshot("${slot}_dense") { before = it.interior(area) }
@@ -320,8 +321,7 @@ class V20CinemaVisualTest : VisualWindowTest() {
             val density = view.resources.displayMetrics.density
             val common = listOf("发弹幕", "弹幕 · 开", "弹幕设置", if (dense) "字幕 · 开" else "字幕",
                 "记一句", "点赞", "三连", "投币", "收藏", "稍后再看", "摊开看", "上一章", "下一章") +
-                (if (shortcuts) listOf("后退 10 秒", "前进 10 秒") else emptyList()) +
-                (if (width == 720) listOf("静音") else emptyList())
+                (if (shortcuts) listOf("后退 10 秒", "前进 10 秒") else emptyList())
             val tools = listOf("连播", "适应", "A-B", "镜像") +
                 (if (BuildConfig.FLAVOR == "compat3d") emptyList() else listOf("3D · 2D")) +
                 listOf(if (BuildConfig.FLAVOR == "compat3d") "环境调暗" else "影院调暗", "躺平听播", "跳过片头", "跳过片尾", "跳过恰饭",
